@@ -13,6 +13,13 @@ use crate::wal::{RecordType, Wal};
 use crate::{Error, Result};
 
 mod bounded_scan;
+mod levels;
+mod pause;
+#[cfg(test)]
+mod visibility_tests;
+
+use levels::Levels;
+use pause::PausePoint;
 
 pub use bounded_scan::ChunkScan;
 
@@ -157,11 +164,10 @@ pub struct LsmCore {
     /// `true` for a tree opened with [`LsmTree::open_in_memory`]: no WAL, no
     /// files, SSTs held as bytes, compaction inline.
     in_memory: bool,
-    active_memtable: Arc<RwLock<Arc<MemTable>>>,
-    immutable_memtables: Arc<RwLock<Vec<Arc<MemTable>>>>,
-    /// Oldest → newest. `Arc` so a compaction can hold its inputs for a long
-    /// streaming merge without holding this lock (which would stall flushes).
-    sst_files: Arc<RwLock<Vec<Arc<SstReader>>>>,
+    /// Every source a read consults — active memtable, frozen memtables,
+    /// SSTs — as one value replaced whole on each change, so a reader always
+    /// sees a consistent set (see [`levels`]).
+    levels: RwLock<Arc<Levels>>,
     /// `None` for an in-memory tree: nothing survives the process anyway.
     wal: Option<Arc<parking_lot::Mutex<Wal>>>,
     txn_manager: Arc<TransactionManager>,
@@ -182,13 +188,16 @@ pub struct LsmCore {
     /// Serializes simultaneous compaction attempts. The background worker
     /// AND any caller of public `compact()` both acquire this — guarantees
     /// at most one merge is reading SSTs / writing the temp SST / racing
-    /// for the final `sst_files.write()` swap.
+    /// for the final swap of the SST list.
     compaction_mutex: parking_lot::Mutex<()>,
     /// Worker coordination. Wrapped in `Arc` so the worker thread holds a
     /// clone independent of LsmTree's lifetime (it's the channel through
     /// which `Drop` signals shutdown).
     compaction_state:
         Arc<(parking_lot::Mutex<CompactionState>, parking_lot::Condvar)>,
+    /// The test hook run at each [`PausePoint`] (see [`pause`]).
+    #[cfg(test)]
+    pause_hook: parking_lot::Mutex<Option<pause::PauseHook>>,
 }
 
 /// Best-effort unlink of the partial `<sst_path>.tmp` an [`SstWriter`] leaves
@@ -329,9 +338,7 @@ impl LsmTree {
             dir_guard: Some(dir_guard),
             config,
             in_memory: false,
-            active_memtable: Arc::new(RwLock::new(memtable)),
-            immutable_memtables: Arc::new(RwLock::new(Vec::new())),
-            sst_files: Arc::new(RwLock::new(sst_readers)),
+            levels: RwLock::new(Arc::new(Levels::new(memtable, sst_readers))),
             wal: Some(Arc::new(parking_lot::Mutex::new(wal))),
             txn_manager,
             flush_lock: parking_lot::RwLock::new(()),
@@ -341,6 +348,8 @@ impl LsmTree {
                 parking_lot::Mutex::new(CompactionState::default()),
                 parking_lot::Condvar::new(),
             )),
+            #[cfg(test)]
+            pause_hook: parking_lot::Mutex::new(None),
         });
 
         // One-time upgrade: persist the legacy-WAL records to an SST and
@@ -387,9 +396,7 @@ impl LsmTree {
             dir_guard: None,
             config,
             in_memory: true,
-            active_memtable: Arc::new(RwLock::new(Arc::new(MemTable::new()))),
-            immutable_memtables: Arc::new(RwLock::new(Vec::new())),
-            sst_files: Arc::new(RwLock::new(Vec::new())),
+            levels: RwLock::new(Arc::new(Levels::new(Arc::new(MemTable::new()), Vec::new()))),
             wal: None,
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
@@ -399,6 +406,8 @@ impl LsmTree {
                 parking_lot::Mutex::new(CompactionState::default()),
                 parking_lot::Condvar::new(),
             )),
+            #[cfg(test)]
+            pause_hook: parking_lot::Mutex::new(None),
         });
         Ok(Arc::new(LsmTree {
             core,
@@ -429,7 +438,7 @@ impl LsmCore {
     /// toward the process's resident set, which is what system monitors show.
     /// Steady-state reads re-establish only what they keep using.
     pub fn release_file_pages(&self) {
-        for sst in self.sst_files.read().iter() {
+        for sst in self.levels().ssts.iter() {
             sst.release_all_pages();
         }
     }
@@ -442,21 +451,19 @@ impl LsmCore {
     /// applies across sources. SSTs written before summaries existed are
     /// walked (their object keyspace only), as a full scan would have.
     ///
-    /// Meant for open, before concurrent writers start. Sources are read
-    /// newest first and data only ever moves toward older sources (active →
-    /// immutable → SST), so a concurrent flush can make it see an entry twice
-    /// (same content, harmless) but never miss one; writes committed after
-    /// it starts may or may not be reflected.
+    /// Meant for open, before concurrent writers start. Every source is read
+    /// from one consistent view, so a concurrent flush or compaction cannot
+    /// make it miss an entry; writes committed after it starts may or may not
+    /// be reflected.
     pub fn live_object_ids(&self) -> Result<std::collections::BTreeMap<u64, roaring::RoaringTreemap>> {
         let version = self.read_snapshot();
         let mut merge = crate::idsum::LiveIdMerge::default();
-        merge.apply(&self.active_memtable.read().object_id_summary(version));
-        let immutables = self.immutable_memtables.read().clone();
-        for mt in immutables.iter().rev() {
+        let view = self.read_view();
+        merge.apply(&view.active.object_id_summary(version));
+        for mt in view.immutables.iter().rev() {
             merge.apply(&mt.object_id_summary(version));
         }
-        let ssts = self.sst_files.read().clone();
-        for sst in ssts.iter().rev() {
+        for sst in view.ssts.iter().rev() {
             merge.apply(&sst.object_id_summary()?);
         }
         Ok(merge.finish())
@@ -476,34 +483,26 @@ impl LsmCore {
     /// Read a user key at the given snapshot version, without requiring a
     /// `Transaction`. Used by the read-only fast path.
     pub fn get_at(&self, version: u64, user_key: &[u8]) -> Result<Option<Bytes>> {
+        // The first source holding the key decides; a tombstone (`None`)
+        // decides too, as an absent key.
+        let view = self.read_view();
+
         // 1. Active memtable.
-        let active = self.active_memtable.read().clone();
-        if let Some(val) = active.get(user_key, version) {
-            return match val {
-                Some(v) => Ok(Some(v)),
-                None => Ok(None), // tombstone
-            };
+        if let Some(val) = view.active.get(user_key, version) {
+            return Ok(val);
         }
 
         // 2. Immutable memtables (newest first).
-        let immutables = self.immutable_memtables.read().clone();
-        for mt in immutables.iter().rev() {
+        for mt in view.immutables.iter().rev() {
             if let Some(val) = mt.get(user_key, version) {
-                return match val {
-                    Some(v) => Ok(Some(v)),
-                    None => Ok(None),
-                };
+                return Ok(val);
             }
         }
 
         // 3. SST files (newest first).
-        let ssts = self.sst_files.read();
-        for sst in ssts.iter().rev() {
+        for sst in view.ssts.iter().rev() {
             if let Some(val) = sst.get_versioned(user_key, version)? {
-                return match val {
-                    Some(v) => Ok(Some(v)),
-                    None => Ok(None),
-                };
+                return Ok(val);
             }
         }
 
@@ -537,11 +536,8 @@ impl LsmCore {
         let mut remaining: Vec<(usize, &[u8])> = user_keys.iter().copied().enumerate().collect();
         remaining.sort_unstable_by(|a, b| a.1.cmp(b.1));
 
-        // Snapshot the memtable/SST handles once. Cheap (Arc clones); avoids
-        // re-acquiring the RwLock per layer iteration.
-        let active = self.active_memtable.read().clone();
-        let immutables = self.immutable_memtables.read().clone();
-        let ssts_guard = self.sst_files.read();
+        // One consistent view of every source, taken once.
+        let view = self.read_view();
 
         // Layer probe helper: takes a per-key lookup closure that returns
         // `Option<MemValue>` (None=miss, Some(_) = hit-or-tombstone). Records
@@ -565,16 +561,16 @@ impl LsmCore {
             }};
         }
 
-        probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(active.multi_get(keys, version)) });
+        probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(view.active.multi_get(keys, version)) });
 
-        for mt in immutables.iter().rev() {
+        for mt in view.immutables.iter().rev() {
             if remaining.is_empty() {
                 break;
             }
             probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(mt.multi_get(keys, version)) });
         }
 
-        for sst in ssts_guard.iter().rev() {
+        for sst in view.ssts.iter().rev() {
             if remaining.is_empty() {
                 break;
             }
@@ -644,15 +640,13 @@ impl LsmCore {
         // `scan_prefix_at`).
         let mut layers: Vec<Vec<Run>> = (0..n).map(|_| Vec::new()).collect();
 
-        let ssts_guard = self.sst_files.read();
-        let immutables = self.immutable_memtables.read().clone();
-        let active = self.active_memtable.read().clone();
+        let view = self.read_view();
 
         // SSTs (oldest first). Newer entries overwrite older ones in the
         // per-prefix accumulator. Range-prune SSTs that can't possibly match
         // any prefix in the batch — same insight as `multi_get_at`, but the
         // overlap predicate has to account for prefix-of-first-key cases.
-        for sst in ssts_guard.iter() {
+        for sst in view.ssts.iter() {
             if !sst.prefix_range_overlaps_sorted(&sorted_prefixes) {
                 continue;
             }
@@ -665,7 +659,7 @@ impl LsmCore {
         }
 
         // Immutable memtables (oldest first).
-        for mt in immutables.iter() {
+        for mt in view.immutables.iter() {
             let layer = mt.multi_scan_prefix(&sorted_prefixes, version);
             for (sp_idx, entries) in layer.into_iter().enumerate() {
                 if !entries.is_empty() {
@@ -675,7 +669,7 @@ impl LsmCore {
         }
 
         // Active memtable (newest).
-        let layer = active.multi_scan_prefix(&sorted_prefixes, version);
+        let layer = view.active.multi_scan_prefix(&sorted_prefixes, version);
         for (sp_idx, entries) in layer.into_iter().enumerate() {
             if !entries.is_empty() {
                 layers[sp_idx].push(entries);
@@ -710,22 +704,20 @@ impl LsmCore {
     ) -> Result<Vec<(Bytes, Bytes)>> {
         let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
 
+        let view = self.read_view();
+
         // SSTs first (oldest).
-        let ssts = self.sst_files.read();
-        for sst in ssts.iter() {
+        for sst in view.ssts.iter() {
             layers.push(sst.scan_prefix_filtered(prefix, version, predicate));
         }
-        drop(ssts);
 
         // Immutable memtables (oldest first). No zone map — full scan_prefix.
-        let immutables = self.immutable_memtables.read().clone();
-        for mt in immutables.iter() {
+        for mt in view.immutables.iter() {
             layers.push(mt.scan_prefix(prefix, version));
         }
 
         // Active memtable (newest).
-        let active = self.active_memtable.read().clone();
-        layers.push(active.scan_prefix(prefix, version));
+        layers.push(view.active.scan_prefix(prefix, version));
 
         Ok(merge_layers_newest_wins(layers))
     }
@@ -739,18 +731,15 @@ impl LsmCore {
     ) -> Result<Vec<(Bytes, Bytes)>> {
         // One sorted run per source, oldest first: SSTs, then immutable
         // memtables, then the active memtable.
+        let view = self.read_view();
         let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
-        let ssts = self.sst_files.read();
-        for sst in ssts.iter() {
+        for sst in view.ssts.iter() {
             layers.push(sst.scan_prefix(prefix, version));
         }
-        drop(ssts);
-        let immutables = self.immutable_memtables.read().clone();
-        for mt in immutables.iter() {
+        for mt in view.immutables.iter() {
             layers.push(mt.scan_prefix(prefix, version));
         }
-        let active = self.active_memtable.read().clone();
-        layers.push(active.scan_prefix(prefix, version));
+        layers.push(view.active.scan_prefix(prefix, version));
 
         Ok(merge_layers_newest_wins(layers))
     }
@@ -769,18 +758,15 @@ impl LsmCore {
                 .map(|(k, v)| (k, v.map(|_| live.clone())))
                 .collect()
         };
+        let view = self.read_view();
         let mut layers: Vec<Run> = Vec::new();
-        let ssts = self.sst_files.read();
-        for sst in ssts.iter() {
+        for sst in view.ssts.iter() {
             layers.push(marker(sst.scan_prefix(prefix, version)));
         }
-        drop(ssts);
-        let immutables = self.immutable_memtables.read().clone();
-        for mt in immutables.iter() {
+        for mt in view.immutables.iter() {
             layers.push(marker(mt.scan_prefix(prefix, version)));
         }
-        let active = self.active_memtable.read().clone();
-        layers.push(marker(active.scan_prefix(prefix, version)));
+        layers.push(marker(view.active.scan_prefix(prefix, version)));
         Ok(merge_layers_newest_wins(layers).len() as u64)
     }
 
@@ -878,7 +864,9 @@ impl LsmCore {
                         wal.sync()?;
                     }
                 }
-                let mt = self.active_memtable.read();
+                // The active memtable cannot rotate under us: rotating
+                // needs `flush_lock.write()`, and we hold `.read()`.
+                let mt = Arc::clone(&self.levels().active);
                 for (key, value) in writes {
                     match value {
                         Some(v) => mt.put(key, commit_version, v.clone()),
@@ -903,13 +891,13 @@ impl LsmCore {
     /// on) or run a compaction inline. Both are cheap to skip when the
     /// thresholds aren't crossed (just an atomic-ish read).
     fn maybe_flush(&self) -> Result<()> {
-        let size = self.active_memtable.read().approximate_size();
+        let size = self.levels().active.approximate_size();
         if size >= self.config.memtable_flush_size {
             self.flush()?;
             // Trigger compaction when SSTs pile up. The cost is per-flush
             // (rare), but it pays back on every read path that probes blooms
             // and merges across layers. Keeps the read amplification flat.
-            let sst_count = self.sst_files.read().len();
+            let sst_count = self.levels().ssts.len();
             if sst_count >= self.config.compact_trigger_ssts {
                 if self.config.background_compaction {
                     self.signal_compaction();
@@ -963,19 +951,16 @@ impl LsmCore {
         // owner-stamp this poisons the guard and aborts here, rather than
         // clobbering the other writer.
         self.verify_owner()?;
-        // Rotate memtable: current becomes immutable, new empty one becomes active.
-        let old_memtable = {
-            let mut active = self.active_memtable.write();
-            let old = active.clone();
-            *active = Arc::new(MemTable::new());
-            old
-        };
-
+        // Rotate: the active memtable is frozen onto the immutable list and a
+        // fresh one becomes active, in ONE publish — a reader sees the frozen
+        // memtable either as active or as immutable, never neither. Nothing
+        // else can rotate meanwhile: that needs `flush_lock.write()`, held.
+        let old_memtable = Arc::clone(&self.levels().active);
         if old_memtable.is_empty() {
             return Ok(());
         }
-
-        self.immutable_memtables.write().push(old_memtable.clone());
+        self.publish_levels(Levels::rotated);
+        self.pause_point(PausePoint::FlushAfterRotate);
         // CRASH BOUNDARY: memtable rotated + staged in RAM; nothing durable has
         // changed (no SST, WAL not truncated) — reopen recovers wholly from WAL.
         crash_inject::hit(Site::FlushAfterMemtableRotate);
@@ -1013,15 +998,14 @@ impl LsmCore {
         // reconcile it against the full WAL (idempotent double-presence).
         crash_inject::hit(Site::FlushAfterSstFinish);
 
-        // Open the new SST for reads and remove from immutable list.
+        // Open the new SST for reads and swap it in for the frozen memtable,
+        // in ONE publish: a reader sees the rows in one or the other, never
+        // in neither.
         let reader = SstReader::open(&sst_path)?;
-        self.sst_files.write().push(Arc::new(reader));
+        self.publish_levels(|levels| levels.with_flushed(&old_memtable, Arc::new(reader)));
         // CRASH BOUNDARY: SST registered in RAM, WAL still full. In-RAM
         // registration is lost on reopen (rebuilt by the SST dir scan).
         crash_inject::hit(Site::FlushAfterSstRegister);
-
-        let mut immutables = self.immutable_memtables.write();
-        immutables.retain(|mt| !Arc::ptr_eq(mt, &old_memtable));
 
         // Truncate the WAL — flushed data is now durable in the SST.
         let wal_path = self.config.data_dir.join("wal.log");
@@ -1040,7 +1024,6 @@ impl LsmCore {
         // The flushed memtable (its skiplist and every key/value it owned) is
         // freed once the last reader drops it; hand those pages back.
         drop(old_memtable);
-        drop(immutables);
         crate::mem::maybe_release_free_memory();
         Ok(())
     }
@@ -1097,8 +1080,8 @@ impl LsmCore {
         let mut sst_names = Vec::new();
         let mut max_version = 0u64;
         {
-            let ssts = self.sst_files.read();
-            for reader in ssts.iter() {
+            let levels = self.levels();
+            for reader in levels.ssts.iter() {
                 let src = reader.path();
                 let name = src.file_name().ok_or_else(|| {
                     Error::Io(std::io::Error::new(
@@ -1186,15 +1169,15 @@ impl LsmCore {
         // inputs. Confirm data-dir ownership before mutating the SST set.
         self.verify_owner()?;
 
-        // Capture the EXACT set of SSTs being merged while holding the read
-        // lock. `flush()` only ever APPENDS to `sst_files`, and the read lock
-        // blocks it right now — so any SST that appears after we release it is
-        // a flush that raced the (lock-free) merge below and carries committed
-        // data we must NEITHER merge NOR delete. The run is CONTIGUOUS in the
-        // oldest→newest order, so the merged output can take its place without
-        // reordering shadowing between files.
+        // Capture the EXACT set of SSTs being merged from one view of the
+        // sources. `flush()` only ever APPENDS to the SST list, so any SST that
+        // appears after this view is a flush that raced the (lock-free) merge
+        // below and carries committed data we must NEITHER merge NOR delete.
+        // The run is CONTIGUOUS in the oldest→newest order, so the merged
+        // output can take its place without reordering shadowing between files.
         let (inputs, bottommost, min_snapshot) = {
-            let ssts = self.sst_files.read();
+            let levels = self.levels();
+            let ssts = &levels.ssts;
             let run = match scope {
                 CompactionScope::All if ssts.len() >= 2 => 0..ssts.len(),
                 CompactionScope::All => return Ok(false),
@@ -1271,27 +1254,12 @@ impl LsmCore {
 
         // Splice the output in where the merged run was, PRESERVING every SST
         // outside the run — older ones before it, and newer ones after it
-        // (including any flushed while the merge ran). This keeps `sst_files`
+        // (including any flushed while the merge ran). This keeps the SST list
         // oldest→newest, so point reads' newest-first `.rev()` and the scan
-        // readers' oldest-first BTreeMap merge both resolve the newest version
-        // of every key. `open()` reconstructs this exact order by max version
-        // (not file id), so it survives a restart too — see `open()`.
-        {
-            let mut ssts = self.sst_files.write();
-            let old = std::mem::take(&mut *ssts);
-            let mut spliced = Vec::with_capacity(old.len() + 1);
-            let mut output = new_reader;
-            for s in old {
-                if merged.contains(s.path()) {
-                    if let Some(r) = output.take() {
-                        spliced.push(r);
-                    }
-                } else {
-                    spliced.push(s);
-                }
-            }
-            *ssts = spliced;
-        }
+        // readers' oldest-first merge both resolve the newest version of every
+        // key. `open()` reconstructs this exact order by max version (not file
+        // id), so it survives a restart too — see `open()`.
+        self.publish_levels(|levels| levels.with_run_replaced(&merged, new_reader));
         // CRASH BOUNDARY: in-RAM swap done (lost on reopen — rebuilt by the dir
         // scan), inputs still on disk. Same recoverable state as above.
         crash_inject::hit(Site::CompactionAfterSwap);
@@ -1320,7 +1288,7 @@ impl LsmCore {
 
     /// Number of SST files on disk.
     pub fn sst_count(&self) -> usize {
-        self.sst_files.read().len()
+        self.levels().ssts.len()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1372,10 +1340,8 @@ impl LsmCore {
             writer.add(&key, &value)?;
         }
         let (_, reader) = writer.finish_in_memory()?;
-        self.sst_files.write().push(Arc::new(reader));
-        self.immutable_memtables
-            .write()
-            .retain(|mt| !Arc::ptr_eq(mt, &old_memtable));
+        // One publish, as in `flush_locked`: the rows are never in neither.
+        self.publish_levels(|levels| levels.with_flushed(&old_memtable, Arc::new(reader)));
         Ok(())
     }
 
@@ -1409,20 +1375,8 @@ impl LsmCore {
         drop(merge);
         let (meta, reader) = writer.finish_in_memory()?;
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
-        let mut output = (meta.entry_count > 0).then(|| Arc::new(reader));
-        let mut ssts = self.sst_files.write();
-        let old = std::mem::take(&mut *ssts);
-        let mut spliced = Vec::with_capacity(old.len() + 1);
-        for s in old {
-            if merged.contains(s.path()) {
-                if let Some(r) = output.take() {
-                    spliced.push(r);
-                }
-            } else {
-                spliced.push(s);
-            }
-        }
-        *ssts = spliced;
+        let output = (meta.entry_count > 0).then(|| Arc::new(reader));
+        self.publish_levels(|levels| levels.with_run_replaced(&merged, output));
         Ok(true)
     }
 }
@@ -3641,7 +3595,7 @@ mod tests {
     /// Count every (version-suffixed) entry across all on-disk SSTs.
     fn total_sst_entries(tree: &LsmTree) -> usize {
         let mut n = 0;
-        for sst in tree.sst_files.read().iter() {
+        for sst in tree.levels().ssts.iter() {
             sst.try_for_each_entry(|_, _| n += 1).unwrap();
         }
         n
@@ -4545,7 +4499,7 @@ mod tests {
     }
 
     fn sst_names(tree: &LsmTree) -> Vec<PathBuf> {
-        tree.sst_files.read().iter().map(|s| s.path().to_path_buf()).collect()
+        tree.levels().ssts.iter().map(|s| s.path().to_path_buf()).collect()
     }
 
     /// The point of #28: new data no longer forces a rewrite of the big old
@@ -4614,7 +4568,7 @@ mod tests {
         let snap = tree.read_snapshot();
         assert_eq!(tree.get_at(snap, b"victim").unwrap(), None, "tombstone kept");
         let mut tomb = 0;
-        tree.sst_files.read()[1]
+        tree.levels().ssts[1]
             .try_for_each_entry(|k, v| {
                 if &k[..k.len() - 8] == b"victim" && v.is_none() {
                     tomb += 1;
@@ -4627,7 +4581,7 @@ mod tests {
         tree.compact().unwrap();
         assert_eq!(tree.get_at(tree.read_snapshot(), b"victim").unwrap(), None);
         let mut victim_entries = 0;
-        tree.sst_files.read()[0]
+        tree.levels().ssts[0]
             .try_for_each_entry(|k, _| {
                 if &k[..k.len() - 8] == b"victim" {
                     victim_entries += 1;
@@ -4667,7 +4621,7 @@ mod tests {
         assert_eq!(tree.get_at(snap, b"K").unwrap(), None, "deleted K resurrected");
         assert_eq!(tree.get_at(snap, &between).unwrap().as_deref(), Some(&b"neighbor"[..]));
         let mut k_entries = 0;
-        tree.sst_files.read()[0]
+        tree.levels().ssts[0]
             .try_for_each_entry(|k, _| {
                 if &k[..k.len() - 8] == b"K" {
                     k_entries += 1;
