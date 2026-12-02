@@ -85,15 +85,21 @@ pub enum Step {
     /// `.delete()` — delete matched objects.
     Delete,
 
-    /// `.link(Target.get(id), {edge_props})` — create a relationship.
+    /// `.link([.field,] Target.get(id) [, {edge_props}])` — create a relationship.
     Link {
+        /// The source's relation field, when named (`.link(.parent, ...)`);
+        /// `None` = the one relation field from the source type to
+        /// `target_type` (an error when there are several).
+        field_name: Option<String>,
         target_type: String,
         target_id: u64,
         edge_fields: HashMap<String, Literal>,
     },
 
-    /// `.unlink(Target.get(id))` — remove a relationship.
+    /// `.unlink([.field,] Target.get(id))` — remove a relationship.
     Unlink {
+        /// The source's relation field, when named; see [`Step::Link`].
+        field_name: Option<String>,
         target_type: String,
         target_id: u64,
     },

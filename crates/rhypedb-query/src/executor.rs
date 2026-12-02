@@ -12,6 +12,7 @@ use crate::error::{QueryError, QueryResult};
 use crate::governor::Governor;
 
 mod mutate;
+mod relation_field;
 use mutate::WriteGuard;
 
 /// Result of executing a query (intermediate or terminal).
@@ -817,6 +818,7 @@ fn execute_step(
         }
 
         Step::Link {
+            field_name,
             target_type,
             target_id,
             edge_fields,
@@ -830,7 +832,8 @@ fn execute_step(
             // Resolve the relation field once — every source row has the
             // same type at this point. (Resolved before coercing the edge
             // fields, which need the relation's declared edge-field types.)
-            let field_name = resolve_relation_field(db, &source_type, target_type)?;
+            let field_name =
+                relation_field::link_field(db, &source_type, target_type, field_name.as_deref())?;
             let edge_map = if edge_fields.is_empty() {
                 None
             } else {
@@ -854,6 +857,7 @@ fn execute_step(
         }
 
         Step::Unlink {
+            field_name,
             target_type,
             target_id,
         } => {
@@ -862,7 +866,8 @@ fn execute_step(
             // P4 write authz: an unlink mutates the source object's relationships → gate as `update`.
             let gate =
                 crate::authz::WriteGate::prepare(ctx, rhypedb_authz::Op::Update, &source_type, &ids, None)?;
-            let field_name = resolve_relation_field(db, &source_type, target_type)?;
+            let field_name =
+                relation_field::link_field(db, &source_type, target_type, field_name.as_deref())?;
             for id in ids {
                 let src = (source_type.as_str(), id, field_name.as_str());
                 mutate::unlink_one(db, (guard, gate.as_ref()), src, *target_id)?;
@@ -1329,40 +1334,6 @@ fn extract_objects(output: QueryOutput) -> QueryResult<Vec<Object>> {
                     .into(),
             ))
         }
-    }
-}
-
-/// Find the relation field on `source_type` that points to `target_type`.
-/// Returns the field name if exactly one match; errors on zero or multiple matches.
-fn resolve_relation_field(
-    db: &Database,
-    source_type: &str,
-    target_type: &str,
-) -> QueryResult<String> {
-    let type_def = db
-        .schema()
-        .get_type(source_type)
-        .ok_or_else(|| crate::error::QueryError::Type(format!("unknown type {source_type}")))?;
-
-    let matches: Vec<&str> = type_def
-        .fields
-        .iter()
-        .filter_map(|f| match &f.field_type {
-            rhypedb_schema::FieldType::Relation(rel) if rel.target_type == target_type => {
-                Some(f.name.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-
-    match matches.as_slice() {
-        [] => Err(crate::error::QueryError::InvalidArgument(format!(
-            "no relation field on {source_type} points to {target_type}"
-        ))),
-        [single] => Ok((*single).to_string()),
-        many => Err(crate::error::QueryError::InvalidArgument(format!(
-            "ambiguous: {source_type} has multiple relation fields to {target_type}: {many:?}"
-        ))),
     }
 }
 
