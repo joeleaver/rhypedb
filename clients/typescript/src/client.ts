@@ -11,6 +11,7 @@ import { type Socket } from "node:net";
 import { dialSocket } from "./dial.ts";
 import { RhypedbError } from "./errors.ts";
 import { type Query, type Row } from "./query.ts";
+import { type Origin, executeRequest, queryRequest } from "./origin.ts";
 import { AsyncSubscription, type SubscriptionFilter } from "./subscription.ts";
 import {
   FrameParser,
@@ -18,9 +19,7 @@ import {
   Req,
   Resp,
   encodeFrame,
-  encodeQueryPayload,
   encodePreparePayload,
-  encodeExecutePayload,
   encodeVectorBatchPayload,
   decodeObjectsPayload,
   decodeSinglePayload,
@@ -158,8 +157,7 @@ export class AsyncClient {
 
   /** Run a raw query string, returning the untyped [`QueryResult`]. */
   async query(query: string): Promise<QueryResult> {
-    const frame = await this.#roundTrip(Req.Query, encodeQueryPayload(query));
-    return decodeQueryFrame(frame);
+    return this.#runQuery(query, null);
   }
 
   /** Run a typed [`Query`] and materialize every row into `T`. */
@@ -200,7 +198,7 @@ export class AsyncClient {
 
   /** Run a [`Prepared`] statement, returning the untyped [`QueryResult`]. */
   async executePrepared<T>(stmt: Prepared<T>): Promise<QueryResult> {
-    return decodeQueryFrame(await this.#runPrepared(stmt));
+    return this.#runPrepared(stmt, null);
   }
 
   /** Run a [`Prepared`] statement and materialize every row into `T`. */
@@ -256,15 +254,73 @@ export class AsyncClient {
     return AsyncSubscription.open(this.#peerHost, this.#peerPort, this.#connectTimeoutMs, filter);
   }
 
-  /** Verify a [`Prepared`] belongs to this client (before any I/O), then run it. */
-  async #runPrepared<T>(stmt: Prepared<T>): Promise<Frame> {
+  // --- write origins ------------------------------------------------------
+  //
+  // Each `*WithOrigin` method is its untagged namesake with a write origin: an
+  // opaque u64 (a `bigint`) the server stamps on every change event the
+  // statement's writes produce — creates, updates and deletes, cascades
+  // included (links/unlinks produce no events). Subscribe with
+  // `SubscriptionFilter.excludingOrigin(origin)` to skip your own writes. It is
+  // a loop-breaker tag, NOT an identity. `null`/`undefined` = untagged (the
+  // plain frame). Chosen per call, so one connection serves tagged and untagged
+  // writers. A server that predates origins rejects a tagged call with a
+  // `server` error ("unknown request type"). An origin outside u64 rejects
+  // with a `RangeError` before any I/O.
+
+  /** [`query`](AsyncClient#query) with a write origin. */
+  queryWithOrigin(query: string, origin: Origin): Promise<QueryResult> {
+    return this.#runQuery(query, origin);
+  }
+
+  /** [`fetch`](AsyncClient#fetch) with a write origin. */
+  async fetchWithOrigin<T>(query: Query<T>, origin: Origin): Promise<Row<T>[]> {
+    return flattenRows<T>(await this.#runQuery(query.text, origin));
+  }
+
+  /** [`create`](AsyncClient#create) with a write origin. */
+  async createWithOrigin<T>(query: Query<T>, origin: Origin): Promise<Row<T>> {
+    return singleRow<T>(await this.#runQuery(query.text, origin));
+  }
+
+  /** [`execute`](AsyncClient#execute) with a write origin. */
+  executeWithOrigin<T>(query: Query<T>, origin: Origin): Promise<QueryResult> {
+    return this.#runQuery(query.text, origin);
+  }
+
+  /** [`executePrepared`](AsyncClient#executePrepared) with a write origin. */
+  executePreparedWithOrigin<T>(stmt: Prepared<T>, origin: Origin): Promise<QueryResult> {
+    return this.#runPrepared(stmt, origin);
+  }
+
+  /** [`fetchPrepared`](AsyncClient#fetchPrepared) with a write origin. */
+  async fetchPreparedWithOrigin<T>(stmt: Prepared<T>, origin: Origin): Promise<Row<T>[]> {
+    return flattenRows<T>(await this.#runPrepared(stmt, origin));
+  }
+
+  /** [`createPrepared`](AsyncClient#createPrepared) with a write origin. */
+  async createPreparedWithOrigin<T>(stmt: Prepared<T>, origin: Origin): Promise<Row<T>> {
+    return singleRow<T>(await this.#runPrepared(stmt, origin));
+  }
+
+  /** Run a query, tagged with `origin` when there is one. */
+  async #runQuery(query: string, origin: Origin): Promise<QueryResult> {
+    const [kind, payload] = queryRequest(query, origin);
+    return decodeQueryFrame(await this.#roundTrip(kind, payload));
+  }
+
+  /**
+   * Verify a [`Prepared`] belongs to this client (before any I/O), then run it,
+   * tagged with `origin` when there is one.
+   */
+  async #runPrepared<T>(stmt: Prepared<T>, origin: Origin): Promise<QueryResult> {
     if (stmt.clientId !== this.#clientId) {
       throw new RhypedbError(
         "foreign_statement",
         "prepared statement belongs to a different client; prepare it on this client first",
       );
     }
-    return this.#roundTrip(Req.Execute, encodeExecutePayload(stmt.stmtId));
+    const [kind, payload] = executeRequest(stmt.stmtId, origin);
+    return decodeQueryFrame(await this.#roundTrip(kind, payload));
   }
 
   /** Close the connection. In-flight requests reject with a closed error. */
