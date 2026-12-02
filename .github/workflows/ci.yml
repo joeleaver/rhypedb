@@ -29,10 +29,13 @@ on:
 permissions:
   contents: read
 
-# A new push to a PR replaces that PR's run in progress. A run on master is
-# never cancelled: each merge's full run is the record that master is green.
+# A new push to a PR replaces that PR's run in progress. A run on master (or a
+# manual one) is never cancelled, queued or running: each gets a group of its
+# own commit, because one shared group keeps only ONE pending run and a third
+# merge would cancel the second's. Each merge's full run is the record that
+# master is green at that commit.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

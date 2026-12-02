@@ -34,7 +34,10 @@ started yet".
    Never use `--all-features`, because the embedding models are huge.
 2. Open the PR to `master` and get the independent review. Fix the blockers.
 3. When the fast checks are green and no blockers are open, the PR is
-   **ready to batch**. Its author does not merge it and does not wait for a
+   **ready to batch**. Green checks on a component PR do not mean its tests
+   ran: `test (…)` shows as *skipped*. Never merge a component PR directly
+   (master has no branch protection to stop you); it reaches master only
+   through a batch. Its author does not merge it and does not wait for a
    full run. Report the PR as ready to the session that coordinates the work.
    Don't push to it after that, unless asked (see "A red batch").
 
@@ -47,12 +50,15 @@ started yet".
    git switch -c batch/2026-12-02-1 origin/master
    ```
 
-   The `batch/` prefix is what turns the full suite on.
+   The `batch/` prefix is what turns the full suite on. (The `+` in the fetch
+   below overwrites a `pr-N` left from an earlier batch, so a force-pushed PR
+   is never merged at its old head.)
 2. Merge each ready PR's head into it, one merge commit per PR:
 
    ```bash
+   set -e
    for pr in 76 77 78; do
-     git fetch origin "pull/$pr/head:pr-$pr"
+     git fetch origin "+pull/$pr/head:pr-$pr"
      git merge --no-ff "pr-$pr" -m "Merge #$pr into batch"
    done
    ```
@@ -66,7 +72,8 @@ started yet".
    `test (linux)` log that the suite really ran. Then merge it with a **merge
    commit** (`gh pr merge <batch> --merge --delete-branch --match-head-commit <sha>`),
    never squash or rebase. The component PRs' head commits are then in
-   `master`, so GitHub marks each one merged and closes the issues it fixes.
+   `master`, so GitHub marks each one merged. Check that each issue the batch
+   fixes is closed. Close any that isn't, with a comment naming the batch PR.
    Delete the local `pr-N` branches.
 
 A component PR pushed to after it was batched is no longer the commit in the
