@@ -155,7 +155,7 @@ Arguments:
 | `ef:` | (optional) HNSW search width — higher = better recall, more work |
 | `rerank:` | (optional) re-score this many ANN candidates with full-precision vectors before returning the top `k` |
 
-A text query is embedded with the same model as the field's `@vectorize`. A raw-vector query works on any vector field and must match the field dimension.
+A text query is embedded with the same model as the field's `@vectorize`. A raw-vector query works on any vector field and must match the field dimension. (Text after `//` below is a note for the reader, not query syntax.)
 
 ```query
 // text query (field must have @vectorize)

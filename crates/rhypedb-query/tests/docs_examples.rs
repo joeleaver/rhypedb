@@ -1,6 +1,8 @@
-//! Every query and schema example in the user docs (`docs/src/*.md`) goes
-//! through the real parser, so an example the language does not accept fails
-//! here instead of on a reader's first try (GH #65).
+//! Every query and schema example in the user docs (`docs/src/*.md`) and the
+//! repository README goes through the real parser, so an example the language
+//! does not accept fails here instead of on a reader's first try (GH #65).
+//! This checks syntax only: an example that parses but does something other
+//! than its prose says (links from the wrong object, say) is not caught.
 //!
 //! Every fenced block in the docs states what it holds in its info string:
 //!
@@ -43,8 +45,8 @@ struct Statement {
     text: String,
 }
 
-fn docs_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src")
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 /// The fenced blocks of one Markdown file. An unterminated fence is an error.
@@ -303,7 +305,7 @@ fn check_file(name: &str, markdown: &str, checked: &mut Checked, errors: &mut St
 
 #[test]
 fn every_docs_example_parses() {
-    let dir = docs_dir();
+    let dir = repo_root().join("docs/src");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
         .map(|entry| entry.expect("dir entry").path())
@@ -311,6 +313,7 @@ fn every_docs_example_parses() {
         .collect();
     files.sort();
     assert!(files.len() > 5, "found only {} Markdown files in {}", files.len(), dir.display());
+    files.push(repo_root().join("README.md"));
 
     let mut checked = Checked::default();
     let mut errors = String::new();
