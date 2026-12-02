@@ -218,6 +218,16 @@ User.get(1).favorite_movies.link(Movie.get(42), { rating: 4.5 })
 User.get(1).friends.unlink(User.get(2))
 ```
 
+The link is made on the source object's relation field to the target's type. When the source type has only one such field, it is found automatically. When it has several (a `parent` and its `@inverse` `children`, both pointing to `Page`), name the field first; the unnamed form is then an error that asks you to:
+
+```
+Page.get(7).link(.parent, Page.get(3))
+Page.get(7).link(.related, Page.get(9), { weight: 0.5 })
+Page.get(7).unlink(.parent, Page.get(3))
+```
+
+A named field must be a relation field of the source type that points to the target's type.
+
 ### Pagination — `.offset`, `.limit`
 
 ```
