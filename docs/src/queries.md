@@ -229,6 +229,25 @@ User.get(1).favorite_movies.link(Movie.get(42), { rating: 4.5 })
 User.get(1).friends.unlink(User.get(2))
 ```
 
+The link is made on the source object's relation field to the target's type. When the source type has only one such field, it is found automatically. When it has several (a `parent` and a `related`, both pointing to `Page`), name the field first; the unnamed form is then an error that asks you to:
+
+```
+Page.get(7).link(.parent, Page.get(3))
+Page.get(7).link(.related, Page.get(9), { weight: 0.5 })
+Page.get(7).unlink(.parent, Page.get(3))
+```
+
+A named field must be a relation field of the source type that points to the target's type.
+
+An `@inverse` field can't be linked or unlinked directly: it has no edges of its own, and shows the links made through the forward field it names. Link from the forward side instead. With `parent: Page` and `children: [Page] @inverse(Page.parent)`, to make page 7 a child of page 3:
+
+```
+Page.get(7).link(.parent, Page.get(3))     // page 3's children now include 7
+Page.get(3).link(.children, Page.get(7))   // error: link from the other side
+```
+
+An inverse field still counts when the unnamed form looks for a field, so a type with both `parent` and `children` must name the field.
+
 ### Pagination — `.offset`, `.limit`
 
 ```

@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::error::{QueryError, QueryResult};
 
 mod id_list;
+mod link;
 
 /// Parse a query string into a Query AST.
 ///
@@ -20,8 +21,8 @@ mod id_list;
 ///           | "matches(" field "," STRING "," "k:" INT ")"
 ///           | "update(" object ")"
 ///           | "delete()"
-///           | "link(" IDENT ".get(" INT ")" ["," object] ")"
-///           | "unlink(" IDENT ".get(" INT ")" ")"
+///           | "link(" ["." FIELD ","] IDENT ".get(" INT ")" ["," object] ")"
+///           | "unlink(" ["." FIELD ","] IDENT ".get(" INT ")" ")"
 ///           | "limit(" INT ")"
 ///           | "offset(" INT ")"
 ///           | IDENT                          (traverse)
@@ -782,44 +783,8 @@ impl<'a> Parser<'a> {
                 self.expect_char(')')?;
                 Ok(Step::Delete)
             }
-            "link" => {
-                self.expect_char('(')?;
-                let target_type = self.parse_ident()?;
-                self.expect_char('.')?;
-                self.expect_str("get")?;
-                self.expect_char('(')?;
-                let target_id = self.parse_int()? as u64;
-                self.expect_char(')')?;
-
-                self.skip_ws();
-                let edge_fields = if self.peek() == Some(',') {
-                    self.advance();
-                    self.parse_object()?
-                } else {
-                    HashMap::new()
-                };
-                self.expect_char(')')?;
-
-                Ok(Step::Link {
-                    target_type,
-                    target_id,
-                    edge_fields,
-                })
-            }
-            "unlink" => {
-                self.expect_char('(')?;
-                let target_type = self.parse_ident()?;
-                self.expect_char('.')?;
-                self.expect_str("get")?;
-                self.expect_char('(')?;
-                let target_id = self.parse_int()? as u64;
-                self.expect_char(')')?;
-                self.expect_char(')')?;
-                Ok(Step::Unlink {
-                    target_type,
-                    target_id,
-                })
-            }
+            "link" => self.parse_link_args(),
+            "unlink" => self.parse_unlink_args(),
             "limit" => {
                 self.expect_char('(')?;
                 let count = self.parse_count()?;
@@ -1182,6 +1147,7 @@ mod tests {
         );
         match &q.steps[1] {
             Step::Link {
+                field_name: None,
                 target_type,
                 target_id,
                 edge_fields,
@@ -1200,6 +1166,7 @@ mod tests {
         assert_eq!(q.steps.len(), 2);
         match &q.steps[1] {
             Step::Unlink {
+                field_name: None,
                 target_type,
                 target_id,
             } => {
