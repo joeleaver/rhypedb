@@ -1,8 +1,8 @@
 //! The arguments of the `.link(...)` and `.unlink(...)` steps.
 //!
 //! ```text
-//! link   = "link("   [ "." FIELD "," ] IDENT ".get(" INT ")" [ "," object ] ")"
-//! unlink = "unlink(" [ "." FIELD "," ] IDENT ".get(" INT ")" ")"
+//! link   = "link("   [ "." FIELD "," ] IDENT ".get(" ID ")" [ "," object ] ")"
+//! unlink = "unlink(" [ "." FIELD "," ] IDENT ".get(" ID ")" ")"
 //! ```
 //!
 //! The optional leading `.field` names the source's relation field. Without
@@ -69,7 +69,7 @@ impl Parser<'_> {
         self.expect_char('.')?;
         self.expect_str("get")?;
         self.expect_char('(')?;
-        let target_id = self.parse_int()? as u64;
+        let target_id = self.parse_id()?;
         self.expect_char(')')?;
         Ok((target_type, target_id))
     }
