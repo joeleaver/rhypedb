@@ -565,8 +565,9 @@ fn smoke_no_crash_indexes_all_in_one_pass() {
 
 /// W1 (Overboard cmqsjn33n) — DEFERRED; not yet recoverable, so `#[ignore]`d.
 ///
-/// The production enqueue is server-side and best-effort (`server/lib.rs`:
-/// `let _ = vectorizer.enqueue(...)`), NOT transactional with the object commit.
+/// The production enqueue runs in the engine right after the object's commit
+/// (`auto_vectorize.rs`, for a database with an attached vectorizer), in its
+/// own transaction — NOT transactional with the object commit.
 /// A crash in the commit->enqueue gap leaves a committed `@vectorize` object with
 /// NO vector AND NO `Pending` state marker, so `reconcile_pending_jobs` (which
 /// scans the `vector_state` keyspace) cannot find it. This harness drives
