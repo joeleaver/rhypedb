@@ -21,6 +21,7 @@ use crate::fulltext::{
 mod fulltext_build;
 mod guard_view;
 mod guarded;
+mod head;
 mod inverse_link;
 mod versions;
 #[cfg(test)]
