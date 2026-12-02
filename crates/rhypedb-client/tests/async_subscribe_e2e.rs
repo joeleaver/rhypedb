@@ -28,6 +28,7 @@ fn event_payload(kind: &str, type_name: &str, id: u64, version: u64) -> Vec<u8> 
         version: version.to_string(),
         fields: Some(fields),
         origin: None,
+        edge: None,
     };
     serde_json::to_vec(&we).unwrap()
 }
@@ -42,6 +43,7 @@ fn event_with_origin(id: u64, origin: Option<&str>) -> Vec<u8> {
         version: "1".to_string(),
         fields: None,
         origin: origin.map(str::to_string),
+        edge: None,
     })
     .unwrap()
 }
@@ -184,6 +186,7 @@ async fn malformed_event_errors_but_keeps_subscription_live() {
             version: "1".to_string(),
             fields: None,
             origin: None,
+            edge: None,
         })
         .unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &bad_kind).unwrap();
@@ -196,6 +199,7 @@ async fn malformed_event_errors_but_keeps_subscription_live() {
             version: "1".to_string(),
             fields: None,
             origin: Some("0x2a".to_string()),
+            edge: None,
         })
         .unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &bad_origin).unwrap();
@@ -233,6 +237,7 @@ async fn unknown_event_format_tag_is_rejected() {
             version: "1".to_string(),
             fields: None,
             origin: None,
+            edge: None,
         })
         .unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &future).unwrap();

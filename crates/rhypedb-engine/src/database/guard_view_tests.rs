@@ -139,7 +139,7 @@ fn a_linked_object_changed_after_the_snapshot_is_seen_by_the_retry() {
     );
     // link_if does not write the post's blob: the pins alone protect it.
     assert!(
-        !db.link_if("Post", p, "editors", other, None, &guard)
+        !db.link_if("Post", p, "editors", other, None, None, &guard)
             .unwrap()
     );
     assert_eq!(calls.get(), 2);

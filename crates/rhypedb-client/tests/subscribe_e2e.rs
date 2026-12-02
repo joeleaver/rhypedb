@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 
-use rhypedb_client::{ChangeKind, Client, Error, Notification, SubscriptionFilter};
-use rhypedb_wire::protocol::{self, sync as wire_sync, WireEvent};
+use rhypedb_client::{ChangeKind, Client, EdgeChange, EdgeOp, Error, Notification, SubscriptionFilter};
+use rhypedb_wire::protocol::{self, sync as wire_sync, WireEdge, WireEvent};
 
 /// Build a `RESP_EVENT` payload (canonical `WireEvent` JSON) for one change.
 fn event_payload(kind: &str, type_name: &str, id: u64, version: u64) -> Vec<u8> {
@@ -24,6 +24,7 @@ fn event_payload(kind: &str, type_name: &str, id: u64, version: u64) -> Vec<u8> 
         version: version.to_string(),
         fields: Some(fields),
         origin: None,
+        edge: None,
     };
     serde_json::to_vec(&we).unwrap()
 }
@@ -180,6 +181,7 @@ fn malformed_event_errors_but_keeps_subscription_live() {
             version: "1".to_string(),
             fields: None,
             origin: None,
+            edge: None,
         })
         .unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &bad_kind).unwrap();
@@ -192,6 +194,7 @@ fn malformed_event_errors_but_keeps_subscription_live() {
             version: "1".to_string(),
             fields: None,
             origin: Some("0x2a".to_string()),
+            edge: None,
         })
         .unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &bad_origin).unwrap();
@@ -235,6 +238,7 @@ fn unknown_event_format_tag_is_rejected() {
             version: "1".to_string(),
             fields: None,
             origin: None,
+            edge: None,
         })
         .unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &future).unwrap();
@@ -263,6 +267,7 @@ fn event_origin_is_decoded_losslessly() {
         version: "9".to_string(),
         fields: None,
         origin: Some("9007199254740993".to_string()), // 2^53 + 1
+        edge: None,
     })
     .unwrap();
     let (addr, handle) = spawn_sub_server(move |mut sub| {
@@ -287,6 +292,62 @@ fn event_origin_is_decoded_losslessly() {
 }
 
 #[test]
+fn edge_event_decodes_and_a_malformed_edge_is_rejected() {
+    // A link/unlink event is an "update" with no fields and an `edge`; its
+    // peer id decodes losslessly. An unknown edge op is a protocol error.
+    fn edge_evt(op: &str, peer_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&WireEvent {
+            v: protocol::EVENT_FORMAT_TAG.to_string(),
+            kind: "update".to_string(),
+            type_name: "Page".to_string(),
+            id: "1".to_string(),
+            version: "4".to_string(),
+            fields: None,
+            origin: Some("7".to_string()),
+            edge: Some(WireEdge {
+                op: op.to_string(),
+                field: "parent".to_string(),
+                peer_type: "Page".to_string(),
+                peer_id: peer_id.to_string(),
+            }),
+        })
+        .unwrap()
+    }
+    let (addr, handle) = spawn_sub_server(|mut sub| {
+        let h = accept_subscribe(&mut sub);
+        let good = edge_evt("link", "9007199254740993"); // 2^53 + 1
+        wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &good).unwrap();
+        wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &edge_evt("relink", "2")).unwrap();
+    });
+
+    let client = Client::connect(addr).unwrap();
+    let mut sub = client.subscribe(SubscriptionFilter::for_type("Page")).unwrap();
+    match sub.next_event().unwrap() {
+        Notification::Change(c) => {
+            assert_eq!((c.kind, c.id, c.version, c.origin), (ChangeKind::Update, 1, 4, Some(7)));
+            assert_eq!(c.fields, None);
+            assert_eq!(
+                c.edge,
+                Some(EdgeChange {
+                    op: EdgeOp::Link,
+                    field: "parent".into(),
+                    peer_type: "Page".into(),
+                    peer_id: 9_007_199_254_740_993,
+                })
+            );
+        }
+        other => panic!("expected an edge change, got {other:?}"),
+    }
+    match sub.next_event() {
+        Err(Error::Deserialize(m)) => assert!(m.contains("edge op"), "got: {m}"),
+        other => panic!("expected an edge-op rejection, got {other:?}"),
+    }
+
+    drop(client);
+    handle.join().unwrap();
+}
+
+#[test]
 fn excluding_origin_drops_own_events_client_side() {
     // The wire subscribe filter can't carry exclude_origin, so the client applies
     // it locally: an event tagged with the excluded origin is dropped and the next
@@ -300,6 +361,7 @@ fn excluding_origin_drops_own_events_client_side() {
             version: "1".to_string(),
             fields: None,
             origin: origin.map(str::to_string),
+            edge: None,
         })
         .unwrap()
     }

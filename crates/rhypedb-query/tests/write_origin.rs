@@ -1,9 +1,9 @@
 //! A query's write origin (`ExecContext::origin`) is stamped on every change
 //! event its writes produce, exactly as the engine's `*_with_origin` verbs
 //! stamp it: creates, batch creates, updates and deletes (cascades included),
-//! on the point path, the filter-guarded (compare-and-set) path, and the
-//! rules-gated path alike. Link and unlink emit no change event. An untagged
-//! query stamps `None`, and a read-only query ignores the origin.
+//! links and unlinks, on the point path, the filter-guarded (compare-and-set)
+//! path, and the rules-gated path alike. An untagged query stamps `None`, and
+//! a read-only query ignores the origin.
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -14,7 +14,7 @@ use rhypedb_engine::database::Database;
 use rhypedb_query::executor::{ExecContext, QueryOutput, execute};
 use rhypedb_query::parser::parse_query;
 use rhypedb_schema::parser::parse_schema;
-use rhypedb_subscribe::{ChangeEvent, ChangeKind, SubscriptionFilter};
+use rhypedb_subscribe::{ChangeEvent, ChangeKind, EdgeOp, SubscriptionFilter};
 
 /// 2^53 + 1: an origin that only survives as an integer, never as a double.
 const ORIGIN: u64 = 9_007_199_254_740_993;
@@ -23,6 +23,7 @@ const SDL: &str = r#"
 type User {
     name: String @indexed
     ownerUid: String
+    friend: User
 }
 type Post {
     title: String
@@ -158,7 +159,7 @@ fn deletes_stamp_the_origin_on_every_cascade() {
 }
 
 #[test]
-fn link_and_unlink_emit_no_event_and_reads_ignore_the_origin() {
+fn link_and_unlink_stamp_the_origin_and_reads_ignore_it() {
     let f = fixture();
     let a = f.create_user("a");
     let QueryOutput::Single(post) = f.run(None, r#"Post.create({ title: "p" })"#) else {
@@ -166,16 +167,41 @@ fn link_and_unlink_emit_no_event_and_reads_ignore_the_origin() {
     };
     f.drain();
 
+    // Point path.
     f.run(Some(ORIGIN), &format!("Post.get({}).link(User.get({a}))", post.id));
     assert_eq!(f.db.get_links("Post", post.id, "author").unwrap().len(), 1, "linked");
     f.run(Some(ORIGIN), &format!("Post.get({}).unlink(User.get({a}))", post.id));
     assert!(f.db.get_links("Post", post.id, "author").unwrap().is_empty(), "unlinked");
+    let events = f.drain();
+    assert_eq!(
+        kinds_and_origins(&events),
+        [
+            (ChangeKind::Update, "Post", Some(ORIGIN)),
+            (ChangeKind::Update, "Post", Some(ORIGIN)),
+        ]
+    );
+    let ops: Vec<_> = events.iter().map(|e| e.edge.as_ref().unwrap().op).collect();
+    assert_eq!(ops, [EdgeOp::Link, EdgeOp::Unlink]);
+
+    // Filter-guarded path, and an untagged link.
+    f.run(Some(13), &format!(r#"Post.filter(.title == "p").link(User.get({a}))"#));
+    f.run(None, &format!("Post.get({}).unlink(User.get({a}))", post.id));
+    assert_eq!(
+        kinds_and_origins(&f.drain()),
+        [
+            (ChangeKind::Update, "Post", Some(13)),
+            (ChangeKind::Update, "Post", None),
+        ]
+    );
+
+    // A filter that matches nothing links nothing and publishes nothing.
+    f.run(Some(13), &format!(r#"Post.filter(.title == "none").link(User.get({a}))"#));
     // A read with an origin is just a read.
     let QueryOutput::Objects(rows) = f.run(Some(ORIGIN), "User.filter(.name == \"a\")") else {
         panic!("a filter returns objects")
     };
     assert_eq!(rows.len(), 1);
-    assert!(f.drain().is_empty(), "link, unlink and reads publish nothing");
+    assert!(f.drain().is_empty(), "an empty link and a read publish nothing");
 }
 
 #[test]
@@ -200,4 +226,13 @@ fn rules_gated_writes_stamp_the_origin() {
             (ChangeKind::Delete, "User", Some(ORIGIN)),
         ]
     );
+
+    // A gated link runs through `link_if` and stamps the origin too.
+    let b = f.create_user("b");
+    let other = f.create_user("c");
+    let q = parse_query(&format!("User.get({b}).link(.friend, User.get({other}))")).unwrap();
+    execute(&ctx, &q).unwrap();
+    let events = f.drain();
+    assert_eq!(kinds_and_origins(&events), [(ChangeKind::Update, "User", Some(ORIGIN))]);
+    assert_eq!(events[0].edge.as_ref().unwrap().op, EdgeOp::Link);
 }

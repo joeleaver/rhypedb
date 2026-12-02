@@ -171,6 +171,48 @@ test("origin decodes losslessly past 2^53; absent → undefined; malformed rejec
   }
 });
 
+test("an edge event decodes with a lossless peer id; a bad edge op rejects", async () => {
+  const bigPeer = 9_007_199_254_740_993n; // 2^53 + 1
+  const evt = (op: string): Buffer =>
+    Buffer.from(
+      JSON.stringify({
+        v: EVENT_FORMAT_TAG,
+        kind: "update",
+        type: "Page",
+        id: "1",
+        version: "4",
+        origin: "7",
+        edge: { op, field: "parent", peer_type: "Page", peer_id: bigPeer.toString() },
+      }),
+      "utf8",
+    );
+  const { port, server } = await spawnSubServer((sub) => {
+    ackSubscribe(sub, {
+      afterAck: () => {
+        sub.write(encodeFrame(1, Resp.Event, evt("unlink")));
+        sub.write(encodeFrame(1, Resp.Event, evt("relink")));
+        sub.write(encodeFrame(1, Resp.Event, eventPayload("create", "Page", 2n, 5n)));
+      },
+    });
+  });
+  const client = await AsyncClient.connect({ host: "127.0.0.1", port });
+  try {
+    const sub = await client.subscribe(SubscriptionFilter.all());
+    const n1 = (await sub.next()).value as Notification;
+    assert.ok(n1.type === "change");
+    assert.equal(n1.change.kind, "update");
+    assert.equal(n1.change.fields, undefined);
+    assert.deepEqual(n1.change.edge, { op: "unlink", field: "parent", peerType: "Page", peerId: bigPeer });
+    await assert.rejects(sub.next(), (e: unknown) => e instanceof RhypedbError && e.code === "decode");
+    const n3 = (await sub.next()).value as Notification;
+    assert.ok(n3.type === "change" && n3.change.id === 2n && n3.change.edge === undefined);
+    sub.close();
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
 test("excludingOrigin drops own-origin events client-side", async () => {
   const evt = (id: string, origin?: string): Buffer =>
     Buffer.from(

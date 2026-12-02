@@ -19,7 +19,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rhypedb_wire::protocol::{self, sync as wire_sync, WireEvent};
-use rhypedb_subscribe::{ChangeKind, SubscriptionFilter};
+use rhypedb_subscribe::{ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 
 use crate::{server_error, Error, Result};
 
@@ -54,6 +54,12 @@ pub struct ChangeNotification {
     /// cascade-deleted edge-only join row. Large 64-bit values may have lost
     /// precision in transit — re-query for exact values.
     pub fields: Option<HashMap<String, serde_json::Value>>,
+    /// The relationship change this event reports — a committed `link` or
+    /// `unlink`, delivered as an [`Update`](ChangeKind::Update) with no
+    /// `fields` — or `None` for any other event. The source of the link gets
+    /// one with its forward field; the target gets one per `@inverse` field
+    /// its type declares over the relation.
+    pub edge: Option<EdgeChange>,
 }
 
 impl ChangeNotification {
@@ -93,6 +99,10 @@ impl ChangeNotification {
             ),
             None => None,
         };
+        let edge = match w.edge {
+            Some(e) => Some(edge_from_wire(e)?),
+            None => None,
+        };
         Ok(ChangeNotification {
             kind,
             type_name: w.type_name,
@@ -100,8 +110,29 @@ impl ChangeNotification {
             version,
             origin,
             fields: w.fields,
+            edge,
         })
     }
+}
+
+/// Decode a wire edge descriptor. An unknown `op` or a malformed `peer_id` is
+/// a protocol error, like an unknown event kind.
+fn edge_from_wire(e: protocol::WireEdge) -> Result<EdgeChange> {
+    let op = match e.op.as_str() {
+        "link" => EdgeOp::Link,
+        "unlink" => EdgeOp::Unlink,
+        other => return Err(Error::Deserialize(format!("unknown edge op {other:?}"))),
+    };
+    let peer_id = e
+        .peer_id
+        .parse::<u64>()
+        .map_err(|_| Error::Deserialize(format!("invalid edge peer id {:?}", e.peer_id)))?;
+    Ok(EdgeChange {
+        op,
+        field: e.field,
+        peer_type: e.peer_type,
+        peer_id,
+    })
 }
 
 /// A live change-event subscription on a dedicated connection.

@@ -17,9 +17,9 @@
 //! version the write is based on, atomically with it, and re-decided on every
 //! retry. A denied object is `PermissionDenied` with nothing written for it.
 //!
-//! Update and delete stamp the statement's write origin (`ExecContext::origin`)
-//! on the change events they produce, as the engine's `*_with_origin` verbs
-//! do; link and unlink produce no change events, so they take none.
+//! Update, delete, link and unlink stamp the statement's write origin
+//! (`ExecContext::origin`) on the change events they produce, as the engine's
+//! `*_with_origin` verbs do.
 //!
 //! The guarantee is per object, not per statement: a multi-object write is a
 //! sequence of independent per-object transactions, each atomic with its own
@@ -191,16 +191,17 @@ pub(super) fn delete_one(
 pub(super) fn link_one(
     db: &Database,
     (guard, gate): (&WriteGuard<'_>, Option<&WriteGate<'_>>),
+    origin: Option<u64>,
     (source_type, id, field_name): (&str, u64, &str),
     target_id: u64,
     edge_fields: Option<&FieldMap>,
 ) -> QueryResult<bool> {
     if *guard == WriteGuard::Point && gate.is_none() {
-        db.link(source_type, id, field_name, target_id, edge_fields.cloned())?;
+        db.link_with_origin(source_type, id, field_name, target_id, edge_fields.cloned(), origin)?;
         return Ok(true);
     }
     let check = engine_guard(predicates(guard), gate);
-    let linked = db.link_if(source_type, id, field_name, target_id, edge_fields, &check)?;
+    let linked = db.link_if(source_type, id, field_name, target_id, edge_fields, origin, &check)?;
     settle(guard, gate, (source_type, id), linked, true)?;
     Ok(linked)
 }
@@ -209,15 +210,16 @@ pub(super) fn link_one(
 pub(super) fn unlink_one(
     db: &Database,
     (guard, gate): (&WriteGuard<'_>, Option<&WriteGate<'_>>),
+    origin: Option<u64>,
     (source_type, id, field_name): (&str, u64, &str),
     target_id: u64,
 ) -> QueryResult<bool> {
     if *guard == WriteGuard::Point && gate.is_none() {
-        db.unlink(source_type, id, field_name, target_id)?;
+        db.unlink_with_origin(source_type, id, field_name, target_id, origin)?;
         return Ok(true);
     }
     let check = engine_guard(predicates(guard), gate);
-    let unlinked = db.unlink_if(source_type, id, field_name, target_id, &check)?;
+    let unlinked = db.unlink_if(source_type, id, field_name, target_id, origin, &check)?;
     // An unguarded unlink from a missing source is a no-op, not an error; a gated point unlink
     // keeps that (there is no edge to remove, so nothing to authorize).
     settle(guard, gate, (source_type, id), unlinked, false)?;

@@ -3317,6 +3317,7 @@ mod tcp_tests {
             object_id: 1,
             fields: Some(fields),
             origin: None,
+            edge: None,
         };
         let dropped = Arc::new(AtomicU64::new(0));
         let d2 = Arc::clone(&dropped);

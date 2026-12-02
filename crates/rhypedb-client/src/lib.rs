@@ -56,7 +56,7 @@ pub use query::{Query, Row, Score};
 pub use subscription::{ChangeNotification, Notification, Subscription, SubscriptionStopper};
 // Re-export the filter model so callers can build subscriptions without naming
 // `rhypedb-subscribe` (which is tokio-free, so the client stays runtime-free).
-pub use rhypedb_subscribe::{ChangeKind, SubscriptionFilter};
+pub use rhypedb_subscribe::{ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 // `Prepared` is a `pub` item in this crate root (it is branded with the issuing
 // client), so it is exported as `rhypedb_client::Prepared` directly.
 
