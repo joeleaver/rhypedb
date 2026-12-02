@@ -23,6 +23,15 @@ impl LsmCore {
         Ok(())
     }
 
+    /// Write a key-value pair that never makes `txn` fail its commit with
+    /// `WriteConflict`, while later transactions still conflict with it. The
+    /// value committed last wins. See
+    /// [`Transaction::record_put_unchecked`] for when this is sound.
+    pub fn put_unchecked(&self, txn: &mut Transaction, user_key: &[u8], value: Bytes) -> Result<()> {
+        txn.record_put_unchecked(Bytes::copy_from_slice(user_key), value);
+        Ok(())
+    }
+
     /// Delete a key within a transaction.
     pub fn delete(&self, txn: &mut Transaction, user_key: &[u8]) -> Result<()> {
         // Buffer a tombstone; applied at commit (see `put` / `commit`).

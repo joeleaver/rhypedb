@@ -342,3 +342,68 @@ fn conflict_token_ignores_readers_with_a_later_snapshot() {
     reader.record_put(Bytes::from("obj"), Bytes::from("v"));
     tm.commit(&mut reader, noop_apply).unwrap();
 }
+
+#[test]
+fn unchecked_put_never_fails_its_own_commit() {
+    let tm = TransactionManager::new();
+    let mut fg = tm.begin();
+    let mut worker = tm.begin();
+    worker.record_put(Bytes::from("marker"), Bytes::from("done"));
+    tm.commit(&mut worker, noop_apply).unwrap();
+
+    // `fg`'s snapshot predates the worker's commit to the same key, which a
+    // checked put would lose to. The unchecked put commits, and is applied.
+    fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
+    let mut applied = Vec::new();
+    tm.commit(&mut fg, |_, writes| {
+        applied.extend(writes.iter().cloned());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(applied, [(Bytes::from("marker"), Some(Bytes::from("owed")))]);
+}
+
+#[test]
+fn an_older_writer_conflicts_with_a_committed_unchecked_put() {
+    let tm = TransactionManager::new();
+    let mut worker = tm.begin();
+    let mut fg = tm.begin();
+    fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
+    tm.commit(&mut fg, noop_apply).unwrap();
+
+    // The worker decided on a snapshot that did not see the re-asserted
+    // marker: its write to that key must fail so it can notice.
+    worker.record_put(Bytes::from("marker"), Bytes::from("done"));
+    assert!(matches!(tm.commit(&mut worker, noop_apply), Err(Error::WriteConflict)));
+}
+
+#[test]
+fn an_unchecked_put_leaves_the_other_keys_checked() {
+    let tm = TransactionManager::new();
+    let mut fg = tm.begin();
+    let mut other = tm.begin();
+    other.record_put(Bytes::from("row"), Bytes::from("theirs"));
+    tm.commit(&mut other, noop_apply).unwrap();
+
+    fg.record_put(Bytes::from("row"), Bytes::from("mine"));
+    fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
+    assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
+}
+
+#[test]
+fn a_later_checked_write_of_the_key_is_checked_again() {
+    for checked_last in [
+        |t: &mut Transaction| t.record_put(Bytes::from("marker"), Bytes::from("v")),
+        |t: &mut Transaction| t.record_delete(Bytes::from("marker")),
+    ] {
+        let tm = TransactionManager::new();
+        let mut fg = tm.begin();
+        let mut other = tm.begin();
+        other.record_put(Bytes::from("marker"), Bytes::from("theirs"));
+        tm.commit(&mut other, noop_apply).unwrap();
+
+        fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
+        checked_last(&mut fg);
+        assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
+    }
+}
