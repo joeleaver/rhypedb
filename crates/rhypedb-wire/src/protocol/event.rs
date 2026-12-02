@@ -22,7 +22,8 @@ use super::EVENT_FORMAT_TAG;
 ///   only a cascade-deleted pure edge-only join row (no scalar fields) omits
 ///   them. For authoritative values, re-query.
 /// - `edge` is present only on a relationship change (a committed `link` or
-///   `unlink`): an `"update"` with no `fields` (see [`WireEdge`]).
+///   `unlink`): an `"update"` whose `fields` are the object's as of that
+///   commit (see [`WireEdge`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WireEvent {
     /// Format tag, [`EVENT_FORMAT_TAG`].
@@ -46,7 +47,7 @@ pub struct WireEvent {
     pub origin: Option<String>,
     /// The relationship change this event reports, or absent for any other
     /// event. Additive like `origin` (no [`EVENT_FORMAT_TAG`] bump): an older
-    /// client ignores the key and sees a plain `"update"` with no `fields`.
+    /// client ignores the key and sees a plain `"update"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<WireEdge>,
 }
@@ -134,6 +135,7 @@ mod tests {
             fields: Some(fields),
             origin: Some(9_007_199_254_740_993), // 2^53 + 1: also lossless as a decimal string
             edge: None,
+            peer_fields: None,
         };
         let mut buf = Vec::new();
         encode_event_payload_into(&ev, &mut buf);
@@ -161,6 +163,7 @@ mod tests {
             fields: None,
             origin: None,
             edge: None,
+            peer_fields: None,
         };
         let mut dbuf = Vec::new();
         encode_event_payload_into(&del_no_fields, &mut dbuf);
@@ -186,6 +189,7 @@ mod tests {
             }),
             origin: None,
             edge: None,
+            peer_fields: None,
         };
         let mut dbuf2 = Vec::new();
         encode_event_payload_into(&del_with_fields, &mut dbuf2);
@@ -204,7 +208,7 @@ mod tests {
             kind: ChangeKind::Update,
             type_name: "Page".into(),
             object_id: 1,
-            fields: None,
+            fields: Some(HashMap::from([("title".to_string(), serde_json::json!("child"))])),
             origin: Some(3),
             edge: Some(EdgeChange {
                 op: EdgeOp::Unlink,
@@ -212,13 +216,19 @@ mod tests {
                 peer_type: "Page".into(),
                 peer_id: 9_007_199_254_740_993, // 2^53 + 1: lossless as a decimal string
             }),
+            peer_fields: Some(HashMap::from([(
+                "title".to_string(),
+                serde_json::json!("peer-only"),
+            )])),
         };
         let mut buf = Vec::new();
         encode_event_payload_into(&ev, &mut buf);
         let json = String::from_utf8(buf.clone()).unwrap();
-        assert!(!json.contains("fields"), "an edge event has no fields: {json}");
+        // The peer's snapshot is the server's authorization input, never sent.
+        assert!(!json.contains("peer-only"), "{json}");
         let wire = decode_event_payload(&buf).unwrap();
         assert_eq!(wire.kind, "update");
+        assert_eq!(wire.fields.as_ref().unwrap()["title"], serde_json::json!("child"));
         assert_eq!(wire.origin.as_deref(), Some("3"));
         assert_eq!(
             wire.edge,
@@ -245,6 +255,6 @@ mod tests {
         }
         let old_view: OldWireEvent = serde_json::from_slice(&buf).unwrap();
         assert_eq!((old_view.kind.as_str(), old_view.id.as_str()), ("update", "1"));
-        assert!(old_view.fields.is_none());
+        assert!(old_view.fields.is_some_and(|f| f["title"] == "child"));
     }
 }

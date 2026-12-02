@@ -55,10 +55,13 @@ pub struct ChangeNotification {
     /// precision in transit — re-query for exact values.
     pub fields: Option<HashMap<String, serde_json::Value>>,
     /// The relationship change this event reports — a committed `link` or
-    /// `unlink`, delivered as an [`Update`](ChangeKind::Update) with no
-    /// `fields` — or `None` for any other event. The source of the link gets
-    /// one with its forward field; the target gets one per `@inverse` field
-    /// its type declares over the relation.
+    /// `unlink`, delivered as an [`Update`](ChangeKind::Update) whose `fields`
+    /// are the object's as of that commit — or `None` for any other event. The
+    /// source of the link gets one with its forward field; the target gets one
+    /// per `@inverse` field its type declares over the relation. A kind of
+    /// relationship change this client does not know (an `op` a newer server
+    /// sends) also decodes to `None`: the event is then a plain update, as a
+    /// client from before edges sees every edge event.
     pub edge: Option<EdgeChange>,
 }
 
@@ -100,7 +103,7 @@ impl ChangeNotification {
             None => None,
         };
         let edge = match w.edge {
-            Some(e) => Some(edge_from_wire(e)?),
+            Some(e) => edge_from_wire(e)?,
             None => None,
         };
         Ok(ChangeNotification {
@@ -115,24 +118,27 @@ impl ChangeNotification {
     }
 }
 
-/// Decode a wire edge descriptor. An unknown `op` or a malformed `peer_id` is
-/// a protocol error, like an unknown event kind.
-fn edge_from_wire(e: protocol::WireEdge) -> Result<EdgeChange> {
+/// Decode a wire edge descriptor. An `op` this client does not know is
+/// `None`, not an error: the envelope's `kind` is still one it knows, so the
+/// event stays a usable update (an unknown event kind, by contrast, leaves
+/// nothing to deliver). A malformed `peer_id` on a known op is a protocol
+/// error.
+fn edge_from_wire(e: protocol::WireEdge) -> Result<Option<EdgeChange>> {
     let op = match e.op.as_str() {
         "link" => EdgeOp::Link,
         "unlink" => EdgeOp::Unlink,
-        other => return Err(Error::Deserialize(format!("unknown edge op {other:?}"))),
+        _ => return Ok(None),
     };
     let peer_id = e
         .peer_id
         .parse::<u64>()
         .map_err(|_| Error::Deserialize(format!("invalid edge peer id {:?}", e.peer_id)))?;
-    Ok(EdgeChange {
+    Ok(Some(EdgeChange {
         op,
         field: e.field,
         peer_type: e.peer_type,
         peer_id,
-    })
+    }))
 }
 
 /// A live change-event subscription on a dedicated connection.

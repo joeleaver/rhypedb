@@ -363,6 +363,27 @@ pub fn event_read_allowed(
     rules.evaluate(Op::Read, type_name, principal, &res).is_allow()
 }
 
+/// [`event_read_allowed`] for a whole change event: may `principal` read the object it is about,
+/// and, for a relationship change (`event.edge`), the object at the edge's other end too? A query
+/// never shows a reader a linked object the read rules hide from them, so an edge event, which
+/// names that object (`peer_type` / `peer_id`), must not either. Both ends are checked against
+/// their snapshots as of the event's commit ([`ChangeEvent::fields`] and
+/// [`ChangeEvent::peer_fields`]); a missing snapshot fails closed. This is the check a
+/// subscription delivery makes.
+///
+/// [`ChangeEvent::fields`]: rhypedb_subscribe::ChangeEvent::fields
+/// [`ChangeEvent::peer_fields`]: rhypedb_subscribe::ChangeEvent::peer_fields
+pub fn change_event_read_allowed(
+    rules: &RulesProgram,
+    principal: &rhypedb_authz::Principal,
+    event: &rhypedb_subscribe::ChangeEvent,
+) -> bool {
+    event_read_allowed(rules, principal, &event.type_name, event.fields.as_ref())
+        && event.edge.as_ref().is_none_or(|edge| {
+            event_read_allowed(rules, principal, &edge.peer_type, event.peer_fields.as_ref())
+        })
+}
+
 fn decide(
     rules: &RulesProgram,
     op: Op,
@@ -386,3 +407,6 @@ fn denied(op: Op, type_name: &str) -> QueryError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod event_tests;

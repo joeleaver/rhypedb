@@ -7059,6 +7059,7 @@ impl DatabaseCore {
             None
         };
 
+        let pin = self.edge_event_pin();
         let version = self.storage.commit(&mut txn).map_err(|e| {
             if let Some(generation) = bumped {
                 self.rollback_version(source_type_id, source_id, generation);
@@ -7083,7 +7084,7 @@ impl DatabaseCore {
         let mut edges: Vec<EdgeWrite<'_>> =
             replaced.iter().map(|&old| edge(EdgeOp::Unlink, old)).collect();
         edges.push(edge(EdgeOp::Link, target_id));
-        self.publish_edge_writes(version, origin, &edges);
+        self.publish_edge_writes(version, origin, &edges, pin);
 
         Ok(true)
     }
@@ -7157,6 +7158,31 @@ impl DatabaseCore {
             });
         }
 
+        // The relation as the schema declares it, for the change event's
+        // target type. One the schema does not declare is refused, as `link`
+        // refuses it (a retired one already was, above).
+        let (field, rel) = match self
+            .schema
+            .get_type(source_type)
+            .and_then(|t| t.get_field(field_name))
+        {
+            Some(f) => match &f.field_type {
+                FieldType::Relation(r) => (f, r),
+                _ => {
+                    return Err(EngineError::FieldNotFound {
+                        type_name: source_type.into(),
+                        field: field_name.into(),
+                    });
+                }
+            },
+            None => {
+                return Err(EngineError::FieldNotFound {
+                    type_name: source_type.into(),
+                    field: field_name.into(),
+                });
+            }
+        };
+
         let mut txn = self.storage.begin_txn();
         if let Some(g) = guard
             && !self.guard_accepts(&mut txn, (source_type, source_type_id), source_id, g)?
@@ -7171,12 +7197,9 @@ impl DatabaseCore {
         // nothing, so it publishes nothing. (A concurrent link or unlink of the
         // same edge writes the same key, so the commit conflicts with it.)
         let existed = self.storage.get(&txn, &edge_key)?.is_some();
-        let field = self.schema.get_type(source_type).and_then(|t| t.get_field(field_name));
         // Removing a to-one link changes a peer id the source's other reverse
         // edges carry (see `link`). Only when the edge exists.
-        let to_one = field.is_some_and(
-            |f| matches!(&f.field_type, FieldType::Relation(r) if !r.is_many) && f.inverse().is_none(),
-        );
+        let to_one = !rel.is_many && field.inverse().is_none();
 
         self.storage.delete(&mut txn, &edge_key)?;
         self.storage.delete(&mut txn, &rev_key)?;
@@ -7195,6 +7218,7 @@ impl DatabaseCore {
             None
         };
 
+        let pin = self.edge_event_pin();
         let version = self.storage.commit(&mut txn).map_err(|e| {
             if let Some(generation) = bumped {
                 self.rollback_version(source_type_id, source_id, generation);
@@ -7209,24 +7233,19 @@ impl DatabaseCore {
         }
 
         if existed {
-            let target_type = field.and_then(|f| match &f.field_type {
-                FieldType::Relation(r) => Some(r.target_type.as_str()),
-                _ => None,
-            });
-            if let Some(target_type) = target_type {
-                self.publish_edge_writes(
-                    version,
-                    origin,
-                    &[EdgeWrite {
-                        op: EdgeOp::Unlink,
-                        source_type,
-                        source_id,
-                        field: field_name,
-                        target_type,
-                        target_id,
-                    }],
-                );
-            }
+            self.publish_edge_writes(
+                version,
+                origin,
+                &[EdgeWrite {
+                    op: EdgeOp::Unlink,
+                    source_type,
+                    source_id,
+                    field: field_name,
+                    target_type: &rel.target_type,
+                    target_id,
+                }],
+                pin,
+            );
         }
 
         Ok(true)

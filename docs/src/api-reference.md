@@ -418,19 +418,20 @@ but large 64-bit scalar field values may lose precision in a JS `JSON.parse` —
 **re-query for authoritative state**. `create`, `update`, and `delete` events all
 carry the object's scalar `fields`; a `delete` reports the deleted object's
 last-known values (so you can tell *which* object — by `slug`/identifier — went
-away). The exceptions: a cascade-deleted pure edge-only join row (a type with
-no scalar fields) carries no `fields`, and neither does a
-[relationship change](#relationship-changes).
+away). The exception: a cascade-deleted pure edge-only join row (a type with
+no scalar fields) carries no `fields`. A
+[relationship change](#relationship-changes) is an `update` that carries them
+too.
 
 #### Relationship changes
 
 A committed `.link()` or `.unlink()` (in process: `link`, `unlink`, `link_if`,
 `unlink_if` and their `_with_origin` forms) publishes an `update` event with an
-`edge` member and no `fields`:
+`edge` member:
 
 ```json
 { "v": "rhypedb-event-v1", "kind": "update", "type": "Page", "id": "1",
-  "version": "12", "origin": "9001",
+  "version": "12", "origin": "9001", "fields": { "title": "Intro" },
   "edge": { "op": "link", "field": "parent", "peer_type": "Page", "peer_id": "2" } }
 ```
 
@@ -448,6 +449,15 @@ A committed `.link()` or `.unlink()` (in process: `link`, `unlink`, `link_if`,
   reject an unknown kind.
 - **Version and origin.** The commit's version, shared by every event of that
   commit, and the write's [origin](#write-origins).
+- **Fields.** The object's scalar fields as of that commit, as an `update`
+  carries them. The link did not change them; they are there so that read rules
+  can authorize the event (below), and so that an older client sees an ordinary
+  update.
+- **Read rules.** On a server with security rules, a
+  subscriber receives an edge event only if it may read both the event's object
+  and the object at the other end of the edge (`peer_type` / `peer_id`), each
+  judged on its fields as of the commit. A query never shows a reader a linked
+  object it may not read, and an event names that object, so it must not either.
 - **Only what committed.** A guard that rejects, a failed link, and an unlink of
   an edge that does not exist publish nothing. Relinking a to-one relation that
   already points elsewhere publishes the `unlink` of the old edge (for the
@@ -456,14 +466,17 @@ A committed `.link()` or `.unlink()` (in process: `link`, `unlink`, `link_if`,
   changed).
 - **Compatibility.** `edge` is additive, like `origin`: the format tag stays
   `rhypedb-event-v1`, and an older client decodes such an event as a plain
-  `update` with no `fields`. `peer_id` is a decimal string, like `id`. The Rust
-  client exposes it as `ChangeNotification::edge` (`EdgeChange { op, field,
-  peer_type, peer_id }`), the TypeScript client as `change.edge`
-  (`{ op, field, peerType, peerId }`).
+  `update`. `peer_id` is a decimal string, like `id`. The Rust client exposes it
+  as `ChangeNotification::edge` (`EdgeChange { op, field, peer_type, peer_id }`),
+  the TypeScript client as `change.edge` (`{ op, field, peerType, peerId }`).
+  Both decode an `op` they do not know (from a newer server) as no `edge` at
+  all, so the event stays a plain update rather than failing the subscription.
 
-A delete's cascade publishes `delete` events for the objects it removes only; a
-surviving object whose relationship to a deleted one disappeared gets no
-relationship event.
+Two writes change relationships without publishing edge events. A `create` that
+sets a relation inline publishes the new object's `create` only; the targets'
+`@inverse` fields gain it without an event of their own. And a delete's cascade
+publishes `delete` events for the objects it removes only; a surviving object
+whose relationship to a deleted one disappeared gets no relationship event.
 
 #### Backpressure & lag
 

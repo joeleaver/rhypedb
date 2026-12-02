@@ -293,8 +293,9 @@ fn event_origin_is_decoded_losslessly() {
 
 #[test]
 fn edge_event_decodes_and_a_malformed_edge_is_rejected() {
-    // A link/unlink event is an "update" with no fields and an `edge`; its
-    // peer id decodes losslessly. An unknown edge op is a protocol error.
+    // A link/unlink event is an "update" with the object's fields and an
+    // `edge`; its peer id decodes losslessly. An edge op this client does not
+    // know leaves a plain update; a malformed peer id is a protocol error.
     fn edge_evt(op: &str, peer_id: &str) -> Vec<u8> {
         serde_json::to_vec(&WireEvent {
             v: protocol::EVENT_FORMAT_TAG.to_string(),
@@ -302,7 +303,7 @@ fn edge_event_decodes_and_a_malformed_edge_is_rejected() {
             type_name: "Page".to_string(),
             id: "1".to_string(),
             version: "4".to_string(),
-            fields: None,
+            fields: Some(HashMap::from([("title".to_string(), serde_json::json!("t"))])),
             origin: Some("7".to_string()),
             edge: Some(WireEdge {
                 op: op.to_string(),
@@ -318,6 +319,7 @@ fn edge_event_decodes_and_a_malformed_edge_is_rejected() {
         let good = edge_evt("link", "9007199254740993"); // 2^53 + 1
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &good).unwrap();
         wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &edge_evt("relink", "2")).unwrap();
+        wire_sync::write_frame(&mut sub, h, protocol::RESP_EVENT, &edge_evt("link", "x")).unwrap();
     });
 
     let client = Client::connect(addr).unwrap();
@@ -325,7 +327,7 @@ fn edge_event_decodes_and_a_malformed_edge_is_rejected() {
     match sub.next_event().unwrap() {
         Notification::Change(c) => {
             assert_eq!((c.kind, c.id, c.version, c.origin), (ChangeKind::Update, 1, 4, Some(7)));
-            assert_eq!(c.fields, None);
+            assert_eq!(c.fields.unwrap()["title"], "t");
             assert_eq!(
                 c.edge,
                 Some(EdgeChange {
@@ -338,9 +340,16 @@ fn edge_event_decodes_and_a_malformed_edge_is_rejected() {
         }
         other => panic!("expected an edge change, got {other:?}"),
     }
+    match sub.next_event().unwrap() {
+        Notification::Change(c) => {
+            assert_eq!((c.kind, c.id, c.edge), (ChangeKind::Update, 1, None));
+            assert!(c.fields.is_some());
+        }
+        other => panic!("expected a plain update, got {other:?}"),
+    }
     match sub.next_event() {
-        Err(Error::Deserialize(m)) => assert!(m.contains("edge op"), "got: {m}"),
-        other => panic!("expected an edge-op rejection, got {other:?}"),
+        Err(Error::Deserialize(m)) => assert!(m.contains("edge peer id"), "got: {m}"),
+        other => panic!("expected a peer-id rejection, got {other:?}"),
     }
 
     drop(client);

@@ -1,7 +1,8 @@
 //! `link` / `unlink` and their guarded forms publish change events (GH #66):
-//! an `Update` with an `EdgeChange` and no fields, for the source and for each
-//! `@inverse` field of the target, at the commit's version, carrying the
-//! write's origin — and nothing when nothing commits.
+//! an `Update` with an `EdgeChange`, for the source and for each `@inverse`
+//! field of the target, at the commit's version, carrying the write's origin
+//! and both ends' fields as of that version — and nothing when nothing
+//! commits.
 
 use std::sync::mpsc::Receiver;
 
@@ -16,6 +17,7 @@ fn open(dir: &Path) -> Arc<Database> {
         type Tag {
             name: String
             pages: [Page] @inverse(Page.tags)
+            taggedPages: [Page] @inverse(Page.tags)
         }
         type Page {
             title: String
@@ -34,6 +36,15 @@ fn create(db: &Database, type_name: &str) -> u64 {
     db.create(type_name, FieldMap::new()).unwrap().id
 }
 
+fn titled(db: &Database, title: &str) -> u64 {
+    let fields = FieldMap::from([("title".to_string(), Value::String(title.into()))]);
+    db.create("Page", fields).unwrap().id
+}
+
+fn title(fields: &Option<HashMap<String, serde_json::Value>>) -> Option<&str> {
+    fields.as_ref()?.get("title")?.as_str()
+}
+
 /// Every event delivered so far. Publishing is synchronous with the commit,
 /// so everything a returned call published is already queued.
 fn drain(rx: &Receiver<ChangeEvent>) -> Vec<ChangeEvent> {
@@ -41,13 +52,14 @@ fn drain(rx: &Receiver<ChangeEvent>) -> Vec<ChangeEvent> {
 }
 
 /// `(type, id, edge)` of each event, after checking it is an edge event:
-/// an `Update` with no fields.
+/// an `Update` carrying both ends' fields.
 fn edges(events: &[ChangeEvent]) -> Vec<(&str, u64, EdgeChange)> {
     events
         .iter()
         .map(|e| {
             assert_eq!(e.kind, ChangeKind::Update, "{e:?}");
-            assert!(e.fields.is_none(), "an edge event carries no fields: {e:?}");
+            assert!(e.fields.is_some(), "an edge event carries its object's fields: {e:?}");
+            assert!(e.peer_fields.is_some(), "and its peer's: {e:?}");
             let edge = e.edge.clone().unwrap_or_else(|| panic!("not an edge event: {e:?}"));
             (e.type_name.as_str(), e.object_id, edge)
         })
@@ -77,6 +89,7 @@ fn link_publishes_for_the_source_and_each_inverse_target_at_the_commit_version()
         [
             ("Page", page, edge(EdgeOp::Link, "tags", "Tag", tag)),
             ("Tag", tag, edge(EdgeOp::Link, "pages", "Page", page)),
+            ("Tag", tag, edge(EdgeOp::Link, "taggedPages", "Page", page)),
         ]
     );
     // A to-many link commits once and queues no background work, so the
@@ -92,6 +105,7 @@ fn link_publishes_for_the_source_and_each_inverse_target_at_the_commit_version()
         [
             ("Page", page, edge(EdgeOp::Unlink, "tags", "Tag", tag)),
             ("Tag", tag, edge(EdgeOp::Unlink, "pages", "Page", page)),
+            ("Tag", tag, edge(EdgeOp::Unlink, "taggedPages", "Page", page)),
         ]
     );
     assert!(events.iter().all(|e| e.version > committed && e.origin.is_none()), "{events:?}");
@@ -185,6 +199,7 @@ fn guarded_link_and_unlink_publish_only_when_the_guard_accepts() {
         [
             ("Page", page, edge(EdgeOp::Link, "tags", "Tag", tag)),
             ("Tag", tag, edge(EdgeOp::Link, "pages", "Page", page)),
+            ("Tag", tag, edge(EdgeOp::Link, "taggedPages", "Page", page)),
         ]
     );
     assert!(events.iter().all(|e| e.origin == Some(3)));
@@ -200,6 +215,7 @@ fn guarded_link_and_unlink_publish_only_when_the_guard_accepts() {
         [
             ("Page", page, edge(EdgeOp::Unlink, "tags", "Tag", tag)),
             ("Tag", tag, edge(EdgeOp::Unlink, "pages", "Page", page)),
+            ("Tag", tag, edge(EdgeOp::Unlink, "taggedPages", "Page", page)),
         ]
     );
     assert!(events.iter().all(|e| e.origin == Some(4)));
@@ -231,7 +247,10 @@ fn subscription_filters_match_edge_events_by_their_header() {
     // The target's own subscriber hears of it through the inverse field.
     assert_eq!(
         edges(&drain(&target_rx)),
-        [("Tag", tag, edge(EdgeOp::Link, "pages", "Page", page))]
+        [
+            ("Tag", tag, edge(EdgeOp::Link, "pages", "Page", page)),
+            ("Tag", tag, edge(EdgeOp::Link, "taggedPages", "Page", page)),
+        ]
     );
     // An Update subscriber on the source's type gets the source event only.
     assert_eq!(
@@ -246,5 +265,42 @@ fn subscription_filters_match_edge_events_by_their_header() {
 
     // An untagged unlink reaches the origin-excluding subscriber.
     db.unlink("Page", page, "tags", tag).unwrap();
-    assert_eq!(drain(&mine_rx).len(), 2);
+    assert_eq!(drain(&mine_rx).len(), 3);
+}
+
+#[test]
+fn edge_events_carry_both_ends_fields_as_of_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (child, parent) = (titled(&db, "child"), titled(&db, "parent"));
+    let (_s, rx) = db.subscriptions().subscribe(SubscriptionFilter::all());
+
+    db.link("Page", child, "parent", parent, None).unwrap();
+    let events = drain(&rx);
+    let ends: Vec<_> = events
+        .iter()
+        .map(|e| (e.object_id, title(&e.fields), title(&e.peer_fields)))
+        .collect();
+    assert_eq!(
+        ends,
+        [(child, Some("child"), Some("parent")), (parent, Some("parent"), Some("child"))]
+    );
+}
+
+#[test]
+fn event_fields_are_read_at_the_given_version_not_the_latest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let page = titled(&db, "before");
+    let before = db.storage.read_snapshot();
+    let renamed = FieldMap::from([("title".to_string(), Value::String("after".into()))]);
+    db.update("Page", page, renamed).unwrap();
+    let after = db.storage.read_snapshot();
+
+    assert_eq!(title(&db.event_fields_at(before, ("Page", page))), Some("before"));
+    assert_eq!(title(&db.event_fields_at(after, ("Page", page))), Some("after"));
+    // Not there at that version (or of an unknown type): no fields, which a
+    // server's read rules deny.
+    assert_eq!(db.event_fields_at(before, ("Page", 9_999)), None);
+    assert_eq!(db.event_fields_at(after, ("Nope", page)), None);
 }

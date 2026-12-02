@@ -107,9 +107,12 @@ export interface ChangeNotification {
   fields?: Record<string, unknown>;
   /**
    * The relationship change this event reports — a committed link or unlink,
-   * delivered as an `"update"` with no `fields` — or absent for any other
-   * event. The link's source gets one with its forward field; the target gets
-   * one per `@inverse` field its type declares over the relation.
+   * delivered as an `"update"` whose `fields` are the object's as of that
+   * commit — or absent for any other event. The link's source gets one with
+   * its forward field; the target gets one per `@inverse` field its type
+   * declares over the relation. A kind of relationship change this client does
+   * not know (an `op` a newer server sends) is also absent: the event is then a
+   * plain update.
    */
   edge?: EdgeChange;
 }
@@ -160,15 +163,21 @@ function changeFromWire(w: WireEvent): ChangeNotification {
     }
   }
   if (w.fields !== undefined) out.fields = w.fields;
-  if (w.edge !== undefined) out.edge = edgeFromWire(w.edge);
+  if (w.edge !== undefined) {
+    const edge = edgeFromWire(w.edge);
+    if (edge !== undefined) out.edge = edge;
+  }
   return out;
 }
 
-/** Decode a wire edge; an unknown `op` or malformed `peer_id` is a decode error. */
-function edgeFromWire(e: WireEdge): EdgeChange {
-  if (e.op !== "link" && e.op !== "unlink") {
-    throw new RhypedbError("decode", `unknown edge op ${JSON.stringify(e.op)}`);
-  }
+/**
+ * Decode a wire edge. An `op` this client does not know (sent by a newer
+ * server) is `undefined`, not an error: the event's kind is one this client
+ * knows, so it stays a usable update, as a client from before edges sees every
+ * edge event. A malformed `peer_id` on a known op is a decode error.
+ */
+function edgeFromWire(e: WireEdge): EdgeChange | undefined {
+  if (e.op !== "link" && e.op !== "unlink") return undefined;
   let peerId: bigint;
   try {
     peerId = BigInt(e.peer_id);

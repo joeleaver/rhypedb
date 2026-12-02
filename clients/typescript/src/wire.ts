@@ -508,7 +508,8 @@ export interface WireEvent {
   fields?: Record<string, unknown>;
   /**
    * Present only on a relationship change (a committed link or unlink), an
-   * `"update"` with no `fields`. Additive: older clients ignore the key.
+   * `"update"` carrying the object's `fields` as of that commit. Additive:
+   * older clients ignore the key.
    */
   edge?: WireEdge;
 }

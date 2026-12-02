@@ -39,16 +39,21 @@ fn publish_with_builds_fields_only_for_a_matching_subscriber() {
 }
 
 #[test]
-fn publish_edge_with_is_an_update_with_an_edge_and_no_fields() {
+fn publish_edge_with_is_an_update_with_an_edge_and_both_snapshots() {
     let hub = SubscriptionHub::new();
     let built = std::cell::Cell::new(0);
+    let snapshot = |title: &str| Some(HashMap::from([("title".to_string(), serde_json::json!(title))]));
     let edge = || {
         built.set(built.get() + 1);
-        EdgeChange {
-            op: EdgeOp::Link,
-            field: "parent".into(),
-            peer_type: "Page".into(),
-            peer_id: 2,
+        EdgeEvent {
+            edge: EdgeChange {
+                op: EdgeOp::Link,
+                field: "parent".into(),
+                peer_type: "Page".into(),
+                peer_id: 2,
+            },
+            fields: snapshot("child"),
+            peer_fields: snapshot("peer-title"),
         }
     };
 
@@ -68,7 +73,11 @@ fn publish_edge_with_is_an_update_with_an_edge_and_no_fields() {
     assert_eq!(built.get(), 1);
     let ev = updates_rx.try_recv().unwrap();
     assert_eq!((ev.version, ev.kind, ev.origin), (2, ChangeKind::Update, Some(9)));
-    assert!(ev.fields.is_none());
+    assert_eq!(ev.fields, snapshot("child"));
+    assert_eq!(ev.peer_fields, snapshot("peer-title"));
+    // The peer's snapshot is an authorization input, never serialized.
+    let json = serde_json::to_string(&ev).unwrap();
+    assert!(json.contains("child") && !json.contains("peer-title"), "{json}");
     assert_eq!(ev.edge.unwrap().peer_id, 2);
 
     let json = serde_json::to_string(&make_event(ChangeKind::Update, "Page", 1)).unwrap();
@@ -98,6 +107,7 @@ fn make_event(kind: ChangeKind, type_name: &str, object_id: u64) -> ChangeEvent 
         fields: None,
         origin: None,
         edge: None,
+        peer_fields: None,
     }
 }
 
@@ -298,6 +308,7 @@ fn serialization() {
         }),
         origin: Some(7),
         edge: None,
+        peer_fields: None,
     };
 
     let json = serde_json::to_string(&event).unwrap();

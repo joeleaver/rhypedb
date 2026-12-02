@@ -29,10 +29,31 @@ pub struct ChangeEvent {
     /// Set when this event reports a relationship change rather than a field
     /// write: a `link` or `unlink` that committed. Such an event has kind
     /// [`Update`](ChangeKind::Update) (the relationship is part of the object's
-    /// state, and a subscriber filtering on `Update` must hear of it) and no
-    /// `fields` (no scalar field changed). `None` for every other event.
+    /// state, and a subscriber filtering on `Update` must hear of it) and, like
+    /// any update, the object's `fields` as of the commit (unchanged by the
+    /// edge write itself, but what a read rule authorizes against). `None` for
+    /// every other event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeChange>,
+    /// On an edge event, the scalar fields of the edge's PEER as of the
+    /// commit, so a server with read rules can check the subscriber may read
+    /// the peer too: a query never reveals a linked object the reader may not
+    /// read, so neither may an event. An authorization input only: never
+    /// serialized, never sent on the wire. `None` on every other event, and
+    /// when the peer could not be read.
+    #[serde(skip)]
+    pub peer_fields: Option<HashMap<String, serde_json::Value>>,
+}
+
+/// What [`SubscriptionHub::publish_edge_with`] builds for an edge event that a
+/// subscription matched.
+#[derive(Debug, Clone)]
+pub struct EdgeEvent {
+    pub edge: EdgeChange,
+    /// The event object's fields as of the commit ([`ChangeEvent::fields`]).
+    pub fields: Option<HashMap<String, serde_json::Value>>,
+    /// The peer's fields as of the commit ([`ChangeEvent::peer_fields`]).
+    pub peer_fields: Option<HashMap<String, serde_json::Value>>,
 }
 
 /// Whether a relationship was added or removed.
@@ -340,34 +361,40 @@ impl SubscriptionHub {
             fields: fields(),
             origin,
             edge: None,
+            peer_fields: None,
         });
     }
 
     /// Publish a relationship change on `(type_name, object_id)`: an
-    /// [`Update`](ChangeKind::Update) with no `fields` and with the
-    /// [`EdgeChange`] that `edge` builds. As with
-    /// [`publish_with`](Self::publish_with), `edge` runs only if a
-    /// subscription's filter matches the header.
+    /// [`Update`](ChangeKind::Update) carrying the [`EdgeEvent`] that `build`
+    /// makes. As with [`publish_with`](Self::publish_with), `build` runs only
+    /// if a subscription's filter matches the header.
     pub fn publish_edge_with(
         &self,
         version: u64,
         type_name: &str,
         object_id: u64,
         origin: Option<u64>,
-        edge: impl FnOnce() -> EdgeChange,
+        build: impl FnOnce() -> EdgeEvent,
     ) {
         let kind = ChangeKind::Update;
         if !self.wants(type_name, object_id, kind, origin) {
             return;
         }
+        let EdgeEvent {
+            edge,
+            fields,
+            peer_fields,
+        } = build();
         self.publish(ChangeEvent {
             version,
             kind,
             type_name: type_name.to_string(),
             object_id,
-            fields: None,
+            fields,
             origin,
-            edge: Some(edge()),
+            edge: Some(edge),
+            peer_fields,
         });
     }
 

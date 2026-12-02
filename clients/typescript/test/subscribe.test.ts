@@ -171,9 +171,9 @@ test("origin decodes losslessly past 2^53; absent → undefined; malformed rejec
   }
 });
 
-test("an edge event decodes with a lossless peer id; a bad edge op rejects", async () => {
+test("an edge event decodes with a lossless peer id; an unknown op is a plain update; a bad peer id rejects", async () => {
   const bigPeer = 9_007_199_254_740_993n; // 2^53 + 1
-  const evt = (op: string): Buffer =>
+  const evt = (op: string, peerId = bigPeer.toString()): Buffer =>
     Buffer.from(
       JSON.stringify({
         v: EVENT_FORMAT_TAG,
@@ -182,7 +182,8 @@ test("an edge event decodes with a lossless peer id; a bad edge op rejects", asy
         id: "1",
         version: "4",
         origin: "7",
-        edge: { op, field: "parent", peer_type: "Page", peer_id: bigPeer.toString() },
+        fields: { title: "t" },
+        edge: { op, field: "parent", peer_type: "Page", peer_id: peerId },
       }),
       "utf8",
     );
@@ -191,6 +192,7 @@ test("an edge event decodes with a lossless peer id; a bad edge op rejects", asy
       afterAck: () => {
         sub.write(encodeFrame(1, Resp.Event, evt("unlink")));
         sub.write(encodeFrame(1, Resp.Event, evt("relink")));
+        sub.write(encodeFrame(1, Resp.Event, evt("link", "x")));
         sub.write(encodeFrame(1, Resp.Event, eventPayload("create", "Page", 2n, 5n)));
       },
     });
@@ -201,8 +203,12 @@ test("an edge event decodes with a lossless peer id; a bad edge op rejects", asy
     const n1 = (await sub.next()).value as Notification;
     assert.ok(n1.type === "change");
     assert.equal(n1.change.kind, "update");
-    assert.equal(n1.change.fields, undefined);
+    assert.deepEqual(n1.change.fields, { title: "t" });
     assert.deepEqual(n1.change.edge, { op: "unlink", field: "parent", peerType: "Page", peerId: bigPeer });
+    // An op this client does not know: a plain update, not an error.
+    const n2 = (await sub.next()).value as Notification;
+    assert.ok(n2.type === "change" && n2.change.kind === "update" && n2.change.edge === undefined);
+    // A malformed peer id on a known op is a decode error.
     await assert.rejects(sub.next(), (e: unknown) => e instanceof RhypedbError && e.code === "decode");
     const n3 = (await sub.next()).value as Notification;
     assert.ok(n3.type === "change" && n3.change.id === 2n && n3.change.edge === undefined);
