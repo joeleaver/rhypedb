@@ -11,7 +11,7 @@ use rhypedb_schema::{FieldType, OnDeletePolicy, ScalarType, Schema};
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::{LsmConfig, LsmTree};
 use rhypedb_subscribe::{ChangeKind, EdgeOp, SubscriptionHub};
-use link_events::EdgeWrite;
+use link_events::{CascadeEdge, EdgeWrite, InlineEdge};
 
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::{
@@ -40,6 +40,8 @@ mod guarded_tests;
 mod inverse_link_tests;
 #[cfg(test)]
 mod link_events_tests;
+#[cfg(test)]
+mod relation_write_events_tests;
 pub(crate) use versions::VersionCounters;
 pub use guard_view::GuardView;
 pub use guarded::ObjectGuard;
@@ -404,6 +406,8 @@ struct ForwardRelMeta {
     field_name: String,
     rel_id: u64,
     is_many: bool,
+    /// The relation's target type, for a cascade's `Unlink` events.
+    target_type_id: u64,
 }
 
 /// The rhypedb database engine.
@@ -1478,6 +1482,7 @@ impl Database {
                         field_name: field.name.clone(),
                         rel_id,
                         is_many: rel.is_many,
+                        target_type_id: type_ids[&rel.target_type],
                     });
                 }
             }
@@ -4080,10 +4085,11 @@ impl DatabaseCore {
         // takes a staged set, so hand it a throwaway one.
         let mut staged_unique: HashMap<Bytes, u64> = HashMap::new();
         let mut ft_delta = StatsDelta::default();
+        let mut inline_edges: Vec<InlineEdge> = Vec::new();
 
         let scalar_fields = self.stage_create_writes(
             &mut txn, type_name, type_def, type_id, object_id, &fields, &mut puts,
-            &mut staged_unique, &mut ft_delta,
+            &mut staged_unique, &mut ft_delta, &mut inline_edges,
         )?;
 
         // `stage_create_writes` bumped this object's in-memory generation to 1
@@ -4093,6 +4099,7 @@ impl DatabaseCore {
             self.rollback_create_version(type_id, object_id);
             EngineError::Storage(e)
         })?;
+        let pin = self.created_edges_pin(&inline_edges);
         let version = self.storage.commit(&mut txn).map_err(|e| {
             self.rollback_create_version(type_id, object_id);
             match e {
@@ -4107,6 +4114,7 @@ impl DatabaseCore {
             .publish_with(version, ChangeKind::Create, type_name, object_id, origin, || {
                 Some(fields_to_json(&scalar_fields))
             });
+        self.publish_created_edges(version, origin, type_name, &inline_edges, pin);
 
         Ok(Object {
             type_name: type_name.into(),
@@ -4133,7 +4141,10 @@ impl DatabaseCore {
     /// are caught via `staged`, which the caller threads across every row of a
     /// `create_batch` (a buffered put can't be seen by a later row's
     /// `storage.get`). All other writes accumulate into `puts` for the caller to
-    /// flush via `put_batch`. Returns the scalar-only `FieldMap` for the response.
+    /// flush via `put_batch`. Every edge staged from an inline relation is
+    /// appended to `inline_edges`, for the caller to publish its `@inverse`
+    /// events once the commit lands. Returns the scalar-only `FieldMap` for the
+    /// response.
     #[allow(clippy::too_many_arguments)]
     fn stage_create_writes(
         &self,
@@ -4146,6 +4157,7 @@ impl DatabaseCore {
         puts: &mut Vec<(Bytes, Bytes)>,
         staged: &mut HashMap<Bytes, u64>,
         ft_delta: &mut StatsDelta,
+        inline_edges: &mut Vec<InlineEdge>,
     ) -> EngineResult<FieldMap> {
         // First pass: validate, split scalars from relations.
         let mut scalar_fields = FieldMap::new();
@@ -4320,6 +4332,14 @@ impl DatabaseCore {
                 rev_value,
             ));
         }
+        inline_edges.extend(links.into_iter().map(|(field, target_id, target_type, ..)| {
+            InlineEdge {
+                source_id: object_id,
+                field,
+                target_type,
+                target_id,
+            }
+        }));
 
         // Born at generation 1 — IN MEMORY ONLY, no persisted `g:` key.
         // Generation 0 means "absent": a live, never-updated object reads
@@ -4396,12 +4416,13 @@ impl DatabaseCore {
         // `@unique` value would both commit. Threaded into every row.
         let mut staged_unique: HashMap<Bytes, u64> = HashMap::new();
         let mut ft_delta = StatsDelta::default();
+        let mut inline_edges: Vec<InlineEdge> = Vec::new();
 
         for fields in &rows {
             let object_id = self.next_object_id.fetch_add(1, Ordering::SeqCst);
             match self.stage_create_writes(
                 &mut txn, type_name, type_def, type_id, object_id, fields, &mut puts,
-                &mut staged_unique, &mut ft_delta,
+                &mut staged_unique, &mut ft_delta, &mut inline_edges,
             ) {
                 Ok(scalar_fields) => {
                     // stage_create_writes bumped this object to generation 1.
@@ -4430,6 +4451,7 @@ impl DatabaseCore {
             rollback_all(self);
             return Err(EngineError::Storage(e));
         }
+        let pin = self.created_edges_pin(&inline_edges);
         let version = match self.storage.commit(&mut txn) {
             Ok(v) => v,
             Err(e) => {
@@ -4461,6 +4483,7 @@ impl DatabaseCore {
                 raw_fields: None,
             });
         }
+        self.publish_created_edges(version, origin, type_name, &inline_edges, pin);
         Ok(out)
     }
 
@@ -4516,6 +4539,7 @@ impl DatabaseCore {
         let mut staged_unique: HashMap<Bytes, u64> = HashMap::new();
         let mut ft_delta = StatsDelta::default();
         let mut staged: Vec<(u64, FieldMap)> = Vec::with_capacity(rows.len());
+        let mut inline_edges: Vec<InlineEdge> = Vec::new();
         let mut max_id = 0u64;
 
         for (object_id, fields) in &rows {
@@ -4537,7 +4561,7 @@ impl DatabaseCore {
             }
             match self.stage_create_writes(
                 &mut txn, type_name, type_def, type_id, *object_id, fields, &mut puts,
-                &mut staged_unique, &mut ft_delta,
+                &mut staged_unique, &mut ft_delta, &mut inline_edges,
             ) {
                 Ok(scalar_fields) => {
                     max_id = max_id.max(*object_id);
@@ -4563,6 +4587,7 @@ impl DatabaseCore {
             rollback_all(self);
             return Err(EngineError::Storage(e));
         }
+        let pin = self.created_edges_pin(&inline_edges);
         let version = match self.storage.commit(&mut txn) {
             Ok(v) => v,
             Err(e) => {
@@ -4586,6 +4611,7 @@ impl DatabaseCore {
                     Some(fields_to_json(scalar_fields))
                 });
         }
+        self.publish_created_edges(version, origin, type_name, &inline_edges, pin);
         Ok(())
     }
 
@@ -6397,6 +6423,11 @@ impl DatabaseCore {
         let mut arena = TombstoneArena::new();
         let mut ft_delta = StatsDelta::default();
         let mut peer_losses: Vec<PeerLoss> = Vec::new();
+        // The edges the cascade removes, recorded only when someone is
+        // subscribed, for the survivors' `Unlink` events. The pin is taken
+        // before anything is staged, so it is below the commit's version.
+        let pin = self.edge_event_pin();
+        let mut removed: Option<Vec<CascadeEdge<'_>>> = pin.as_ref().map(|_| Vec::new());
 
         // Top-level delete: verify existence (per public API contract).
         // Pass `None` for the cascade context — there's no parent rev_edge
@@ -6411,6 +6442,7 @@ impl DatabaseCore {
             &mut ft_delta,
             None,
             &mut peer_losses,
+            removed.as_mut(),
         )?;
 
         // Surviving objects that lost a to-one peer (an `@on_delete(remove)`
@@ -6448,6 +6480,12 @@ impl DatabaseCore {
         for (del_type_id, del_id) in deleted.keys() {
             self.forget_version(*del_type_id, *del_id);
         }
+        // Which objects are gone, for the survivors' `Unlink` events after
+        // the `Delete` events (which consume `deleted`).
+        let gone: std::collections::HashSet<(u64, u64)> = match &removed {
+            Some(_) => deleted.keys().copied().collect(),
+            None => std::collections::HashSet::new(),
+        };
 
         for ((del_type_id, del_id), fields) in deleted {
             let type_name = self
@@ -6457,6 +6495,9 @@ impl DatabaseCore {
                 .unwrap_or_default();
             self.subscriptions
                 .publish_with(version, ChangeKind::Delete, type_name, del_id, origin, || fields);
+        }
+        if let Some(removed) = &removed {
+            self.publish_cascade_unlinks(version, origin, removed, &gone, pin);
         }
 
         Ok(true)
@@ -6482,12 +6523,18 @@ impl DatabaseCore {
     ///     stage tombstones without a per-relation `scan_prefix`. At
     ///     K=100 cascading Ratings this drops 200 LSM scans per User
     ///     delete.
+    ///
+    /// `removed`, when given, collects every edge the walk tombstones between
+    /// an object it deletes and one it does not reach (an `@on_delete(remove)`
+    /// source, or an outbound target), for the survivors' `Unlink` events.
+    /// It may also hold edges whose ends both end up deleted; the publisher
+    /// skips those.
     // Internal staging helper: the args are cohesive (txn + identity +
     // delete-mode flags); grouping them into a struct would add indirection
     // without clarity.
     #[allow(clippy::too_many_arguments)]
-    fn delete_inner(
-        &self,
+    fn delete_inner<'s>(
+        &'s self,
         txn: &mut rhypedb_storage::mvcc::Transaction,
         type_id: u64,
         object_id: u64,
@@ -6497,6 +6544,7 @@ impl DatabaseCore {
         ft_delta: &mut StatsDelta,
         cascade_ctx: Option<(u64, Bytes)>,
         peer_losses: &mut Vec<PeerLoss>,
+        mut removed: Option<&mut Vec<CascadeEdge<'s>>>,
     ) -> EngineResult<()> {
         if deleted.contains_key(&(type_id, object_id)) {
             return Ok(()); // already deleted in this cascade chain
@@ -6729,6 +6777,15 @@ impl DatabaseCore {
                         for (source_id, _) in reverse_edges {
                             arena.push_edge(source_id, inc.rel_id, object_id);
                             arena.push_reverse_edge(object_id, inc.rel_id, source_id);
+                            if let Some(removed) = removed.as_deref_mut() {
+                                removed.push(CascadeEdge {
+                                    source_type_id: inc.source_type_id,
+                                    source_id,
+                                    field: &inc.source_field,
+                                    target_type_id: type_id,
+                                    target_id: object_id,
+                                });
+                            }
                             if !inc.is_many {
                                 peer_losses.push(PeerLoss {
                                     source_type_id: inc.source_type_id,
@@ -6784,6 +6841,7 @@ impl DatabaseCore {
                 ft_delta,
                 Some((cascade_rel_id, cascade_cover)),
                 peer_losses,
+                removed.as_deref_mut(),
             )?;
         }
 
@@ -6814,6 +6872,15 @@ impl DatabaseCore {
                         arena.push_edge(object_id, rel.rel_id, target_id);
                         arena.push_reverse_edge(target_id, rel.rel_id, object_id);
                         covered_rel_ids.push(rel.rel_id);
+                        if let Some(removed) = removed.as_deref_mut() {
+                            removed.push(CascadeEdge {
+                                source_type_id: type_id,
+                                source_id: object_id,
+                                field: &rel.field_name,
+                                target_type_id: rel.target_type_id,
+                                target_id,
+                            });
+                        }
                     }
                 }
             }
@@ -6828,6 +6895,15 @@ impl DatabaseCore {
             for (target_id, _) in &outbound {
                 arena.push_edge(object_id, rel.rel_id, *target_id);
                 arena.push_reverse_edge(*target_id, rel.rel_id, object_id);
+                if let Some(removed) = removed.as_deref_mut() {
+                    removed.push(CascadeEdge {
+                        source_type_id: type_id,
+                        source_id: object_id,
+                        field: &rel.field_name,
+                        target_type_id: rel.target_type_id,
+                        target_id: *target_id,
+                    });
+                }
             }
         }
 

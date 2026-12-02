@@ -32,8 +32,24 @@
 //!   an edge that did not exist publishes nothing. A to-one `link` that
 //!   replaces the relation's previous target publishes the `Unlink` of the old
 //!   edge before the `Link` of the new one.
+//!
+//! Two other writes add or remove edges, and publish the same events a `link`
+//! or `unlink` of those edges would, for every end that is still there to hear
+//! of it (GH #80):
+//!
+//! - **A create with inline relations** (`create`, `create_batch`,
+//!   `restore_objects`) adds an edge from the new object to each target. The
+//!   new object's own `Create` already reports it, so only the targets'
+//!   `@inverse` sides get a `Link`, after the `Create` events.
+//! - **A delete, with its cascade,** removes every edge of every object it
+//!   deletes. An object that survives it (the source of an
+//!   `@on_delete(remove)` edge to a deleted object, or the target of a deleted
+//!   object's edge) gets the `Unlink` an `unlink` of that edge would give it,
+//!   after the `Delete` events. Its peer is gone at the commit's version, so the peer's fields
+//!   are read as they were just before the commit, the state the peer's own
+//!   `Delete` event reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rhypedb_schema::FieldType;
 use rhypedb_storage::key::KeyBuilder;
@@ -56,6 +72,45 @@ pub(super) struct EdgeWrite<'a> {
     pub target_id: u64,
 }
 
+/// What the committing transaction did to one end of an [`EdgeWrite`]: whether
+/// that end gets an edge event, and the version its fields are read at when it
+/// is the other end's peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End {
+    /// It exists before and after the commit: it gets the event, and as a
+    /// peer its fields are read at the commit's version.
+    Kept,
+    /// The commit created it: its own `Create` event covers the edge, and as
+    /// a peer its fields are read at the commit's version.
+    Created,
+    /// The commit deleted it: its own `Delete` event covers the edge, and as a
+    /// peer its fields are read just below the commit's version (at the
+    /// commit's own version it is gone, and an event whose peer cannot be read
+    /// is denied by every read rule).
+    Deleted,
+}
+
+/// An edge a create stages from an inline relation field: `source_id.field`
+/// points at `target_type` `target_id`. Collected by `stage_create_writes`
+/// for [`publish_created_edges`](DatabaseCore::publish_created_edges).
+pub(super) struct InlineEdge {
+    pub source_id: u64,
+    pub field: String,
+    pub target_type: String,
+    pub target_id: u64,
+}
+
+/// An edge a cascade delete removes, by type id, collected by
+/// `delete_inner` for [`publish_cascade_unlinks`](DatabaseCore::publish_cascade_unlinks).
+/// `field` is the source type's forward relation field.
+pub(super) struct CascadeEdge<'a> {
+    pub source_type_id: u64,
+    pub source_id: u64,
+    pub field: &'a str,
+    pub target_type_id: u64,
+    pub target_id: u64,
+}
+
 impl DatabaseCore {
     /// Take before committing an edge write, and hand to
     /// [`publish_edge_writes`](Self::publish_edge_writes) after: a snapshot
@@ -66,6 +121,17 @@ impl DatabaseCore {
         self.subscriptions
             .has_subscribers()
             .then(|| self.storage.begin_txn())
+    }
+
+    /// [`edge_event_pin`](Self::edge_event_pin) for a create that staged
+    /// `edges` from inline relations: none when it staged none, since its
+    /// `Create` events read nothing back.
+    pub(super) fn created_edges_pin(&self, edges: &[InlineEdge]) -> Option<Transaction> {
+        if edges.is_empty() {
+            None
+        } else {
+            self.edge_event_pin()
+        }
     }
 
     /// Publish the events for `edges`, all committed at `version` by a write
@@ -82,38 +148,136 @@ impl DatabaseCore {
         edges: &[EdgeWrite<'_>],
         pin: Option<Transaction>,
     ) {
+        let edges = edges.iter().map(|e| (e, End::Kept, End::Kept));
+        self.publish_edge_ends(version, origin, edges, pin);
+    }
+
+    /// Publish the `Link` events of the edges a committed create staged from
+    /// inline relation fields: one for each `@inverse` field of each target,
+    /// with the new object as the peer. The new objects' own `Create` events,
+    /// published before this, cover the source side. `pin` is as for
+    /// [`publish_edge_writes`](Self::publish_edge_writes).
+    pub(super) fn publish_created_edges(
+        &self,
+        version: u64,
+        origin: Option<u64>,
+        source_type: &str,
+        edges: &[InlineEdge],
+        pin: Option<Transaction>,
+    ) {
+        let writes: Vec<EdgeWrite<'_>> = edges
+            .iter()
+            .map(|e| EdgeWrite {
+                op: EdgeOp::Link,
+                source_type,
+                source_id: e.source_id,
+                field: &e.field,
+                target_type: &e.target_type,
+                target_id: e.target_id,
+            })
+            .collect();
+        let ends = writes.iter().map(|e| (e, End::Created, End::Kept));
+        self.publish_edge_ends(version, origin, ends, pin);
+    }
+
+    /// Publish the `Unlink` events of the edges a committed cascade delete
+    /// removed, for each end that survived it (an object in `deleted` did
+    /// not). An edge whose ends were both deleted publishes nothing: their
+    /// `Delete` events cover it. `pin` is as for
+    /// [`publish_edge_writes`](Self::publish_edge_writes).
+    pub(super) fn publish_cascade_unlinks(
+        &self,
+        version: u64,
+        origin: Option<u64>,
+        edges: &[CascadeEdge<'_>],
+        deleted: &HashSet<(u64, u64)>,
+        pin: Option<Transaction>,
+    ) {
+        let type_name = |type_id: u64| {
+            self.type_name_by_id
+                .get(&type_id)
+                .map(String::as_str)
+                .unwrap_or_default()
+        };
+        let end = |type_id: u64, id: u64| {
+            if deleted.contains(&(type_id, id)) {
+                End::Deleted
+            } else {
+                End::Kept
+            }
+        };
+        let writes: Vec<(EdgeWrite<'_>, End, End)> = edges
+            .iter()
+            .map(|e| {
+                let write = EdgeWrite {
+                    op: EdgeOp::Unlink,
+                    source_type: type_name(e.source_type_id),
+                    source_id: e.source_id,
+                    field: e.field,
+                    target_type: type_name(e.target_type_id),
+                    target_id: e.target_id,
+                };
+                (write, end(e.source_type_id, e.source_id), end(e.target_type_id, e.target_id))
+            })
+            .filter(|(_, source, target)| *source == End::Kept || *target == End::Kept)
+            .collect();
+        let ends = writes.iter().map(|(e, source, target)| (e, *source, *target));
+        self.publish_edge_ends(version, origin, ends, pin);
+    }
+
+    /// Publish each edge's events for the ends that get one ([`End::Kept`]):
+    /// the source with its forward field, the target once per `@inverse`
+    /// field. Without `pin`, nothing (see
+    /// [`publish_edge_writes`](Self::publish_edge_writes)).
+    fn publish_edge_ends<'e, 'a: 'e>(
+        &self,
+        version: u64,
+        origin: Option<u64>,
+        edges: impl IntoIterator<Item = (&'e EdgeWrite<'a>, End, End)>,
+        pin: Option<Transaction>,
+    ) {
         let Some(_pin) = pin else {
             return;
         };
         if !self.subscriptions.has_subscribers() {
             return;
         }
-        for e in edges {
-            let source = (e.source_type, e.source_id);
-            let target = (e.target_type, e.target_id);
-            self.subscriptions
-                .publish_edge_with(version, e.source_type, e.source_id, origin, || {
-                    self.edge_event(version, e.op, e.field, source, target)
-                });
-            for inverse in self.inverse_fields_of(e.target_type, e.source_type, e.field) {
+        for (e, source_end, target_end) in edges {
+            let source = (e.source_type, e.source_id, source_end);
+            let target = (e.target_type, e.target_id, target_end);
+            if source_end == End::Kept {
                 self.subscriptions
-                    .publish_edge_with(version, e.target_type, e.target_id, origin, || {
-                        self.edge_event(version, e.op, inverse, target, source)
+                    .publish_edge_with(version, e.source_type, e.source_id, origin, || {
+                        self.edge_event(version, e.op, e.field, source, target)
                     });
+            }
+            if target_end == End::Kept {
+                for inverse in self.inverse_fields_of(e.target_type, e.source_type, e.field) {
+                    self.subscriptions
+                        .publish_edge_with(version, e.target_type, e.target_id, origin, || {
+                            self.edge_event(version, e.op, inverse, target, source)
+                        });
+                }
             }
         }
     }
 
-    /// The event for `object`'s side of an edge to `peer`, with both ends'
-    /// fields read at `version`.
+    /// The event for `object`'s side of an edge to `peer`, with the object's
+    /// fields read at `version` and the peer's where its [`End`] says.
     fn edge_event(
         &self,
         version: u64,
         op: EdgeOp,
         field: &str,
-        object: (&str, u64),
-        peer: (&str, u64),
+        object: (&str, u64, End),
+        peer: (&str, u64, End),
     ) -> EdgeEvent {
+        let peer_version = match peer.2 {
+            End::Kept | End::Created => version,
+            // The commit's version is at least 1, and the pin the caller took
+            // before committing keeps this version readable.
+            End::Deleted => version - 1,
+        };
         EdgeEvent {
             edge: EdgeChange {
                 op,
@@ -121,8 +285,8 @@ impl DatabaseCore {
                 peer_type: peer.0.to_string(),
                 peer_id: peer.1,
             },
-            fields: self.event_fields_at(version, object),
-            peer_fields: self.event_fields_at(version, peer),
+            fields: self.event_fields_at(version, (object.0, object.1)),
+            peer_fields: self.event_fields_at(peer_version, (peer.0, peer.1)),
         }
     }
 

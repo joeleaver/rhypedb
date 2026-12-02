@@ -532,11 +532,24 @@ A committed `.link()` or `.unlink()` (in process: `link`, `unlink`, `link_if`,
   Both decode an `op` they do not know (from a newer server) as no `edge` at
   all, so the event stays a plain update rather than failing the subscription.
 
-Two writes change relationships without publishing edge events. A `create` that
-sets a relation inline publishes the new object's `create` only; the targets'
-`@inverse` fields gain it without an event of their own. And a delete's cascade
-publishes `delete` events for the objects it removes only; a surviving object
-whose relationship to a deleted one disappeared gets no relationship event.
+Two other writes add or remove edges, and publish the events a `.link()` or
+`.unlink()` of those edges would, with the same shape, read rules, version and
+origin, to every end of the edge that is still there:
+
+- **A create that sets a relation inline** (`create`, `create_batch`, and a
+  restore or import): `Post.create({ author: alice })` with
+  `User.posts: [Post] @inverse(Post.author)` publishes the post's `create`, then
+  a `link` for alice on `posts` with the post as the peer. The new object's own
+  `create` covers its side, so it gets no edge event. A target whose type
+  declares no inverse gets none either.
+- **A delete, with its cascade**: an object that survives it gets an `unlink`
+  for each of its edges to a deleted object, after the `delete` events. That is the source
+  of an `@on_delete(remove)` relation to a deleted object (on its forward
+  field), and the target of a deleted object's relation (on each `@inverse`
+  field). An edge whose two ends were both deleted gets no edge event: the
+  `delete` events cover it. For read rules, the deleted peer is judged on its
+  fields as they were just before the delete, the fields its own `delete` event
+  carries.
 
 #### Backpressure & lag
 
