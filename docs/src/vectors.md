@@ -4,7 +4,7 @@ Vectors are a native field type in rhypedb, not an add-on. You declare a `Vector
 
 ## Declaring a vector field
 
-```
+```schema
 type Post {
     body: String
     embedding: Vector<384>
@@ -19,7 +19,7 @@ type Post {
 
 Compute embeddings in your application and write them like any other field:
 
-```
+```query,no-parse
 Post.create({ body: "hello world", embedding: [0.12, -0.04, 0.98, ...] })
 ```
 
@@ -29,7 +29,7 @@ The vector literal must have exactly `N` elements. For bulk ingestion of precomp
 
 Let the server embed text for you. Point `@vectorize` at a `String` field and a model:
 
-```
+```schema
 type Post {
     body: String
     embedding: Vector<384> @vectorize(source: "body", model: "all-MiniLM-L6-v2")
@@ -38,7 +38,7 @@ type Post {
 
 Now you only supply the text — the server fills in the vector on create and re-embeds on update:
 
-```
+```query
 Post.create({ body: "distributed systems are hard" })
 ```
 
@@ -123,7 +123,7 @@ stderr.
 
 To run similarity search at scale, add an HNSW index:
 
-```
+```schema,no-parse
 embedding: Vector<384> @vectorize(source: "body", model: "all-MiniLM-L6-v2")
                        @index(hnsw, metric: cosine, quantization: turboquant_4bit, m: 16, ef_construction: 200)
 ```
@@ -141,7 +141,7 @@ The index is persisted as `hnsw_<field>.bin` in the data directory and rebuilt f
 
 ## Searching — `.similar`
 
-```
+```query
 Post.similar(.embedding, "vector databases", k: 10)
 ```
 
@@ -157,12 +157,12 @@ Arguments:
 
 A text query is embedded with the same model as the field's `@vectorize`. A raw-vector query works on any vector field and must match the field dimension.
 
-```
+```query
 // text query (field must have @vectorize)
 Post.similar(.embedding, "distributed consensus", k: 5)
 
 // raw vector query
-Post.similar(.embedding, [0.01, 0.42, ...], k: 5)
+Post.similar(.embedding, [0.01, 0.42, -0.17], k: 5)   // shortened: give the field's full N elements
 
 // tune recall: widen the search and rerank the top 50 with exact vectors
 Post.similar(.embedding, "distributed consensus", k: 10, ef: 200, rerank: 50)
@@ -185,7 +185,7 @@ Three knobs trade accuracy for speed:
 
 A common high-recall pattern is a moderate `ef` with `rerank` set to a few × `k`:
 
-```
+```query
 Post.similar(.embedding, "query text", k: 10, ef: 200, rerank: 50)
 ```
 

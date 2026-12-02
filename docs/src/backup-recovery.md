@@ -121,7 +121,7 @@ It:
 - preserves object ids exactly (relationships and vectors reference ids by value, so no remapping is needed), and
 - writes `schema.rhype` and tells you how to start the server.
 
-```
+```text
 imported 3 type(s): 1000 objects, 500 edges, 100 vectors
 start the server with:
   rhypedb-server --schema /var/lib/rhypedb/schema.rhype --data-dir /var/lib/rhypedb

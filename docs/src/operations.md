@@ -165,7 +165,7 @@ A data directory must be opened by **one process at a time**. Two writers on one
 
 If you try to start a second server — or run an offline tool like `rhypedb-import` or `restore` — against a directory that's already in use, it fails fast:
 
-```
+```text
 data directory is locked: /var/lib/rhypedb/LOCK is locked (held by pid 1234 on host db-1). Stop the server or other tool using this data directory before opening it.
 ```
 

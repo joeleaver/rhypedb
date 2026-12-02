@@ -21,7 +21,7 @@ The binaries land in `target/release/`:
 
 Create a file `blog.rhype`:
 
-```
+```schema
 type User {
     name: String
     email: String @unique
@@ -52,7 +52,7 @@ target/release/rhypedb-server --schema blog.rhype --data-dir ./data
 
 You'll see:
 
-```
+```text
 rhypedb HTTP listening on 127.0.0.1:4200
 rhypedb binary TCP listening on 127.0.0.1:4201
 ```
@@ -69,7 +69,7 @@ Execute a single query with `-e`:
 target/release/rhypedb-cli -e 'User.create({ name: "Alice", email: "alice@example.com", age: 30 })'
 ```
 
-```
+```text
 User:1
   age: 30
   email: "alice@example.com"
@@ -82,7 +82,7 @@ Create another user and a post, then link them:
 
 ```bash
 rhypedb-cli -e 'User.create({ name: "Bob", email: "bob@example.com", age: 25 })'
-rhypedb-cli -e 'Post.create({ title: "Hello", body: "first post", author: User.get(1) })'
+rhypedb-cli -e 'Post.create({ title: "Hello", body: "first post", author: 1 })'
 ```
 
 Read it back, including a relationship traversal:
@@ -94,7 +94,7 @@ rhypedb-cli -e 'User.filter(.age > 26)'
 
 Run the CLI with no arguments to drop into an interactive REPL:
 
-```
+```text
 $ rhypedb-cli
 rhypedb> User.get(1)
 User:1
