@@ -21,6 +21,13 @@
 //! | 0x05 | Execute     | `[stmt_id: u64 BE]`                      |
 //! | 0x06 | Subscribe   | filter (see `decode_subscribe_filter`)   |
 //! | 0x07 | Unsubscribe | `[sub_req_id: u32 BE]`                    |
+//! | 0x08 | Auth        | raw UTF-8 JWT (the whole payload)        |
+//! | 0x09 | QueryWithOrigin   | `[origin: u64 BE]` + a Query payload |
+//! | 0x0A | ExecuteWithOrigin | `[origin: u64 BE][stmt_id: u64 BE]`  |
+//!
+//! `QueryWithOrigin`/`ExecuteWithOrigin` run like `Query`/`Execute` and stamp
+//! every change event the statement's writes produce with `origin`, a
+//! per-request loop-breaker tag (see the [`origin`] module).
 //!
 //! A `Prepare` parses + caches the query for the LIFETIME OF THE CONNECTION and
 //! returns a `Prepared(stmt_id)`; subsequent `Execute(stmt_id)` re-run it with no
@@ -54,7 +61,8 @@
 //! subscription. To keep the simple synchronous clients safe, a connection that
 //! has issued a `Subscribe` becomes a **subscription connection**: it serves
 //! only `Subscribe`/`Unsubscribe`/`Ping`, and rejects `Query`/`Prepare`/
-//! `Execute`/`VectorBatch` with an `Error`. Run queries on a separate connection.
+//! `Execute` (with or without an origin)/`VectorBatch` with an `Error`. Run
+//! queries on a separate connection.
 //! A connection that never subscribes NEVER receives a push, so existing
 //! request/response clients are unaffected. An old server replies `Error` to a
 //! `Subscribe` (unknown kind) — a new client treats that as "subscriptions
@@ -97,6 +105,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 use crate::object::{serialize_fields_into, try_deserialize_fields, Object};
 use rhypedb_subscribe::{ChangeEvent, ChangeKind, SubscriptionFilter};
+
+pub mod origin;
+pub use origin::{
+    decode_execute_request, decode_execute_with_origin_payload, decode_query_request,
+    decode_query_with_origin_payload, encode_execute_request, encode_execute_with_origin_payload,
+    encode_query_request, encode_query_with_origin_payload, REQ_EXECUTE_WITH_ORIGIN,
+    REQ_QUERY_WITH_ORIGIN,
+};
 
 /// Maximum payload size per frame (16 MB). Defensive limit to prevent
 /// runaway allocations from malformed clients.
