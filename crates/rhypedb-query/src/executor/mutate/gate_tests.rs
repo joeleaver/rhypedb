@@ -150,6 +150,7 @@ fn link_and_unlink_denied_when_ownership_changes_after_the_check() {
         let r = link_one(
             &db,
             (&guard, Some(&gate)),
+            None,
             ("Post", p, "editors"),
             added,
             None,
@@ -169,7 +170,7 @@ fn link_and_unlink_denied_when_ownership_changes_after_the_check() {
             db.update("Post", p, strings(&[("ownerUid", "bob")]))
                 .unwrap();
         });
-        let r = unlink_one(&db, (&guard, Some(&gate)), ("Post", p, "editors"), kept);
+        let r = unlink_one(&db, (&guard, Some(&gate)), None, ("Post", p, "editors"), kept);
         assert!(is_denied(r), "{guard:?}");
         assert_eq!(db.get_link_ids("Post", p, "editors").unwrap(), vec![kept]);
     }
@@ -308,6 +309,7 @@ fn gated_point_writes_keep_their_missing_object_semantics() {
         unlink_one(
             &db,
             (&WriteGuard::Point, Some(&gate)),
+            None,
             ("Post", missing, "editors"),
             u
         )

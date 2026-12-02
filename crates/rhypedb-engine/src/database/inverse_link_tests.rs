@@ -63,7 +63,7 @@ fn link_through_an_inverse_field_is_refused_and_writes_nothing() {
     let (parent, child) = (page(&db), page(&db));
 
     assert_refused(db.link("Page", parent, "children", child, None));
-    assert_refused(db.link_if("Page", parent, "children", child, None, &|_| true));
+    assert_refused(db.link_if("Page", parent, "children", child, None, None, &|_| true));
 
     assert!(targets(&db, parent, "children").is_empty());
     assert!(targets(&db, child, "parent").is_empty());
@@ -83,7 +83,7 @@ fn unlink_through_an_inverse_field_is_refused_and_leaves_the_link() {
     db.link("Page", child, "parent", parent, None).unwrap();
 
     assert_refused(db.unlink("Page", parent, "children", child));
-    assert_refused(db.unlink_if("Page", parent, "children", child, &|_| true));
+    assert_refused(db.unlink_if("Page", parent, "children", child, None, &|_| true));
 
     assert_eq!(targets(&db, parent, "children"), vec![child]);
     assert_eq!(targets(&db, child, "parent"), vec![parent]);

@@ -510,6 +510,23 @@ export interface WireEvent {
    */
   origin?: string;
   fields?: Record<string, unknown>;
+  /**
+   * Present only on a relationship change (a committed link or unlink), an
+   * `"update"` carrying the object's `fields` as of that commit. Additive:
+   * older clients ignore the key.
+   */
+  edge?: WireEdge;
+}
+
+/** The wire form of a relationship change on the event's object. */
+export interface WireEdge {
+  op: string;
+  /** The relation field on the event's object (forward, or an `@inverse`). */
+  field: string;
+  /** The type of the object at the other end of the edge. */
+  peer_type: string;
+  /** The other end's id, as a decimal string (lossless past 2^53). */
+  peer_id: string;
 }
 
 /** Decode a `RESP_EVENT` payload (JSON). Throws `WireError` if it isn't an object. */

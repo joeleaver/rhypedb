@@ -335,14 +335,17 @@ per-statement deallocate message yet — reclaim slots by closing the connection
 A **write origin** is an opaque, caller-chosen unsigned 64-bit tag that the
 server stamps on every change event a statement's writes produce. It is the
 network form of the engine's `create_with_origin` / `update_with_origin` /
-`delete_with_origin` verbs, and it is stamped exactly as they stamp it:
+`delete_with_origin` / `link_with_origin` / `unlink_with_origin` verbs, and it
+is stamped exactly as they stamp it:
 
 - `create` and every row of a `create_batch`;
 - `.update()` and `.delete()`, on a point write and on a filter-guarded set
   write alike — a delete stamps the same origin on every object its
   `@on_delete(cascade)` policies delete;
-- `.link()` / `.unlink()` publish no change event, so there is nothing for an
-  origin to tag; a read-only query ignores it.
+- `.link()` / `.unlink()`, on every [relationship event](#relationship-changes)
+  they publish (the source's and each `@inverse` target's), point and
+  filter-guarded alike;
+- a read-only query ignores it.
 
 Its use is loop-breaking: a backend that subscribes to the feed *and* writes in
 reaction to it tags its own writes and subscribes with the origin excluded
@@ -419,7 +422,8 @@ frame's `req_id` is the subscription **handle**: every pushed frame echoes it,
 and `Unsubscribe` (`0x07`) carries it to cancel (replying `Done`).
 
 Subscriptions are the network transport for the engine's change feed — created,
-updated and deleted objects, matching an optional filter. The subscriber is a
+updated and deleted objects, and linked or unlinked relationships, matching an
+optional filter. The subscriber is a
 **trusted backend** (a tenant app server or jkbase-internal consumer); like
 `POST /query`, the path is open, so network-level access control is the
 deployment's responsibility.
@@ -474,8 +478,65 @@ but large 64-bit scalar field values may lose precision in a JS `JSON.parse` —
 **re-query for authoritative state**. `create`, `update`, and `delete` events all
 carry the object's scalar `fields`; a `delete` reports the deleted object's
 last-known values (so you can tell *which* object — by `slug`/identifier — went
-away). The sole exception: a cascade-deleted pure edge-only join row (a type with
-no scalar fields) carries no `fields`.
+away). The exception: a cascade-deleted pure edge-only join row (a type with
+no scalar fields) carries no `fields`. A
+[relationship change](#relationship-changes) is an `update` that carries them
+too.
+
+#### Relationship changes
+
+A committed `.link()` or `.unlink()` (in process: `link`, `unlink`, `link_if`,
+`unlink_if` and their `_with_origin` forms) publishes an `update` event with an
+`edge` member:
+
+```json
+{ "v": "rhypedb-event-v1", "kind": "update", "type": "Page", "id": "1",
+  "version": "12", "origin": "9001", "fields": { "title": "Intro" },
+  "edge": { "op": "link", "field": "parent", "peer_type": "Page", "peer_id": "2" } }
+```
+
+- **Who gets one.** The link's **source**, with its forward relation field and
+  the target as the peer. The **target** gets one too for every `@inverse` field
+  its type declares over that relation (`children: [Page] @inverse(Page.parent)`
+  above would get `"field": "children"` with the source as the peer), since a
+  reader of that field sees the change. A target whose type declares no inverse
+  gets none: nothing it reads changed.
+- **Kind.** `update`, because a relationship is part of the object's state and
+  a subscriber filtering on updates must hear of it. Filters match on the
+  header alone (type, id, kind, origin), so `for_object("Page", 2)` hears of
+  page 2's new child, and a create- or delete-only filter does not. A new kind
+  was not used because the Rust and TypeScript clients released before it
+  reject an unknown kind.
+- **Version and origin.** The commit's version, shared by every event of that
+  commit, and the write's [origin](#write-origins).
+- **Fields.** The object's scalar fields as of that commit, as an `update`
+  carries them. The link did not change them; they are there so that read rules
+  can authorize the event (below), and so that an older client sees an ordinary
+  update.
+- **Read rules.** On a server with security rules, a
+  subscriber receives an edge event only if it may read both the event's object
+  and the object at the other end of the edge (`peer_type` / `peer_id`), each
+  judged on its fields as of the commit. A query never shows a reader a linked
+  object it may not read, and an event names that object, so it must not either.
+- **Only what committed.** A guard that rejects, a failed link, and an unlink of
+  an edge that does not exist publish nothing. Relinking a to-one relation that
+  already points elsewhere publishes the `unlink` of the old edge (for the
+  source and the old target's inverse) before the `link` of the new one; linking
+  an edge that already exists publishes a `link` again (edge fields may have
+  changed).
+- **Compatibility.** `edge` is additive, like `origin`: the format tag stays
+  `rhypedb-event-v1`, and an older client decodes such an event as a plain
+  `update`. `peer_id` is a decimal string, like `id`. The Rust client exposes it
+  as `ChangeNotification::edge` (`EdgeChange { op, field, peer_type, peer_id }`),
+  the TypeScript client as `change.edge` (`{ op, field, peerType, peerId }`).
+  Both decode an `op` they do not know (from a newer server) as no `edge` at
+  all, so the event stays a plain update rather than failing the subscription.
+
+Two writes change relationships without publishing edge events. A `create` that
+sets a relation inline publishes the new object's `create` only; the targets'
+`@inverse` fields gain it without an event of their own. And a delete's cascade
+publishes `delete` events for the objects it removes only; a surviving object
+whose relationship to a deleted one disappeared gets no relationship event.
 
 #### Backpressure & lag
 

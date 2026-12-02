@@ -29,6 +29,7 @@ import {
   decodeErrorPayload,
   type ChangeKind,
   type Frame,
+  type WireEdge,
   type WireEvent,
 } from "./wire.ts";
 
@@ -104,6 +105,27 @@ export interface ChangeNotification {
    */
   origin?: bigint;
   fields?: Record<string, unknown>;
+  /**
+   * The relationship change this event reports — a committed link or unlink,
+   * delivered as an `"update"` whose `fields` are the object's as of that
+   * commit — or absent for any other event. The link's source gets one with
+   * its forward field; the target gets one per `@inverse` field its type
+   * declares over the relation. A kind of relationship change this client does
+   * not know (an `op` a newer server sends) is also absent: the event is then a
+   * plain update.
+   */
+  edge?: EdgeChange;
+}
+
+/** A relationship of the event's object that a link or unlink changed. */
+export interface EdgeChange {
+  op: "link" | "unlink";
+  /** The relation field on the event's object (forward, or an `@inverse`). */
+  field: string;
+  /** The type of the object at the other end of the edge. */
+  peerType: string;
+  /** The other end's id (lossless from the wire's decimal-string form). */
+  peerId: bigint;
 }
 
 /** One message delivered over a [`AsyncSubscription`]. */
@@ -141,7 +163,28 @@ function changeFromWire(w: WireEvent): ChangeNotification {
     }
   }
   if (w.fields !== undefined) out.fields = w.fields;
+  if (w.edge !== undefined) {
+    const edge = edgeFromWire(w.edge);
+    if (edge !== undefined) out.edge = edge;
+  }
   return out;
+}
+
+/**
+ * Decode a wire edge. An `op` this client does not know (sent by a newer
+ * server) is `undefined`, not an error: the event's kind is one this client
+ * knows, so it stays a usable update, as a client from before edges sees every
+ * edge event. A malformed `peer_id` on a known op is a decode error.
+ */
+function edgeFromWire(e: WireEdge): EdgeChange | undefined {
+  if (e.op !== "link" && e.op !== "unlink") return undefined;
+  let peerId: bigint;
+  try {
+    peerId = BigInt(e.peer_id);
+  } catch {
+    throw new RhypedbError("decode", `invalid edge peer id ${JSON.stringify(e.peer_id)}`);
+  }
+  return { op: e.op, field: e.field, peerType: e.peer_type, peerId };
 }
 
 function serverErrorFrom(payload: Buffer): RhypedbError {

@@ -180,18 +180,18 @@ fn link_if_rechecks_the_source_after_a_competing_commit() {
     // the competing update conflict with this link.
     let guard = racing_guard(&db, id, 0, 5);
     assert!(
-        !db.link_if("Account", id, "peers", peer, None, &guard)
+        !db.link_if("Account", id, "peers", peer, None, None, &guard)
             .unwrap()
     );
     assert!(db.get_links("Account", id, "peers").unwrap().is_empty());
     assert!(
-        db.link_if("Account", id, "peers", peer, None, &step_is(5))
+        db.link_if("Account", id, "peers", peer, None, None, &step_is(5))
             .unwrap()
     );
     assert_eq!(db.get_links("Account", id, "peers").unwrap().len(), 1);
     // A missing target is still an error, not a skip.
     assert!(matches!(
-        db.link_if("Account", id, "peers", 9_999, None, &|_| true),
+        db.link_if("Account", id, "peers", 9_999, None, None, &|_| true),
         Err(EngineError::ObjectNotFound { .. })
     ));
 }
@@ -204,10 +204,10 @@ fn unlink_if_rechecks_the_source_after_a_competing_commit() {
     let peer = create(&db, 0);
     db.link("Account", id, "peers", peer, None).unwrap();
     let guard = racing_guard(&db, id, 0, 5);
-    assert!(!db.unlink_if("Account", id, "peers", peer, &guard).unwrap());
+    assert!(!db.unlink_if("Account", id, "peers", peer, None, &guard).unwrap());
     assert_eq!(db.get_links("Account", id, "peers").unwrap().len(), 1);
     assert!(
-        db.unlink_if("Account", id, "peers", peer, &step_is(5))
+        db.unlink_if("Account", id, "peers", peer, None, &step_is(5))
             .unwrap()
     );
     assert!(db.get_links("Account", id, "peers").unwrap().is_empty());

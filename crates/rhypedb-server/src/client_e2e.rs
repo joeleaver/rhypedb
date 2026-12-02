@@ -40,6 +40,11 @@ mod origin;
 #[path = "client_e2e_head.rs"]
 mod head;
 
+// Subscription delivery under read rules: edge events reach a subscriber that
+// may read both ends of the edge, and no one else.
+#[path = "client_e2e_rules.rs"]
+mod rules;
+
 // `@vectorize` writes over the wire (TCP create / create_batch / multi-object
 // update, and HTTP) are embedded; reuses this module's real-server harness.
 #[path = "client_e2e_vectorize.rs"]
@@ -85,6 +90,15 @@ fn build_state() -> Arc<AppState> {
 /// writes enqueue their embedding jobs (the worker is not started: a test
 /// drives it with `Vectorizer::process_pending`).
 fn build_state_for(sdl: &str) -> Arc<AppState> {
+    build_state_with_rules(sdl, None)
+}
+
+/// [`build_state_for`] enforcing `rules`: the rules program and a JWT verifier
+/// trusting `signer`, as a server configured with rules and a JWKS runs.
+fn build_state_with_rules(
+    sdl: &str,
+    rules: Option<(&str, &rhypedb_authz::jose::test_support::SigningKeypair)>,
+) -> Arc<AppState> {
     let dir = tempfile::tempdir().unwrap();
     let schema = parse_schema(sdl).unwrap();
     let db = Database::open(schema.clone(), dir.path()).unwrap();
@@ -121,8 +135,12 @@ fn build_state_for(sdl: &str) -> Arc<AppState> {
         query_governor: None,
         queries_total: Arc::new(AtomicU64::new(0)),
         metering_cache: std::sync::Mutex::new(None),
-        rules: None,
-        principal_source: None,
+        rules: rules.map(|(src, _)| {
+            Arc::new(rhypedb_authz::RulesProgram::compile(src, &schema).unwrap())
+        }),
+        principal_source: rules.map(|(_, signer)| {
+            Arc::new(rhypedb_authz::JwtSource::new(rhypedb_authz::Jwks::new(vec![signer.jwk()])))
+        }),
     })
 }
 

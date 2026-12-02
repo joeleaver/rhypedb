@@ -22,5 +22,5 @@ export type { Row } from "./query.ts";
 export { RhypedbError } from "./errors.ts";
 export type { ErrorCode } from "./errors.ts";
 export { AsyncSubscription, SubscriptionFilter } from "./subscription.ts";
-export type { ChangeNotification, Notification } from "./subscription.ts";
+export type { ChangeNotification, EdgeChange, Notification } from "./subscription.ts";
 export type { ChangeKind, DecodedObject, DecodedValue, Frame, ScoredObject } from "./wire.ts";

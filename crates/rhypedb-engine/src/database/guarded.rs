@@ -104,6 +104,10 @@ impl DatabaseCore {
     /// `guard` accepts its current committed fields, atomically with the edge
     /// write. Returns whether the link was written. A missing TARGET is still
     /// `ObjectNotFound`: the guard is about the source the filter matched.
+    /// A written link publishes its edge events tagged `origin`, as
+    /// [`link_with_origin`](Self::link_with_origin); a rejected one publishes
+    /// nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn link_if(
         &self,
         source_type: &str,
@@ -111,6 +115,7 @@ impl DatabaseCore {
         field_name: &str,
         target_id: u64,
         edge_fields: Option<&FieldMap>,
+        origin: Option<u64>,
         guard: ObjectGuard<'_>,
     ) -> EngineResult<bool> {
         retry_on_conflict(|| {
@@ -120,6 +125,7 @@ impl DatabaseCore {
                 field_name,
                 target_id,
                 edge_fields.cloned(),
+                origin,
                 Some(guard),
             )
         })
@@ -127,17 +133,20 @@ impl DatabaseCore {
 
     /// [`unlink`](Self::unlink) under the same guard contract as
     /// [`link_if`](Self::link_if). Returns whether the guard accepted (the
-    /// edge is then absent, whether or not it existed before).
+    /// edge is then absent, whether or not it existed before). Removing an
+    /// edge that existed publishes its edge events tagged `origin`, as
+    /// [`unlink_with_origin`](Self::unlink_with_origin).
     pub fn unlink_if(
         &self,
         source_type: &str,
         source_id: u64,
         field_name: &str,
         target_id: u64,
+        origin: Option<u64>,
         guard: ObjectGuard<'_>,
     ) -> EngineResult<bool> {
         retry_on_conflict(|| {
-            self.unlink_once(source_type, source_id, field_name, target_id, Some(guard))
+            self.unlink_once(source_type, source_id, field_name, target_id, origin, Some(guard))
         })
     }
 

@@ -1606,14 +1606,14 @@ async fn handle_connection_stream<R, W>(
                         // only deliver an event whose delivered SNAPSHOT this connection's principal
                         // may READ — else drop it silently (a sub must never leak rows the read rule
                         // denies). Authorizes against the event's own fields (what's delivered), not
-                        // a live re-fetch, so authorize-and-deliver stay self-consistent. Runs off
-                        // the commit hot path (here at dequeue), not in the sink.
+                        // a live re-fetch, so authorize-and-deliver stay self-consistent; an edge
+                        // event also needs the edge's peer readable (it names it). Runs off the
+                        // commit hot path (here at dequeue), not in the sink.
                         if let Some(rules) = &state.rules
-                            && !rhypedb_query::authz::event_read_allowed(
+                            && !rhypedb_query::authz::change_event_read_allowed(
                                 rules,
                                 &principal,
-                                &push.event.type_name,
-                                push.event.fields.as_ref(),
+                                &push.event,
                             )
                         {
                             continue;
@@ -3341,6 +3341,8 @@ mod tcp_tests {
             object_id: 1,
             fields: Some(fields),
             origin: None,
+            edge: None,
+            peer_fields: None,
         };
         let dropped = Arc::new(AtomicU64::new(0));
         let d2 = Arc::clone(&dropped);

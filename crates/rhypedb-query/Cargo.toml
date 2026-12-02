@@ -24,13 +24,13 @@ bytes = { workspace = true }
 rhypedb-schema = { workspace = true }
 rhypedb-engine = { workspace = true }
 rhypedb-authz = { workspace = true }
+# The change-event model: subscription delivery's read check (`authz::change_event_read_allowed`).
+rhypedb-subscribe = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 rhypedb-storage = { workspace = true }
-# The change-event model, to observe the write origin the executor stamps.
-rhypedb-subscribe = { workspace = true }
 tempfile = { workspace = true }
 bytes = { workspace = true }
 # test-support exposes Principal::new_authenticated so the authz gate tests can build

@@ -118,8 +118,8 @@ pub struct ExecContext<'a> {
     pub rules: Option<std::sync::Arc<rhypedb_authz::RulesProgram>>,
     /// The write origin to stamp on every change event this query's writes produce — the
     /// `origin` the engine's `*_with_origin` verbs take: creates (`create`, `create_batch`),
-    /// `.update()` and `.delete()` (with every cascaded delete). `.link()`/`.unlink()` emit no
-    /// change event, so there is nothing for it to tag; a read-only query ignores it. `None`
+    /// `.update()` and `.delete()` (with every cascaded delete), and `.link()`/`.unlink()` (the
+    /// source's edge event and each `@inverse` target's); a read-only query ignores it. `None`
     /// (the default) is an untagged write. It is an opaque loop-breaker tag chosen by the
     /// caller, never an identity: it plays no part in authorization.
     pub origin: Option<u64>,
@@ -866,7 +866,7 @@ fn execute_step(
             };
             for id in ids {
                 let src = (source_type.as_str(), id, field_name.as_str());
-                mutate::link_one(db, (guard, gate.as_ref()), src, *target_id, edge_map.as_ref())?;
+                mutate::link_one(db, (guard, gate.as_ref()), ctx.origin, src, *target_id, edge_map.as_ref())?;
             }
             Ok(QueryOutput::Done)
         }
@@ -885,7 +885,7 @@ fn execute_step(
                 relation_field::link_field(db, &source_type, target_type, field_name.as_deref())?;
             for id in ids {
                 let src = (source_type.as_str(), id, field_name.as_str());
-                mutate::unlink_one(db, (guard, gate.as_ref()), src, *target_id)?;
+                mutate::unlink_one(db, (guard, gate.as_ref()), ctx.origin, src, *target_id)?;
             }
             Ok(QueryOutput::Done)
         }

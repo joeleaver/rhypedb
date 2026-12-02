@@ -10,7 +10,8 @@ use bytes::Bytes;
 use rhypedb_schema::{FieldType, OnDeletePolicy, ScalarType, Schema};
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::{LsmConfig, LsmTree};
-use rhypedb_subscribe::{ChangeKind, SubscriptionHub};
+use rhypedb_subscribe::{ChangeKind, EdgeOp, SubscriptionHub};
+use link_events::EdgeWrite;
 
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::{
@@ -23,6 +24,7 @@ mod guard_view;
 mod guarded;
 mod head;
 mod inverse_link;
+mod link_events;
 mod versions;
 #[cfg(test)]
 mod cover_peer_tests;
@@ -36,6 +38,8 @@ mod guard_view_tests;
 mod guarded_tests;
 #[cfg(test)]
 mod inverse_link_tests;
+#[cfg(test)]
+mod link_events_tests;
 pub(crate) use versions::VersionCounters;
 pub use guard_view::GuardView;
 pub use guarded::ObjectGuard;
@@ -6851,6 +6855,7 @@ impl DatabaseCore {
     }
 
     /// Create a relationship (edge) between two objects.
+    /// [`link_with_origin`](Self::link_with_origin) with `origin = None`.
     pub fn link(
         &self,
         source_type: &str,
@@ -6859,14 +6864,33 @@ impl DatabaseCore {
         target_id: u64,
         edge_fields: Option<FieldMap>,
     ) -> EngineResult<()> {
-        self.link_once(source_type, source_id, field_name, target_id, edge_fields, None)
+        self.link_with_origin(source_type, source_id, field_name, target_id, edge_fields, None)
+    }
+
+    /// [`link`](Self::link), stamping `origin` on the change events it
+    /// publishes: an `Update` with an [`EdgeChange`](rhypedb_subscribe::EdgeChange)
+    /// for the source and for each `@inverse` field of the target (see the
+    /// `link_events` module). Like
+    /// [`create_with_origin`](Self::create_with_origin) for the origin.
+    pub fn link_with_origin(
+        &self,
+        source_type: &str,
+        source_id: u64,
+        field_name: &str,
+        target_id: u64,
+        edge_fields: Option<FieldMap>,
+        origin: Option<u64>,
+    ) -> EngineResult<()> {
+        self.link_once(source_type, source_id, field_name, target_id, edge_fields, origin, None)
             .map(|_| ())
     }
 
     /// One link attempt in one transaction. With `guard`, the edge is written
     /// only if the SOURCE exists and `guard` accepts its current committed
     /// fields (`Ok(false)` otherwise); a missing target is still an error.
-    /// [`link_if`](Self::link_if) owns the conflict retry.
+    /// [`link_if`](Self::link_if) owns the conflict retry. A commit publishes
+    /// its edge events tagged `origin`.
+    #[allow(clippy::too_many_arguments)]
     fn link_once(
         &self,
         source_type: &str,
@@ -6874,6 +6898,7 @@ impl DatabaseCore {
         field_name: &str,
         target_id: u64,
         edge_fields: Option<FieldMap>,
+        origin: Option<u64>,
         guard: Option<ObjectGuard<'_>>,
     ) -> EngineResult<bool> {
         let _migration_guard = self.migration_lock.read();
@@ -7015,6 +7040,8 @@ impl DatabaseCore {
         // edges carry (and that covers embedding the source carry nested):
         // rebuild them in this transaction, or they keep the old peer.
         let to_one = !rel.is_many && field.inverse().is_none();
+        // Targets a to-one relink removes, for their `Unlink` events.
+        let mut replaced = Vec::new();
         let bumped = if to_one {
             // A to-one relation holds one target: linking a new one replaces
             // any other. (Keeping both left covers naming one while the edge
@@ -7024,6 +7051,7 @@ impl DatabaseCore {
                 if old_target != target_id {
                     self.storage.delete(&mut txn, &KeyBuilder::edge(source_id, rel_id, old_target))?;
                     self.storage.delete(&mut txn, &KeyBuilder::reverse_edge(old_target, rel_id, source_id))?;
+                    replaced.push(old_target);
                 }
             }
             self.restage_peer_covers(&mut txn, source_type, source_id, &[(field_name, Some(target_id))])?;
@@ -7032,7 +7060,8 @@ impl DatabaseCore {
             None
         };
 
-        self.storage.commit(&mut txn).map_err(|e| {
+        let pin = self.edge_event_pin();
+        let version = self.storage.commit(&mut txn).map_err(|e| {
             if let Some(generation) = bumped {
                 self.rollback_version(source_type_id, source_id, generation);
             }
@@ -7045,10 +7074,24 @@ impl DatabaseCore {
             self.enqueue_cover_refresh(source_type_id, source_id);
         }
 
+        let edge = |op, target_id| EdgeWrite {
+            op,
+            source_type,
+            source_id,
+            field: field_name,
+            target_type: &rel.target_type,
+            target_id,
+        };
+        let mut edges: Vec<EdgeWrite<'_>> =
+            replaced.iter().map(|&old| edge(EdgeOp::Unlink, old)).collect();
+        edges.push(edge(EdgeOp::Link, target_id));
+        self.publish_edge_writes(version, origin, &edges, pin);
+
         Ok(true)
     }
 
     /// Remove a relationship between two objects.
+    /// [`unlink_with_origin`](Self::unlink_with_origin) with `origin = None`.
     pub fn unlink(
         &self,
         source_type: &str,
@@ -7056,20 +7099,37 @@ impl DatabaseCore {
         field_name: &str,
         target_id: u64,
     ) -> EngineResult<()> {
-        self.unlink_once(source_type, source_id, field_name, target_id, None)
+        self.unlink_with_origin(source_type, source_id, field_name, target_id, None)
+    }
+
+    /// [`unlink`](Self::unlink), stamping `origin` on the change events it
+    /// publishes (see [`link_with_origin`](Self::link_with_origin)). Unlinking
+    /// an edge that does not exist commits nothing visible and publishes
+    /// nothing.
+    pub fn unlink_with_origin(
+        &self,
+        source_type: &str,
+        source_id: u64,
+        field_name: &str,
+        target_id: u64,
+        origin: Option<u64>,
+    ) -> EngineResult<()> {
+        self.unlink_once(source_type, source_id, field_name, target_id, origin, None)
             .map(|_| ())
     }
 
     /// One unlink attempt in one transaction. With `guard`, the edge is removed
     /// only if the source exists and `guard` accepts its current committed
     /// fields (`Ok(false)` otherwise). [`unlink_if`](Self::unlink_if) owns the
-    /// conflict retry.
+    /// conflict retry. Removing an edge that existed publishes its edge events
+    /// tagged `origin`.
     fn unlink_once(
         &self,
         source_type: &str,
         source_id: u64,
         field_name: &str,
         target_id: u64,
+        origin: Option<u64>,
         guard: Option<ObjectGuard<'_>>,
     ) -> EngineResult<bool> {
         let _migration_guard = self.migration_lock.read();
@@ -7099,6 +7159,31 @@ impl DatabaseCore {
             });
         }
 
+        // The relation as the schema declares it, for the change event's
+        // target type. One the schema does not declare is refused, as `link`
+        // refuses it (a retired one already was, above).
+        let (field, rel) = match self
+            .schema
+            .get_type(source_type)
+            .and_then(|t| t.get_field(field_name))
+        {
+            Some(f) => match &f.field_type {
+                FieldType::Relation(r) => (f, r),
+                _ => {
+                    return Err(EngineError::FieldNotFound {
+                        type_name: source_type.into(),
+                        field: field_name.into(),
+                    });
+                }
+            },
+            None => {
+                return Err(EngineError::FieldNotFound {
+                    type_name: source_type.into(),
+                    field: field_name.into(),
+                });
+            }
+        };
+
         let mut txn = self.storage.begin_txn();
         if let Some(g) = guard
             && !self.guard_accepts(&mut txn, (source_type, source_type_id), source_id, g)?
@@ -7109,19 +7194,19 @@ impl DatabaseCore {
         let edge_key = KeyBuilder::edge(source_id, rel_id, target_id);
         let rev_key = KeyBuilder::reverse_edge(target_id, rel_id, source_id);
 
+        // Whether there is an edge to remove: unlinking a missing edge changes
+        // nothing, so it publishes nothing. (A concurrent link or unlink of the
+        // same edge writes the same key, so the commit conflicts with it.)
+        let existed = self.storage.get(&txn, &edge_key)?.is_some();
         // Removing a to-one link changes a peer id the source's other reverse
-        // edges carry (see `link`). Only when the edge exists: unlinking a
-        // missing edge changes nothing.
-        let to_one = self.schema.get_type(source_type).and_then(|t| t.get_field(field_name)).is_some_and(
-            |f| matches!(&f.field_type, FieldType::Relation(r) if !r.is_many) && f.inverse().is_none(),
-        );
-        let existed = to_one && self.storage.get(&txn, &edge_key)?.is_some();
+        // edges carry (see `link`). Only when the edge exists.
+        let to_one = !rel.is_many && field.inverse().is_none();
 
         self.storage.delete(&mut txn, &edge_key)?;
         self.storage.delete(&mut txn, &rev_key)?;
         guard_view::claim_edge_sets(&mut txn, source_id, rel_id, target_id);
 
-        let bumped = if existed {
+        let bumped = if to_one && existed {
             // The relation's peer from now on: any OTHER edge it still has.
             let remaining = self
                 .scan_prefix_raw(&txn, &KeyBuilder::edge_prefix(source_id, rel_id))?
@@ -7134,7 +7219,8 @@ impl DatabaseCore {
             None
         };
 
-        self.storage.commit(&mut txn).map_err(|e| {
+        let pin = self.edge_event_pin();
+        let version = self.storage.commit(&mut txn).map_err(|e| {
             if let Some(generation) = bumped {
                 self.rollback_version(source_type_id, source_id, generation);
             }
@@ -7145,6 +7231,22 @@ impl DatabaseCore {
         })?;
         if bumped.is_some() {
             self.enqueue_cover_refresh(source_type_id, source_id);
+        }
+
+        if existed {
+            self.publish_edge_writes(
+                version,
+                origin,
+                &[EdgeWrite {
+                    op: EdgeOp::Unlink,
+                    source_type,
+                    source_id,
+                    field: field_name,
+                    target_type: &rel.target_type,
+                    target_id,
+                }],
+                pin,
+            );
         }
 
         Ok(true)
@@ -17653,8 +17755,12 @@ mod tests {
         let e = next(&rx);
         assert_eq!((e.kind, e.origin), (ChangeKind::Create, None));
 
-        // link emits no change event today, so the next event is the update.
-        db.link("Post", post.id, "author", alice.id, None).unwrap();
+        // link_with_origin → the source's edge event carries the origin (the
+        // edge events themselves are covered in `link_events_tests`).
+        db.link_with_origin("Post", post.id, "author", alice.id, None, Some(45)).unwrap();
+        let e = next(&rx);
+        assert_eq!((e.kind, e.origin), (ChangeKind::Update, Some(45)));
+        assert!(e.edge.is_some());
 
         // update_with_origin → Update event carries the origin.
         let mut uf2 = FieldMap::new();

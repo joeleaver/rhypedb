@@ -1,11 +1,12 @@
 //! Network write origins end to end: a client tags a statement with an origin
 //! (`QueryWithOrigin` / `ExecuteWithOrigin`, or the HTTP `origin` member) and
 //! every change event the statement's writes produce carries it to network
-//! subscribers. A subscriber filtering that origin out skips them while an
-//! unfiltered one sees them; untagged writes still carry `None`.
+//! subscribers, links and unlinks included. A subscriber filtering that origin
+//! out skips them while an unfiltered one sees them; untagged writes still
+//! carry `None`.
 
 use super::*;
-use rhypedb_client::{AsyncSubscription, Subscription};
+use rhypedb_client::{AsyncSubscription, EdgeOp, Subscription};
 use serde::Deserialize;
 
 /// 2^53 + 1: survives the wire only as an integer / decimal string.
@@ -32,8 +33,14 @@ struct U {
 
 /// The next change from `sub`, as `(kind, type, id, origin)`.
 fn next_change(sub: &mut Subscription) -> (ChangeKind, String, u64, Option<u64>) {
+    let c = next_notification(sub);
+    (c.kind, c.type_name, c.id, c.origin)
+}
+
+/// The next change from `sub`, whole.
+fn next_notification(sub: &mut Subscription) -> rhypedb_client::ChangeNotification {
     match sub.next_event().unwrap() {
-        Notification::Change(c) => (c.kind, c.type_name, c.id, c.origin),
+        Notification::Change(c) => c,
         Notification::Lagged => panic!("unexpected lag"),
     }
 }
@@ -112,10 +119,16 @@ async fn sync_client_tags_every_write_kind() {
         let bob = object_id(client.query(r#"User.create({ name: "bob" })"#).unwrap());
 
         // The unfiltered subscriber sees every tagged event, then the sentinel.
-        // Link and unlink produce no change events.
+        // Link and unlink each publish one edge event for the post (`Tag`
+        // declares no inverse of `Post.tags`, so the tags get none).
         let mut tagged = Vec::new();
-        for _ in 0..7 {
-            tagged.push(next_change(&mut all));
+        let mut edges = Vec::new();
+        for _ in 0..10 {
+            let c = next_notification(&mut all);
+            if let Some(e) = &c.edge {
+                edges.push((c.id, e.op, e.field.clone(), e.peer_id));
+            }
+            tagged.push((c.kind, c.type_name, c.id, c.origin));
         }
         assert!(tagged.iter().all(|(_, _, _, o)| *o == Some(ORIGIN)), "{tagged:?}");
         let shape: Vec<(ChangeKind, &str)> =
@@ -130,8 +143,17 @@ async fn sync_client_tags_every_write_kind() {
                 (ChangeKind::Update, "User"),
             ]
         );
+        assert_eq!(&shape[5..8], [(ChangeKind::Update, "Post"); 3]);
+        assert_eq!(
+            edges,
+            [
+                (post, EdgeOp::Link, "tags".to_string(), t0),
+                (post, EdgeOp::Link, "tags".to_string(), t1),
+                (post, EdgeOp::Unlink, "tags".to_string(), t0),
+            ]
+        );
         let mut deleted: Vec<(ChangeKind, &str, u64)> =
-            tagged[5..].iter().map(|(k, t, id, _)| (*k, t.as_str(), *id)).collect();
+            tagged[8..].iter().map(|(k, t, id, _)| (*k, t.as_str(), *id)).collect();
         deleted.sort_by_key(|d| d.1);
         assert_eq!(
             deleted,

@@ -19,7 +19,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rhypedb_wire::protocol::{self, sync as wire_sync, WireEvent};
-use rhypedb_subscribe::{ChangeKind, SubscriptionFilter};
+use rhypedb_subscribe::{ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 
 use crate::{server_error, Error, Result};
 
@@ -54,6 +54,15 @@ pub struct ChangeNotification {
     /// cascade-deleted edge-only join row. Large 64-bit values may have lost
     /// precision in transit — re-query for exact values.
     pub fields: Option<HashMap<String, serde_json::Value>>,
+    /// The relationship change this event reports — a committed `link` or
+    /// `unlink`, delivered as an [`Update`](ChangeKind::Update) whose `fields`
+    /// are the object's as of that commit — or `None` for any other event. The
+    /// source of the link gets one with its forward field; the target gets one
+    /// per `@inverse` field its type declares over the relation. A kind of
+    /// relationship change this client does not know (an `op` a newer server
+    /// sends) also decodes to `None`: the event is then a plain update, as a
+    /// client from before edges sees every edge event.
+    pub edge: Option<EdgeChange>,
 }
 
 impl ChangeNotification {
@@ -93,6 +102,10 @@ impl ChangeNotification {
             ),
             None => None,
         };
+        let edge = match w.edge {
+            Some(e) => edge_from_wire(e)?,
+            None => None,
+        };
         Ok(ChangeNotification {
             kind,
             type_name: w.type_name,
@@ -100,8 +113,32 @@ impl ChangeNotification {
             version,
             origin,
             fields: w.fields,
+            edge,
         })
     }
+}
+
+/// Decode a wire edge descriptor. An `op` this client does not know is
+/// `None`, not an error: the envelope's `kind` is still one it knows, so the
+/// event stays a usable update (an unknown event kind, by contrast, leaves
+/// nothing to deliver). A malformed `peer_id` on a known op is a protocol
+/// error.
+fn edge_from_wire(e: protocol::WireEdge) -> Result<Option<EdgeChange>> {
+    let op = match e.op.as_str() {
+        "link" => EdgeOp::Link,
+        "unlink" => EdgeOp::Unlink,
+        _ => return Ok(None),
+    };
+    let peer_id = e
+        .peer_id
+        .parse::<u64>()
+        .map_err(|_| Error::Deserialize(format!("invalid edge peer id {:?}", e.peer_id)))?;
+    Ok(Some(EdgeChange {
+        op,
+        field: e.field,
+        peer_type: e.peer_type,
+        peer_id,
+    }))
 }
 
 /// A live change-event subscription on a dedicated connection.
