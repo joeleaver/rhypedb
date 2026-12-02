@@ -47,6 +47,7 @@ onnx-static = [
 ]
 onnx-dynamic = [
     "fastembed",
+    "dep:libloading",
     "fastembed/ort-load-dynamic",
     "fastembed/hf-hub-native-tls",
     "fastembed/image-models",
@@ -63,3 +64,10 @@ hf-hub = { version = "0.5", default-features = false, features = ["ureq", "nativ
 # exact version, no default features: it adds no linking choice of its own —
 # fastembed's features (via the onnx-* arms) still decide that.
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std"], optional = true }
+# `onnx-dynamic` only: loads and checks the ONNX Runtime library before ort
+# does, because ort deadlocks when its own load fails (GH #70; see
+# src/ort_runtime.rs). The same major version ort's `load-dynamic` uses.
+libloading = { version = "0.9", optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

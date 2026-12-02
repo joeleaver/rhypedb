@@ -48,6 +48,15 @@ jobs:
         run: cargo test --workspace --no-fail-fast
       - name: Test storage crash-recovery fuzz harness
         run: cargo test -p rhypedb-storage --features crash-fuzz --no-fail-fast
+      - name: Test onnx-dynamic with no ONNX Runtime (GH #70)
+        # The runner has no ONNX Runtime library, which is the case under test:
+        # loads must fail with Unavailable, not hang inside ort. The test
+        # aborts itself on a hang; the step timeout is a second guard.
+        timeout-minutes: 15
+        run: |
+          cargo clippy -p rhypedb-embed --no-default-features --features onnx-dynamic --all-targets -- -D warnings
+          cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --lib ort_runtime
+          cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --test onnx_dynamic_unloadable
 
   embedder-platforms:
     # The dependency shape a Windows/macOS embedder (Pimble, Postrinch) builds.
@@ -73,6 +82,13 @@ jobs:
         run: cargo check -p rhypedb-engine -p rhypedb-schema -p rhypedb-query --no-default-features
       - name: Test storage + engine
         run: cargo test -p rhypedb-storage -p rhypedb-engine --no-default-features --no-fail-fast
+      - name: Test onnx-dynamic with no ONNX Runtime (GH #70)
+        # The platform's library name and loader differ; see the linux job.
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --lib ort_runtime
+          cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --test onnx_dynamic_unloadable
 
   typescript-client:
     name: typescript client

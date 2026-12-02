@@ -2,6 +2,20 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+#[cfg(feature = "onnx-dynamic")]
+mod ort_runtime;
+
+/// Makes sure ONNX Runtime is usable before anything calls into ort. Only the
+/// `onnx-dynamic` build loads the runtime at run time, so only it can find
+/// the runtime missing; ort itself deadlocks instead of reporting that
+/// (GH #70), so [`ort_runtime`] checks first. The other builds link it in.
+#[cfg(feature = "fastembed")]
+fn ensure_onnx_runtime() -> EmbedResult<()> {
+    #[cfg(feature = "onnx-dynamic")]
+    ort_runtime::ensure_loaded()?;
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum EmbedError {
     #[error("embedding model error: {0}")]
@@ -145,6 +159,7 @@ impl FastEmbedder {
 
     pub fn with_options(model_name: &str, options: &EmbedOptions) -> EmbedResult<Self> {
         let (model_type, dimensions) = Self::resolve_model(model_name, options.quantized)?;
+        ensure_onnx_runtime()?;
 
         let mut init_options = fastembed::InitOptions::new(model_type)
             .with_max_length(options.max_length)
@@ -286,6 +301,7 @@ impl FastReranker {
     }
 
     pub fn with_options(options: &RerankOptions) -> EmbedResult<Self> {
+        ensure_onnx_runtime()?;
         // Reranker selection (each option falls back to its legacy env var,
         // see `RerankOptions`):
         //   - a model directory: load a user-supplied reranker (model.onnx +
@@ -532,7 +548,10 @@ mod options_tests {
         // No option, no env → download the quantized default.
         let o = RerankOptions::default();
         // (env may be set on a developer machine; only assert the option path)
-        let with_dir = RerankOptions { model_dir: Some(PathBuf::from("/m")), ..o.clone() };
+        let with_dir = RerankOptions {
+            model_dir: Some(PathBuf::from("/m")),
+            ..o.clone()
+        };
         assert_eq!(with_dir.effective_model_dir(), Some(PathBuf::from("/m")));
         let with_fp32 = RerankOptions { fp32: true, ..o };
         assert!(with_fp32.effective_fp32());
