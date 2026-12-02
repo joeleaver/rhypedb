@@ -11,6 +11,7 @@ use crate::ast::*;
 use crate::error::{QueryError, QueryResult};
 use crate::governor::Governor;
 
+mod id_set;
 mod mutate;
 use mutate::WriteGuard;
 
@@ -166,11 +167,15 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
     // a long-running pipeline fails closed between stages (each step's inner loops
     // also charge rows, which re-checks the deadline in bulk).
     let mut depth = 0usize;
-    // A point source (`get(id)`, a create) inspects no data, so a write step straight after it
-    // gates the named object itself — delete/update need not imply read, as in Firestore.
+    // A point source (`get(id)`, `get_many([ids])`, a create) inspects no data, so a write step
+    // straight after it gates the named objects themselves — delete/update need not imply read,
+    // as in Firestore.
     let point_source = matches!(
         query.source,
-        Source::Get { .. } | Source::Create { .. } | Source::CreateBatch { .. }
+        Source::Get { .. }
+            | Source::GetMany { .. }
+            | Source::Create { .. }
+            | Source::CreateBatch { .. }
     );
     // Whether `result` may hold rows not yet checked against the read rule: the source's rows,
     // and whatever a traversal or a mutation brings in. `filter`/`limit`/`offset` only drop
@@ -328,6 +333,8 @@ fn execute_source(
             let obj = db.get(type_name, *id)?;
             Ok(QueryOutput::Objects(vec![obj]))
         }
+
+        Source::GetMany { type_name, ids } => id_set::get_many(ctx, type_name, ids),
 
         Source::Filter {
             type_name,
@@ -1298,6 +1305,7 @@ fn ids_from_output(
 fn source_type_name(source: &Source) -> Option<String> {
     match source {
         Source::Get { type_name, .. }
+        | Source::GetMany { type_name, .. }
         | Source::Filter { type_name, .. }
         | Source::Create { type_name, .. }
         | Source::CreateBatch { type_name, .. }

@@ -62,7 +62,9 @@ impl WriteGuard<'_> {
 pub(super) fn write_guard<'q>(source: &'q Source, before: &'q [Step]) -> WriteGuard<'q> {
     let (mut predicates, mut set): (Vec<&Predicate>, bool) = match source {
         Source::Filter { predicate, .. } => (vec![predicate], true),
-        Source::All { .. } => (Vec::new(), true),
+        // An id set is re-checked for existence like any set source: an id
+        // deleted after the snapshot read is skipped, not `ObjectNotFound`.
+        Source::All { .. } | Source::GetMany { .. } => (Vec::new(), true),
         Source::Get { .. } | Source::Create { .. } | Source::CreateBatch { .. } => {
             (Vec::new(), false)
         }
