@@ -154,6 +154,7 @@ A data directory is self-contained. After running, `/var/lib/rhypedb` contains:
 | --- | --- |
 | `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which records the live ones and the ones a compaction superseded (see [SST manifest](#sst-manifest)). |
 | `wal.log` | Write-ahead log for durability between flushes. |
+| `wal.log.tmp` | Present only briefly: the empty WAL a flush writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
 | `schema.rhype` | The schema (written here by `restore`/`import`; the server otherwise reads `--schema`). |
 | `hnsw_<field>.bin` | Persisted HNSW vector index, one per indexed `Vector` field. Rebuilt from the raw vectors if missing or stale. |
 | `LOCK` | The single-writer advisory lock (see below). It also carries the token that tells the SST manifest whether anything else has opened the directory since it was written. |
@@ -251,6 +252,23 @@ new binary treat the restored SSTs as unlisted and delete them.
   accept the loss, delete `LOCK` with the server stopped: the next open treats the
   manifest as possibly stale, opens with the SSTs that are there (still deleting
   the obsolete ones), and logs the missing file.
+
+### When a flush fails
+
+Every few MB of writes, the memtable (the newest writes, held in memory and in
+`wal.log`) is written to a new SST: a *flush*. If a flush fails, most often
+because the disk is full, no acknowledged write is lost or hidden:
+
+- The write whose commit set off the flush was already in `wal.log` and visible
+  before the flush began, so it succeeds. The failure is logged to stderr, on a
+  line starting `rhypedb: a memtable flush in … failed`.
+- Until a flush succeeds again, each write first retries it. If the retry fails
+  too, the write fails with that error and changes nothing. Reads keep working
+  and see every acknowledged write.
+- `wal.log` is not replaced until every row it holds is in an SST, so a restart
+  or crash while the disk is full recovers every acknowledged write from it.
+- Once there is space again (or the I/O fault is fixed), the next write's retry
+  succeeds and writes carry on. No restart is needed.
 
 ## Authentication
 

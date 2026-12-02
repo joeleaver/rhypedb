@@ -66,7 +66,7 @@
 //!
 //! The crash windows:
 //! * a flush's SST written but not yet in the manifest: the WAL still holds
-//!   its rows (it is truncated only after the manifest names the SST), so
+//!   its rows (it is replaced only after the manifest names the SST), so
 //!   `open` deletes the orphan (or, when stale, loads it: the same rows twice
 //!   is harmless) and replays the WAL;
 //! * a compaction's merged SST written but not yet in the manifest: the

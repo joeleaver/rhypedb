@@ -62,18 +62,18 @@ pub enum Site {
     /// immutable set, before the SST is written. Nothing durable changed yet.
     FlushAfterMemtableRotate,
     /// `LsmTree::flush_locked`: after the SST `finish()` (durable on disk),
-    /// before it is registered in `sst_files` and before the WAL is truncated.
+    /// before it is registered in `sst_files` and before the WAL is replaced.
     FlushAfterSstFinish,
     /// `LsmTree::flush_locked`: after the SST is registered for reads, before
-    /// the WAL is truncated — reopen must reconcile the SST against a still-full
+    /// the WAL is replaced — reopen must reconcile the SST against a still-full
     /// WAL (idempotent double-replay).
     FlushAfterSstRegister,
     /// `LsmTree::flush_locked`: SST durable + registered, immediately BEFORE the
-    /// WAL is truncated/recreated — the flush↔WAL-truncate race boundary.
-    FlushBeforeWalTruncate,
-    /// `LsmTree::flush_locked`: after the WAL has been truncated to a fresh
+    /// WAL is replaced by a fresh one — the flush↔WAL-replace race boundary.
+    FlushBeforeWalReplace,
+    /// `LsmTree::flush_locked`: after the WAL has been replaced by a fresh
     /// header-only file. The flushed data lives only in the SST now.
-    FlushAfterWalTruncate,
+    FlushAfterWalReplace,
     /// `SstWriter::add`: partway through writing an SST's entries (flush OR
     /// compaction). A crash here leaves a partial `*.sst.tmp` that recovery must
     /// clean up — the data is still in the WAL (flush) or the un-deleted inputs
@@ -294,7 +294,7 @@ mod inert_tests {
         // build — this is the path the shipped binary takes.
         for _ in 0..1000 {
             hit(Site::WalAfterFsync);
-            hit(Site::FlushBeforeWalTruncate);
+            hit(Site::FlushBeforeWalReplace);
         }
     }
 }
@@ -310,8 +310,8 @@ mod tests {
         Site::FlushAfterMemtableRotate,
         Site::FlushAfterSstFinish,
         Site::FlushAfterSstRegister,
-        Site::FlushBeforeWalTruncate,
-        Site::FlushAfterWalTruncate,
+        Site::FlushBeforeWalReplace,
+        Site::FlushAfterWalReplace,
         Site::SstMidWrite,
         Site::CompactionAfterMergedPublished,
         Site::CompactionAfterSwap,

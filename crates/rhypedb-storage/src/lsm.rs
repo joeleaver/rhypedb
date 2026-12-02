@@ -11,6 +11,7 @@ use crate::wal::{RecordType, Wal};
 
 mod bounded_scan;
 mod compaction;
+mod flush;
 mod levels;
 mod manifest;
 mod merge;
@@ -21,7 +22,7 @@ mod write;
 use compaction::compaction_worker;
 use levels::Levels;
 use manifest::ManifestState;
-use pause::PausePoint;
+use pause::{FailPoint, PausePoint};
 
 pub use bounded_scan::ChunkScan;
 
@@ -175,17 +176,22 @@ pub struct LsmCore {
     txn_manager: Arc<TransactionManager>,
     /// Coordinates concurrent writers against `flush()`. Every writer holds
     /// `.read()` across its `[WAL append + memtable write]` pair; `flush()`
-    /// holds `.write()` across its `[rotate memtable + write SST + truncate
+    /// holds `.write()` across its `[rotate memtable + write SST + replace
     /// WAL]` pass. This makes a write's WAL record and memtable entry land in
     /// ONE flush generation: without it, a flush rotating the memtable between
     /// a concurrent writer's WAL append and its memtable write strands that
     /// write's row in the new (not-yet-flushed) memtable while its WAL record
-    /// is truncated — silently losing committed data across a reopen. Writers
+    /// is discarded — silently losing committed data across a reopen. Writers
     /// still run concurrently with each other (shared read lock); only `flush`
     /// excludes them, for its duration. (Perf note: `flush` holds the write
     /// lock across its SST write I/O, a brief periodic write-stall; a future
     /// segmented-WAL change could move that I/O out of the lock.)
     flush_lock: parking_lot::RwLock<()>,
+    /// Set while a flush pass is under way and left set when one fails, until
+    /// a later pass completes; while it is set, writes retry the flush first
+    /// and are refused if it fails (see [`flush`]). Changed only under
+    /// `flush_lock.write()`.
+    flush_unfinished: std::sync::atomic::AtomicBool,
     next_sst_id: std::sync::atomic::AtomicU64,
     /// Serializes changes to the SST set with the manifest writes that record
     /// them, and holds the superseded SSTs not deleted yet (see [`manifest`]).
@@ -202,6 +208,9 @@ pub struct LsmCore {
     /// The test hook run at each [`PausePoint`] (see [`pause`]).
     #[cfg(test)]
     pause_hook: parking_lot::Mutex<Option<pause::PauseHook>>,
+    /// The test hook run at each [`FailPoint`] (see [`pause`]).
+    #[cfg(test)]
+    fail_hook: parking_lot::Mutex<Option<pause::FailHook>>,
 }
 
 /// Best-effort unlink of the partial `<sst_path>.tmp` an [`SstWriter`](crate::sst::SstWriter) leaves
@@ -288,6 +297,13 @@ impl LsmTree {
             }
         }
 
+        // A fresh WAL a flush wrote but never put in place (it failed, or the
+        // process stopped, before the rename): nothing reads it, so drop it.
+        match std::fs::remove_file(crate::wal::fresh_tmp_path(&wal_path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+
         // Open WAL for new writes (append to existing — records are still
         // needed until the next flush persists them to SST).
         let wal = Wal::open(&wal_path)?;
@@ -301,6 +317,7 @@ impl LsmTree {
             wal: Some(Arc::new(parking_lot::Mutex::new(wal))),
             txn_manager,
             flush_lock: parking_lot::RwLock::new(()),
+            flush_unfinished: std::sync::atomic::AtomicBool::new(false),
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
             manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
             compaction_mutex: parking_lot::Mutex::new(()),
@@ -310,10 +327,13 @@ impl LsmTree {
             )),
             #[cfg(test)]
             pause_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_hook: parking_lot::Mutex::new(None),
         });
 
         // One-time upgrade: persist the legacy-WAL records to an SST and
-        // re-create the WAL with the framing magic (flush() calls create_fresh).
+        // re-create the WAL with the framing magic (flush() replaces the WAL with
+        // a fresh, framed one).
         // The recovered records are non-empty (a non-empty legacy WAL always
         // rebuilds a non-empty memtable), so the flush converts the file.
         if wal_was_legacy {
@@ -360,6 +380,7 @@ impl LsmTree {
             wal: None,
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
+            flush_unfinished: std::sync::atomic::AtomicBool::new(false),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             manifest: parking_lot::Mutex::new(ManifestState::new(Vec::new(), 0)),
             compaction_mutex: parking_lot::Mutex::new(()),
@@ -369,6 +390,8 @@ impl LsmTree {
             )),
             #[cfg(test)]
             pause_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_hook: parking_lot::Mutex::new(None),
         });
         Ok(Arc::new(LsmTree {
             core,

@@ -148,8 +148,8 @@ fn is_flush_site(s: Site) -> bool {
         Site::FlushAfterMemtableRotate
             | Site::FlushAfterSstFinish
             | Site::FlushAfterSstRegister
-            | Site::FlushBeforeWalTruncate
-            | Site::FlushAfterWalTruncate
+            | Site::FlushBeforeWalReplace
+            | Site::FlushAfterWalReplace
     )
 }
 
@@ -205,7 +205,7 @@ fn verify_recovered(
     drop(db1);
 
     // Second cold reopen: recovery must be idempotent (catches non-idempotent
-    // double-replay, e.g. an SST-durable-but-WAL-not-truncated crash).
+    // double-replay, e.g. an SST-durable-but-WAL-not-replaced crash).
     let db2 = LsmTree::open(harness_config(dir)).unwrap();
     let rec2 = read_keyspace(&db2);
     assert_eq!(
@@ -259,7 +259,7 @@ fn run_case(seed: u64, site: Site, torn: bool) {
     let db = LsmTree::open(harness_config(dir.path())).unwrap();
 
     // Preamble: deterministic durable history. Explicit flushes (~20%) move data
-    // into SSTs and truncate the WAL, so recovery exercises SST+WAL reconciliation
+    // into SSTs and replace the WAL, so recovery exercises SST+WAL reconciliation
     // — not just a flat WAL replay.
     let n_ops = 3 + rng.below(28);
     for _ in 0..n_ops {
@@ -347,8 +347,8 @@ fn fuzz_wal_and_flush_boundaries_recover() {
         Site::FlushAfterMemtableRotate,
         Site::FlushAfterSstFinish,
         Site::FlushAfterSstRegister,
-        Site::FlushBeforeWalTruncate,
-        Site::FlushAfterWalTruncate,
+        Site::FlushBeforeWalReplace,
+        Site::FlushAfterWalReplace,
     ];
     for seed in 0..16u64 {
         for site in WAL_SITES {
@@ -628,7 +628,7 @@ fn partial_sst_write_does_not_block_reopen() {
         commit_random_txn(&db, &mut rng, &mut shadow);
     }
     // Crash partway through the flush's SST write (leaves a partial `*.sst.tmp`;
-    // the committed data is still in the not-yet-truncated WAL).
+    // the committed data is still in the not-yet-replaced WAL).
     crash_inject::arm(Site::SstMidWrite, 1, Mode::Crash);
     let outcome = crash_inject::catch_crash(AssertUnwindSafe(|| {
         let _ = db.flush();
@@ -753,8 +753,8 @@ fn fuzz_snapshot_crash_preserves_source() {
         Site::FlushAfterMemtableRotate,
         Site::FlushAfterSstFinish,
         Site::FlushAfterSstRegister,
-        Site::FlushBeforeWalTruncate,
-        Site::FlushAfterWalTruncate,
+        Site::FlushBeforeWalReplace,
+        Site::FlushAfterWalReplace,
         Site::SnapshotMidSstCopy,
         Site::SnapshotBeforeWalCopy,
     ];

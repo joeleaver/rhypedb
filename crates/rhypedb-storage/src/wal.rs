@@ -7,6 +7,10 @@ use bytes::Bytes;
 use crate::crash_inject::{self, Site};
 use crate::{Error, Result};
 
+mod fresh;
+
+pub use fresh::{FreshWal, fresh_tmp_path};
+
 /// Record type tags for the WAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -376,10 +380,11 @@ impl Wal {
         Ok(())
     }
 
-    /// Create a fresh empty WAL, replacing any existing file. Writes the framing
-    /// magic header so the new file is self-describing as framed (every flush
-    /// re-creates the WAL via this path). Used after flush to discard
-    /// already-persisted records.
+    /// Create a fresh empty WAL, truncating any existing file in place. Writes
+    /// the framing magic header so the new file is self-describing as framed.
+    /// A flush does not use this: it replaces the WAL through [`FreshWal`],
+    /// which cannot leave a truncated, headerless WAL behind when a write
+    /// fails part-way.
     pub fn create_fresh(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
