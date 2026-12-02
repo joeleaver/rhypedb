@@ -30,6 +30,11 @@ use generated::{Doc, Thing, User};
 #[path = "client_e2e_cas.rs"]
 mod cas;
 
+// Network write origins (`*_with_origin` verbs, `QueryWithOrigin` /
+// `ExecuteWithOrigin` frames, HTTP `origin`); reuses this module's harness.
+#[path = "client_e2e_origin.rs"]
+mod origin;
+
 // `@vectorize` writes over the wire (TCP create / create_batch / multi-object
 // update, and HTTP) are embedded; reuses this module's real-server harness.
 #[path = "client_e2e_vectorize.rs"]
@@ -344,7 +349,7 @@ fn run_client_flow(addr: SocketAddr) {
 /// intact, losslessly past 2^53. The unit tests cover the halves in isolation
 /// (wire `from_change_event`, client decode of a hand-crafted frame); this joins
 /// them against a real engine event. Writes are stamped via the ENGINE handle
-/// because the network verbs cannot tag origin (inbound origin is out of scope).
+/// here; `client_e2e_origin.rs` covers origins sent by network clients.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_origin_reaches_network_subscriber() {
     let state = build_state();

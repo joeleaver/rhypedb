@@ -32,6 +32,7 @@ fn ctx(db: &Database) -> ExecContext<'_> {
         governor: Governor::disabled(),
         principal: rhypedb_authz::Principal::anonymous(),
         rules: None,
+        origin: None,
     }
 }
 

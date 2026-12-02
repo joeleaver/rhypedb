@@ -203,10 +203,7 @@ impl AsyncClient {
 
     /// Run a raw query string, returning the untyped [`QueryResult`].
     pub async fn query(&self, query: &str) -> Result<QueryResult> {
-        let frame = self
-            .round_trip(protocol::REQ_QUERY, &protocol::encode_query_payload(query))
-            .await?;
-        decode_query_frame(&frame)
+        self.run_query(query, None).await
     }
 
     /// Run a typed [`Query`] and materialize every row into `T`.
@@ -259,7 +256,7 @@ impl AsyncClient {
 
     /// Run a [`Prepared`] statement, returning the untyped [`QueryResult`].
     pub async fn execute_prepared<T>(&self, stmt: &Prepared<T>) -> Result<QueryResult> {
-        decode_query_frame(&self.run_prepared(stmt).await?)
+        self.run_prepared(stmt, None).await
     }
 
     /// Run a [`Prepared`] statement and materialize every row into `T`.
@@ -331,18 +328,27 @@ impl AsyncClient {
         .await
     }
 
+    /// Round-trip a query, tagged with `origin` when there is one (a plain
+    /// `Query` frame when there is not; see the crate's `origin` module).
+    pub(crate) async fn run_query(&self, query: &str, origin: Option<u64>) -> Result<QueryResult> {
+        let (kind, payload) = protocol::encode_query_request(query, origin);
+        decode_query_frame(&self.round_trip(kind, &payload).await?)
+    }
+
     /// Verify a [`Prepared`] belongs to this client (statement ids are
-    /// per-connection), then round-trip an `Execute`. Branding is checked before
-    /// any I/O, so a foreign handle never touches the wire.
-    async fn run_prepared<T>(&self, stmt: &Prepared<T>) -> Result<protocol::Frame> {
+    /// per-connection), then round-trip an `Execute`, tagged with `origin` when
+    /// there is one. Branding is checked before any I/O, so a foreign handle
+    /// never touches the wire.
+    pub(crate) async fn run_prepared<T>(
+        &self,
+        stmt: &Prepared<T>,
+        origin: Option<u64>,
+    ) -> Result<QueryResult> {
         if stmt.client_id != self.client_id {
             return Err(Error::ForeignStatement);
         }
-        self.round_trip(
-            protocol::REQ_EXECUTE,
-            &protocol::encode_execute_payload(stmt.stmt_id),
-        )
-        .await
+        let (kind, payload) = protocol::encode_execute_request(stmt.stmt_id, origin);
+        decode_query_frame(&self.round_trip(kind, &payload).await?)
     }
 
     async fn round_trip(&self, kind: u8, payload: &[u8]) -> Result<protocol::Frame> {

@@ -35,6 +35,7 @@ pub mod import;
 pub mod protocol;
 mod query_cache;
 mod restore;
+mod write_origin;
 
 // The increment-5 acceptance test: the official sync `rhypedb-client` (+ its
 // codegen-generated typed seeds) driven against a REAL in-process server over a
@@ -242,6 +243,9 @@ fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
 #[derive(Deserialize)]
 struct QueryRequest {
     query: String,
+    /// Optional write origin, as a decimal string (see [`write_origin`]).
+    #[serde(default)]
+    origin: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -316,6 +320,20 @@ async fn handle_query(
     // P4: resolve the end-user principal from the Authorization header (anonymous when authz is off
     // or the token is absent/invalid). Cheap when no verifier is configured.
     let principal = state.principal(bearer_from_headers(&headers).as_deref());
+    let origin = match write_origin::parse(req.origin.as_ref()) {
+        Ok(origin) => origin,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(QueryResponse {
+                    objects: None,
+                    object: None,
+                    ok: None,
+                    error: Some(e),
+                }),
+            );
+        }
+    };
     let query = match state.query_cache.get_or_parse(&req.query) {
         Ok(q) => q,
         Err(e) => {
@@ -333,7 +351,7 @@ async fn handle_query(
 
     // Executed on the blocking pool under the schema-epoch read guard (see `run_query`);
     // `execute_parsed` counts it for `/status`.
-    let result = run_query(&state, query, principal).await;
+    let result = run_query(&state, query, principal, origin).await;
 
     match result {
         Ok(QueryOutput::Objects(objs)) => (
@@ -1639,8 +1657,10 @@ async fn handle_connection_stream<R, W>(
             && matches!(
                 frame.kind,
                 protocol::REQ_QUERY
+                    | protocol::REQ_QUERY_WITH_ORIGIN
                     | protocol::REQ_PREPARE
                     | protocol::REQ_EXECUTE
+                    | protocol::REQ_EXECUTE_WITH_ORIGIN
                     | protocol::REQ_VECTOR_BATCH
             )
         {
@@ -1712,9 +1732,10 @@ async fn handle_connection_stream<R, W>(
                     return;
                 }
             }
-            protocol::REQ_QUERY => {
-                let query_text = match protocol::decode_query_payload(&frame.payload) {
-                    Ok(q) => q,
+            protocol::REQ_QUERY | protocol::REQ_QUERY_WITH_ORIGIN => {
+                // `QueryWithOrigin` differs only in tagging the statement's writes.
+                let (query_text, origin) = match protocol::decode_query_request(frame.kind, &frame.payload) {
+                    Ok(decoded) => decoded,
                     Err(e) => {
                         let msg = format!("decode: {e}");
                         let _ = protocol::write_frame_buffered(
@@ -1732,7 +1753,7 @@ async fn handle_connection_stream<R, W>(
                 // Schema-epoch read guard around execute only (see handle_query);
                 // released before the frame write, which touches no handle state.
                 let response = match state.query_cache.get_or_parse(&query_text) {
-                    Ok(query) => run_query(&state, query, principal.clone())
+                    Ok(query) => run_query(&state, query, principal.clone(), origin)
                         .await
                         .map_err(|e| format!("{e}")),
                     Err(e) => Err(format!("parse error: {e}")),
@@ -1819,9 +1840,10 @@ async fn handle_connection_stream<R, W>(
                     return;
                 }
             }
-            protocol::REQ_EXECUTE => {
-                let stmt_id = match protocol::decode_execute_payload(&frame.payload) {
-                    Ok(id) => id,
+            protocol::REQ_EXECUTE | protocol::REQ_EXECUTE_WITH_ORIGIN => {
+                // The origin is per request: one prepared statement may run tagged and untagged.
+                let (stmt_id, origin) = match protocol::decode_execute_request(frame.kind, &frame.payload) {
+                    Ok(decoded) => decoded,
                     Err(e) => {
                         let msg = format!("decode: {e}");
                         let _ = protocol::write_frame_buffered(
@@ -1837,7 +1859,7 @@ async fn handle_connection_stream<R, W>(
                 };
                 // Clone the Arc so we don't hold the map borrow across the await.
                 let response = match prepared.get(&stmt_id).cloned() {
-                    Some(query) => run_query(&state, query, principal.clone())
+                    Some(query) => run_query(&state, query, principal.clone(), origin)
                         .await
                         .map_err(|e| format!("{e}")),
                     None => Err(format!(
@@ -2059,7 +2081,8 @@ async fn handle_connection_stream<R, W>(
 }
 
 /// Parse and execute a query, returning either the result or an error message. `principal` is the
-/// connection's verified identity (P4) — anonymous until a `REQ_AUTH` frame set it.
+/// connection's verified identity (P4) — anonymous until a `REQ_AUTH` frame set it. `origin` is the
+/// request's write origin, stamped on every change event the query's writes produce.
 /// Execute `query` off the async runtime: a query is CPU-bound and can run for the governor's
 /// whole deadline, so running it on a runtime worker starves every other connection on a small
 /// (1-2 vCPU) deployment — including health checks. The schema-epoch read guard is taken on the
@@ -2068,6 +2091,7 @@ pub(crate) async fn run_query(
     state: &Arc<AppState>,
     query: Arc<rhypedb_query::ast::Query>,
     principal: rhypedb_authz::Principal,
+    origin: Option<u64>,
 ) -> Result<QueryOutput, rhypedb_query::QueryError> {
     use rhypedb_query::QueryError;
     let permit = Arc::clone(&state.query_slots)
@@ -2078,7 +2102,7 @@ pub(crate) async fn run_query(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _epoch = st.reload_lock.blocking_read();
-        execute_parsed(&st, &query, &principal)
+        execute_parsed(&st, &query, &principal, origin)
     })
     .await
     .unwrap_or_else(|e| Err(QueryError::Type(format!("query task failed: {e}"))))
@@ -2104,7 +2128,7 @@ fn execute_query(
         .query_cache
         .get_or_parse(query_text)
         .map_err(|e| format!("parse error: {e}"))?;
-    execute_parsed(state, &query, principal).map_err(|e| format!("{e}"))
+    execute_parsed(state, &query, principal, None).map_err(|e| format!("{e}"))
 }
 
 /// Execute an already-parsed query (the shared tail of `execute_query` and the
@@ -2113,6 +2137,7 @@ fn execute_parsed(
     state: &AppState,
     query: &rhypedb_query::ast::Query,
     principal: &rhypedb_authz::Principal,
+    origin: Option<u64>,
 ) -> Result<QueryOutput, rhypedb_query::QueryError> {
     // Metering: the one choke point for every executed query (HTTP + binary).
     state.queries_total.fetch_add(1, Ordering::Relaxed);
@@ -2125,6 +2150,7 @@ fn execute_parsed(
         governor: state.governor(),
         principal: principal.clone(),
         rules: state.rules.clone(),
+        origin,
     };
     rhypedb_query::executor::execute(&ctx, query)
 }
@@ -2356,7 +2382,7 @@ mod tcp_tests {
         }
         let ask = |st: Arc<AppState>, hdrs: axum::http::HeaderMap| async move {
             let (_status, axum::Json(body)) =
-                handle_query(State(st), hdrs, Json(QueryRequest { query: "User".into() })).await;
+                handle_query(State(st), hdrs, Json(QueryRequest { query: "User".into(), origin: None })).await;
             body.objects.map(|o| o.len()).unwrap_or(0)
         };
         // Anonymous → the read rule denies → every row filtered out.
@@ -2418,6 +2444,7 @@ mod tcp_tests {
             axum::http::HeaderMap::new(),
             Json(QueryRequest {
                 query: r#"Post.matches(.title, "invoice", k: 5)"#.into(),
+                origin: None,
             }),
         )
         .await;
@@ -2434,7 +2461,7 @@ mod tcp_tests {
         let (_, Json(plain)) = handle_query(
             State(Arc::clone(&state)),
             axum::http::HeaderMap::new(),
-            Json(QueryRequest { query: "Post".into() }),
+            Json(QueryRequest { query: "Post".into(), origin: None }),
         )
         .await;
         assert!(plain.objects.as_ref().unwrap().iter().all(|o| o.score.is_none()));

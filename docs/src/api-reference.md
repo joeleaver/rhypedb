@@ -16,7 +16,15 @@ Execute a query or mutation.
 
 ```json
 { "query": "User.get(1)" }
+{ "query": "User.get(1).update({ name: \"Ann\" })", "origin": "9001" }
 ```
+
+`origin` is optional: a [write origin](#write-origins) to stamp on the change
+events of every write the query performs. It is a **decimal string** (any
+unsigned 64-bit value, written without sign, spaces or leading zeros), the same
+form the change-event payload uses, so it survives a JavaScript client past
+2⁵³. A JSON number, or any other malformed value, is refused with `400` and the
+query is not run. Omit it (or send `null`) for an untagged query.
 
 **Responses** (`200 OK`), depending on the query:
 
@@ -267,6 +275,9 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x05` | Execute | `[ stmt_id: u64 BE ]` |
 | `0x06` | Subscribe | filter (see [Subscriptions](#subscriptions)) |
 | `0x07` | Unsubscribe | `[ sub_req_id: u32 BE ]` |
+| `0x08` | Auth | the raw UTF-8 end-user JWT (the whole payload) |
+| `0x09` | QueryWithOrigin | `[ origin: u64 BE ][ q_len: u32 BE ][ utf-8 query ]` — a Query whose writes carry a [write origin](#write-origins) |
+| `0x0A` | ExecuteWithOrigin | `[ origin: u64 BE ][ stmt_id: u64 BE ]` — an Execute whose writes carry a [write origin](#write-origins) |
 
 ### Server response types
 
@@ -302,6 +313,43 @@ Pins are bounded per connection by both a count (1024 statements) and aggregate
 query-text size (1 MiB); exceeding either returns an `Error`. There is no
 per-statement deallocate message yet — reclaim slots by closing the connection.
 
+### Write origins
+
+A **write origin** is an opaque, caller-chosen unsigned 64-bit tag that the
+server stamps on every change event a statement's writes produce. It is the
+network form of the engine's `create_with_origin` / `update_with_origin` /
+`delete_with_origin` verbs, and it is stamped exactly as they stamp it:
+
+- `create` and every row of a `create_batch`;
+- `.update()` and `.delete()`, on a point write and on a filter-guarded set
+  write alike — a delete stamps the same origin on every object its
+  `@on_delete(cascade)` policies delete;
+- `.link()` / `.unlink()` publish no change event, so there is nothing for an
+  origin to tag; a read-only query ignores it.
+
+Its use is loop-breaking: a backend that subscribes to the feed *and* writes in
+reaction to it tags its own writes and subscribes with the origin excluded
+(`SubscriptionFilter::excluding_origin` in Rust, `.excludingOrigin()` in
+TypeScript), so it never reacts to its own changes — see
+[`WireEvent`](#wireevent-the-event-json-payload).
+
+Send it with `QueryWithOrigin` (`0x09`) or `ExecuteWithOrigin` (`0x0A`), which
+run and reply exactly like `Query` and `Execute`; on HTTP, with the
+[`origin`](#post-query) member. The origin is chosen **per request**, not per
+connection, so one connection serves tagged and untagged writers alike, and one
+prepared statement can run either way. An untagged request keeps using the plain
+`Query`/`Execute` frames, so old clients are unaffected; a server that predates
+origins answers `0x09`/`0x0A` with its "unknown request type" `Error`. The
+official clients expose it as the `*_with_origin` (Rust) / `*WithOrigin`
+(TypeScript) variants of `query`, `fetch`, `create`, `execute`,
+`execute_prepared`, `fetch_prepared` and `create_prepared`.
+
+**An origin is not an identity.** Any client can send any value, and the server
+does not check it, so it must never be used for authorization, auditing, or to
+decide whom a change "belongs to". It plays no part in the security rules,
+which judge a write by the request's verified principal alone; write the value
+you want subscribers to skip, nothing more.
+
 ### Subscriptions
 
 `Subscribe` (`0x06`) registers a live change-event stream on the connection and
@@ -321,8 +369,8 @@ including between a request and its reply — so a subscribing client MUST
 demultiplex frames by **kind first** and never assume "the next frame answers my
 last request". To keep simple synchronous clients safe, **a connection that
 issues a `Subscribe` becomes a subscription connection**: it serves only
-`Subscribe`/`Unsubscribe`/`Ping` and rejects `Query`/`Prepare`/`Execute`/
-`VectorBatch` with an `Error`. Run queries on a separate connection. A connection
+`Subscribe`/`Unsubscribe`/`Ping` and rejects `Query`/`Prepare`/`Execute` (with or
+without an origin)/`VectorBatch` with an `Error`. Run queries on a separate connection. A connection
 that never subscribes never receives a push, so existing request/response clients
 are unaffected. (An old server replies `Error` to a `Subscribe` — treat that as
 "subscriptions unsupported".)
@@ -350,9 +398,10 @@ trailing bytes are all rejected) so a malformed filter fails loudly.
 `id` and `version` are **decimal strings** so 64-bit values survive a JavaScript
 `JSON.parse` (which would coerce a bare number to a float and lose precision past
 2^53). `origin` (also a decimal string) is **optional**: it is present only when
-the writer tagged the mutation with a write origin (via the engine's
-`create_with_origin` / `update_with_origin` / `delete_with_origin` verbs), and is
-omitted for an untagged write. It is an opaque, caller-defined token — a
+the writer tagged the mutation with a write origin — in process via the engine's
+`create_with_origin` / `update_with_origin` / `delete_with_origin` verbs, or over
+the network via [`QueryWithOrigin` / `ExecuteWithOrigin` or the HTTP
+`origin`](#write-origins) — and is omitted for an untagged write. It is an opaque, caller-defined token — a
 subscriber that *also writes* uses it to recognise and skip its own changes and
 so avoid a write → event → react → write loop. A batch or cascade write stamps
 the same `origin` on all of its events. The official Rust and TypeScript clients
