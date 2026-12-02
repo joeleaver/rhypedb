@@ -26,6 +26,8 @@ export const Req = {
   QueryWithOrigin: 0x09,
   /** `Execute` whose writes are tagged with a write origin (see `origin.ts`). */
   ExecuteWithOrigin: 0x0a,
+  /** Read the latest committed version (see `head.ts`). Empty payload. */
+  HeadVersion: 0x0b,
 } as const;
 
 /** Response opcodes. */
@@ -46,6 +48,8 @@ export const Resp = {
    * `[count:u32]` then `[score:f32][rerank_score:f32, NaN = none][object]` per row.
    */
   Reranked: 0x8a,
+  /** Reply to `HeadVersion`: `[version:u64]`. */
+  HeadVersion: 0x8b,
 } as const;
 
 /** Value serialization tags (the `ValueTag` enum on the Rust side). */

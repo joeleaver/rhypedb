@@ -30,7 +30,10 @@
 //! reaction to that feed tags its writes with a write origin
 //! ([`create_with_origin`](Client::create_with_origin) and the other
 //! `*_with_origin` verbs) and skips its own events with
-//! [`SubscriptionFilter::excluding_origin`].
+//! [`SubscriptionFilter::excluding_origin`]. To line that feed up with its
+//! reads, it reads the latest committed version with
+//! [`head_version`](Client::head_version): reads made after it reflect every
+//! event at or below it.
 //!
 //! The native async client (`AsyncClient`, behind the `async` feature) mirrors
 //! this surface — sync is the substrate, async is additive.
@@ -47,6 +50,7 @@ use serde::de::DeserializeOwned;
 
 #[cfg(feature = "async")]
 mod async_client;
+mod head;
 mod origin;
 mod query;
 mod subscription;

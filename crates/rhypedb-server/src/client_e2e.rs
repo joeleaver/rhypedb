@@ -35,6 +35,11 @@ mod cas;
 #[path = "client_e2e_origin.rs"]
 mod origin;
 
+// The head version (`HeadVersion` frame, `head_version()` on both clients,
+// `GET /head`); reuses this module's real-server harness.
+#[path = "client_e2e_head.rs"]
+mod head;
+
 // `@vectorize` writes over the wire (TCP create / create_batch / multi-object
 // update, and HTTP) are embedded; reuses this module's real-server harness.
 #[path = "client_e2e_vectorize.rs"]
