@@ -2,7 +2,8 @@
 //! the source's relation field, which a type with several relation fields to
 //! the same target type (a `parent` and its `@inverse` `children`, say) needs:
 //! the unnamed form can't tell them apart and refuses. The unnamed form keeps
-//! working wherever it is unambiguous.
+//! working wherever it is unambiguous. An `@inverse` field is never linked
+//! directly, named or not: the error shows the forward-side query instead.
 
 use std::sync::Arc;
 
@@ -24,6 +25,22 @@ type Page {
 }
 type Site {
     home: Page
+}
+type Author {
+    posts: [Post] @inverse(Post.author)
+}
+type Post {
+    author: Author
+    tags: [Tag]
+    featured: [Tag]
+}
+type Tag {
+    tagged: [Post] @inverse(Post.tags)
+    featuring: [Post] @inverse(Post.featured)
+}
+type Folder {
+    contents: [Folder] @inverse(Folder.up)
+    up: Folder
 }
 "#;
 
@@ -70,8 +87,87 @@ fn the_unnamed_form_is_ambiguous_with_several_fields_and_says_how_to_fix_it() {
     ] {
         let msg = invalid_argument(run(&db, &q));
         assert!(msg.contains("ambiguous") && msg.contains("name the field"), "{msg}");
+        assert!(msg.contains("`.link(.parent, Page.get(id))`"), "{msg}");
     }
     assert!(links(&db, "Page", a, "parent").is_empty());
+}
+
+/// The hint names a field a link can write, even when an `@inverse` field
+/// comes first in the type.
+#[test]
+fn the_ambiguity_hint_suggests_a_forward_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (a, b) = (folder(&db), folder(&db));
+    let msg = invalid_argument(run(&db, &format!("Folder.get({a}).link(Folder.get({b}))")));
+    assert!(msg.contains("ambiguous") && msg.contains("`.link(.up, Folder.get(id))`"), "{msg}");
+    assert!(links(&db, "Folder", a, "up").is_empty());
+}
+
+#[test]
+fn a_named_inverse_field_is_refused_with_the_forward_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (parent, child) = (page(&db, "parent"), page(&db, "child"));
+    let forward = "`Page.get(other_id).link(.parent, Page.get(this_id))`";
+
+    let msg = invalid_argument(run(&db, &format!("Page.get({parent}).link(.children, Page.get({child}))")));
+    assert!(msg.contains("Page.children is the @inverse of Page.parent") && msg.contains(forward), "{msg}");
+    assert!(ids(run(&db, &format!("Page.get({parent}).children")).unwrap()).is_empty());
+    assert!(links(&db, "Page", child, "parent").is_empty());
+
+    // Unlinking through the inverse leaves a forward-made link in place.
+    run(&db, &format!("Page.get({child}).link(.parent, Page.get({parent}))")).unwrap();
+    let msg = invalid_argument(run(&db, &format!("Page.get({parent}).unlink(.children, Page.get({child}))")));
+    assert!(msg.contains("Page.children is the @inverse of Page.parent") && msg.contains(forward), "{msg}");
+    assert_eq!(ids(run(&db, &format!("Page.get({parent}).children")).unwrap()), vec![child]);
+    assert_eq!(links(&db, "Page", child, "parent"), vec![parent]);
+}
+
+/// The unnamed form whose only candidate is an inverse field is refused the
+/// same way, rather than writing an edge no read returns.
+#[test]
+fn an_unnamed_link_whose_only_field_is_an_inverse_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let author = db.create("Author", FieldMap::new()).unwrap().id;
+    let post = db.create("Post", FieldMap::new()).unwrap().id;
+    let forward = "`Post.get(other_id).link(.author, Author.get(this_id))`";
+    for q in [
+        format!("Author.get({author}).link(Post.get({post}))"),
+        format!("Author.get({author}).unlink(Post.get({post}))"),
+    ] {
+        let msg = invalid_argument(run(&db, &q));
+        assert!(msg.contains("Author.posts is the @inverse of Post.author") && msg.contains(forward), "{msg}");
+    }
+    assert!(ids(run(&db, &format!("Author.get({author}).posts")).unwrap()).is_empty());
+    assert!(links(&db, "Post", post, "author").is_empty());
+
+    // The forward side links, and the inverse reads it.
+    run(&db, &format!("Post.get({post}).link(Author.get({author}))")).unwrap();
+    assert_eq!(ids(run(&db, &format!("Author.get({author}).posts")).unwrap()), vec![post]);
+}
+
+/// Several candidates that are all inverse fields: still ambiguous, and the
+/// hint points at the forward side since none is linkable from this one.
+#[test]
+fn several_inverse_only_candidates_point_to_the_forward_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let tag = db.create("Tag", FieldMap::new()).unwrap().id;
+    let post = db.create("Post", FieldMap::new()).unwrap().id;
+    let msg = invalid_argument(run(&db, &format!("Tag.get({tag}).link(Post.get({post}))")));
+    assert!(
+        msg.contains("ambiguous")
+            && msg.contains("all of them are @inverse fields")
+            && msg.contains("`Post.get(other_id).link(.tags, Tag.get(this_id))`"),
+        "{msg}"
+    );
+    assert!(links(&db, "Post", post, "tags").is_empty());
+}
+
+fn folder(db: &Database) -> u64 {
+    db.create("Folder", FieldMap::new()).unwrap().id
 }
 
 #[test]

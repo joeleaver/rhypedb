@@ -1,7 +1,7 @@
 //! Which relation field a `.link(...)` / `.unlink(...)` step writes.
 
 use rhypedb_engine::database::Database;
-use rhypedb_schema::FieldType;
+use rhypedb_schema::{FieldDef, FieldType, InverseDef};
 
 use crate::error::{QueryError, QueryResult};
 
@@ -13,6 +13,13 @@ use crate::error::{QueryError, QueryResult};
 /// only relation field on `source_type` pointing to `target_type`; zero or
 /// several such fields (a `parent` and its `@inverse` `children`, both to the
 /// same type) is an error that asks for the field to be named.
+///
+/// The field must not be an `@inverse` one: it has no edges of its own (reads
+/// go through the forward relation it names), so it is refused with the
+/// equivalent query from the forward side. The unnamed form still counts
+/// inverse fields as candidates, so a `parent`/`children` pair stays ambiguous
+/// rather than quietly picking `parent`, which may link the other way round
+/// from what was meant.
 pub(super) fn link_field(
     db: &Database,
     source_type: &str,
@@ -29,7 +36,9 @@ pub(super) fn link_field(
             QueryError::InvalidArgument(format!("{source_type} has no field `{name}`"))
         })?;
         return match &field.field_type {
-            FieldType::Relation(rel) if rel.target_type == target_type => Ok(name.to_string()),
+            FieldType::Relation(rel) if rel.target_type == target_type => {
+                linkable(source_type, field)
+            }
             FieldType::Relation(rel) => Err(QueryError::InvalidArgument(format!(
                 "{source_type}.{name} points to {}, not {target_type}",
                 rel.target_type
@@ -40,12 +49,11 @@ pub(super) fn link_field(
         };
     }
 
-    let matches: Vec<&str> = type_def
+    let matches: Vec<&FieldDef> = type_def
         .fields
         .iter()
-        .filter_map(|f| match &f.field_type {
-            FieldType::Relation(rel) if rel.target_type == target_type => Some(f.name.as_str()),
-            _ => None,
+        .filter(|f| {
+            matches!(&f.field_type, FieldType::Relation(rel) if rel.target_type == target_type)
         })
         .collect();
 
@@ -53,11 +61,53 @@ pub(super) fn link_field(
         [] => Err(QueryError::InvalidArgument(format!(
             "no relation field on {source_type} points to {target_type}"
         ))),
-        [single] => Ok((*single).to_string()),
-        many => Err(QueryError::InvalidArgument(format!(
-            "ambiguous: {source_type} has multiple relation fields to {target_type}: {many:?}; \
-             name the field, e.g. `.link(.{}, {target_type}.get(id))`",
-            many[0]
+        [single] => linkable(source_type, single),
+        many => {
+            let names: Vec<&str> = many.iter().map(|f| f.name.as_str()).collect();
+            let forward = many.iter().find(|f| f.inverse().is_none());
+            let hint = match (forward, many[0].inverse()) {
+                (Some(forward), _) => format!(
+                    "name the field, e.g. `.link(.{}, {target_type}.get(id))`",
+                    forward.name
+                ),
+                // Every candidate is an inverse field, so none is linkable
+                // from this side: point at the forward side of the first.
+                (None, Some(inv)) => format!(
+                    "all of them are @inverse fields, so link from the other side, e.g. {}",
+                    forward_query(source_type, inv)
+                ),
+                (None, None) => unreachable!("a field without @inverse is a forward field"),
+            };
+            Err(QueryError::InvalidArgument(format!(
+                "ambiguous: {source_type} has multiple relation fields to {target_type}: \
+                 {names:?}; {hint}"
+            )))
+        }
+    }
+}
+
+/// `field`'s name if a link can write it; an `@inverse` field is refused with
+/// the forward-side query that makes the same relation.
+fn linkable(source_type: &str, field: &FieldDef) -> QueryResult<String> {
+    match field.inverse() {
+        None => Ok(field.name.clone()),
+        Some(inv) => Err(QueryError::InvalidArgument(format!(
+            "{source_type}.{} is the @inverse of {}.{} and can't be linked or unlinked \
+             directly; link from the other side: {}",
+            field.name,
+            inv.type_name,
+            inv.field_name,
+            forward_query(source_type, inv)
         ))),
     }
+}
+
+/// The forward-side query for an inverse field of `source_type`: the forward
+/// field lives on `inv.type_name` and points back at `source_type`, so the
+/// link starts from the other object.
+fn forward_query(source_type: &str, inv: &InverseDef) -> String {
+    format!(
+        "`{}.get(other_id).link(.{}, {source_type}.get(this_id))`",
+        inv.type_name, inv.field_name
+    )
 }

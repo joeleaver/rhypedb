@@ -21,6 +21,7 @@ use crate::fulltext::{
 mod fulltext_build;
 mod guard_view;
 mod guarded;
+mod inverse_link;
 mod versions;
 #[cfg(test)]
 mod cover_peer_tests;
@@ -32,6 +33,8 @@ mod generation_race_tests;
 mod guard_view_tests;
 #[cfg(test)]
 mod guarded_tests;
+#[cfg(test)]
+mod inverse_link_tests;
 pub(crate) use versions::VersionCounters;
 pub use guard_view::GuardView;
 pub use guarded::ObjectGuard;
@@ -6866,6 +6869,7 @@ impl DatabaseCore {
                     field: field_name.into(),
                 })
         })?;
+        inverse_link::refuse_inverse(source_type, field)?;
 
         let rel = match &field.field_type {
             FieldType::Relation(r) => r,
@@ -7049,6 +7053,9 @@ impl DatabaseCore {
         let _migration_guard = self.migration_lock.read();
         let _maintenance_guard = self.maintenance_lock.read();
         let source_type_id = self.resolve_type_id(source_type)?;
+        if let Some(field) = self.schema.get_type(source_type).and_then(|t| t.get_field(field_name)) {
+            inverse_link::refuse_inverse(source_type, field)?;
+        }
         let rel_key = format!("{source_type}.{field_name}");
         let rel_id = *self
             .rel_ids

@@ -166,6 +166,21 @@ pub enum EngineError {
         retired_at_unix_ms: u64,
     },
 
+    /// `link` / `unlink` named an `@inverse` relation field. An inverse field
+    /// has no edges of its own: it is read through the reverse edges of the
+    /// forward relation it names, so an edge written under it would be one no
+    /// read returns. The relation is linked from the forward side instead.
+    #[error(
+        "{type_name}.{field} is the @inverse of {forward_type}.{forward_field}; link from the \
+         other side: set {forward_field} on the {forward_type} object"
+    )]
+    InverseFieldNotLinkable {
+        type_name: String,
+        field: String,
+        forward_type: String,
+        forward_field: String,
+    },
+
     /// A method was called on a `Database` handle that has been
     /// migrated away — one of the `_consuming` migrate variants
     /// returned a fresh `Arc<Database>` and marked this one as
