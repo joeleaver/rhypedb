@@ -39,6 +39,15 @@ export class Query<T> {
     return new Query<T>(`${typeName}.get(${id})`);
   }
 
+  /**
+   * `Type.get_many([id, ...])` — the existing objects among `ids`, in ascending
+   * id order with duplicates removed; missing ids are skipped. Chains like any
+   * set source (`.filter`, `.similar`, `.update`, …).
+   */
+  static getMany<T>(typeName: string, ids: Iterable<bigint | number>): Query<T> {
+    return new Query<T>(`${typeName}.get_many([${Array.from(ids, String).join(", ")}])`);
+  }
+
   /** `Type.filter(<predicate>)` — objects matching a predicate. */
   static filterOn<T>(typeName: string, predicate: string): Query<T> {
     return new Query<T>(`${typeName}.filter(${predicate})`);

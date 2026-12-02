@@ -13,6 +13,12 @@ pub enum Source {
     /// `Type.get(id)` — fetch a single object by ID.
     Get { type_name: String, id: u64 },
 
+    /// `Type.get_many([id, ...])` — the objects of `Type` with these ids.
+    /// Missing ids are skipped; the result is in ascending id order with
+    /// duplicates removed (the engine's `Database::get_many` semantics). A
+    /// set source: it chains, filters, ranks and writes like `Type.filter(..)`.
+    GetMany { type_name: String, ids: Vec<u64> },
+
     /// `Type.filter(...)` — scan a type with a predicate.
     Filter {
         type_name: String,

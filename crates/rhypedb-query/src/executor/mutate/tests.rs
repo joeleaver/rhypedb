@@ -86,6 +86,12 @@ fn guard_collects_the_predicates_about_the_written_objects() {
     };
     assert_eq!(guard_of("Account.get(1).update({ step: 1 })"), "Point");
     assert_eq!(guard_of("Account.update({ step: 1 })"), "Recheck([])");
+    // An id set is a set source: existence re-checked, plus any filter after it.
+    assert_eq!(
+        guard_of("Account.get_many([1, 2]).update({ step: 1 })"),
+        "Recheck([])"
+    );
+    assert!(guard_of("Account.get_many([1]).filter(.step == 2).delete()").contains("\"step\""));
     let filtered =
         guard_of(r#"Account.filter(.handle == "a").filter(.step == 2).limit(1).delete()"#);
     assert!(
@@ -185,4 +191,29 @@ fn point_writes_keep_their_not_found_error() {
     let db = open(dir.path());
     let q = parse_query("Account.get(424242).update({ step: 1 })").unwrap();
     assert!(execute(&ctx(&db), &q).is_err());
+}
+
+#[test]
+fn an_id_set_write_on_a_stale_selection_skips_changed_and_deleted_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let a = create(&db, "a", 0);
+    let b = create(&db, "b", 0);
+    let c = create(&db, "c", 0);
+    // A competing writer deletes `a` after the id set's snapshot read: the
+    // write skips it instead of failing with ObjectNotFound.
+    let q = format!("Account.get_many([{a}, {b}]).update({{ step: 1 }})");
+    let stale = selection(&db, &q);
+    run(&db, &format!("Account.get({a}).delete()"));
+    match write_on_stale(&db, &q, stale) {
+        QueryOutput::Single(o) => assert_eq!(o.id, b),
+        other => panic!("expected only b back, got {other:?}"),
+    }
+    assert_eq!(step_of(&db, b), 1);
+    // A filter after the id set is compare-and-set like a source filter.
+    let q = format!("Account.get_many([{b}, {c}]).filter(.step == 1).update({{ step: 2 }})");
+    let stale = selection(&db, &q);
+    run(&db, &format!("Account.get({b}).update({{ step: 5 }})"));
+    assert!(matches!(write_on_stale(&db, &q, stale), QueryOutput::Objects(o) if o.is_empty()));
+    assert_eq!((step_of(&db, b), step_of(&db, c)), (5, 0));
 }
