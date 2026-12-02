@@ -1,4 +1,5 @@
-//! Test-only pause points inside the tree's flush and read paths.
+//! Test-only pause points inside the tree's flush and read paths, and fail
+//! points inside its flush path.
 //!
 //! A unit test installs a hook on one tree (`LsmCore::set_pause_hook`); the
 //! tree calls it at each [`PausePoint`] it reaches, and the hook may block
@@ -6,11 +7,18 @@
 //! flush/read interleavings are tested deterministically instead of by
 //! hammering threads and hoping the scheduler lands in a few-instruction gap.
 //!
-//! Outside `cfg(test)` there is no hook field and [`LsmCore::pause_point`] is an
-//! empty `#[inline(always)]` function, so shipped code is unchanged. The enum
-//! itself is always compiled because it is that function's argument type.
+//! A fail point is the same idea for errors: a test installs a hook
+//! (`LsmCore::set_fail_hook`) that may make the step at a [`FailPoint`] fail,
+//! as a full disk or an I/O error would, so the tree's handling of a failed
+//! flush is tested without filling a real disk.
+//!
+//! Outside `cfg(test)` there are no hook fields, [`LsmCore::pause_point`] is an
+//! empty `#[inline(always)]` function and [`LsmCore::fail_point`] always
+//! returns `Ok`, so shipped code is unchanged. The enums themselves are always
+//! compiled because they are those functions' argument types.
 
 use super::LsmCore;
+use crate::Result;
 
 /// A place in the tree's code where a test may pause the calling thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,9 +31,24 @@ pub(crate) enum PausePoint {
     ReadAfterView,
 }
 
+/// A step in a flush that a test may make fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailPoint {
+    /// Writing a frozen memtable's SST, before anything is written.
+    FlushWriteSst,
+    /// Replacing the WAL with a fresh one, once its rows are all in SSTs:
+    /// after the fresh file is written, before it takes the WAL's place.
+    FlushResetWal,
+}
+
 /// What a test installs: called with every [`PausePoint`] the tree reaches.
 #[cfg(test)]
 pub(crate) type PauseHook = std::sync::Arc<dyn Fn(PausePoint) + Send + Sync>;
+
+/// What a test installs: called with every [`FailPoint`] the tree reaches; an
+/// `Err` becomes that step's error.
+#[cfg(test)]
+pub(crate) type FailHook = std::sync::Arc<dyn Fn(FailPoint) -> Result<()> + Send + Sync>;
 
 impl LsmCore {
     /// Reach `point`: runs the installed test hook, if any. A no-op outside
@@ -50,5 +73,26 @@ impl LsmCore {
     #[cfg(test)]
     pub(crate) fn set_pause_hook(&self, hook: Option<PauseHook>) {
         *self.pause_hook.lock() = hook;
+    }
+
+    /// Reach `point`: the installed test hook's verdict, if any. Always `Ok`
+    /// outside `cfg(test)`.
+    #[inline(always)]
+    pub(super) fn fail_point(&self, point: FailPoint) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self.fail_hook.lock().clone();
+            if let Some(hook) = hook {
+                return hook(point);
+            }
+        }
+        let _ = point;
+        Ok(())
+    }
+
+    /// Install (or with `None`, remove) this tree's fail hook.
+    #[cfg(test)]
+    pub(crate) fn set_fail_hook(&self, hook: Option<FailHook>) {
+        *self.fail_hook.lock() = hook;
     }
 }
