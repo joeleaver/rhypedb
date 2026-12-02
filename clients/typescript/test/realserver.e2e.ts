@@ -182,6 +182,12 @@ test(
         assert.equal(deleted.change.kind, "delete");
         assert.equal(deleted.change.id, carol.id);
 
+        // --- head version: at or above every acknowledged write's event version ---
+        const head = await client.headVersion();
+        assert.equal(typeof head, "bigint");
+        assert.ok(head >= deleted.change.version, `head ${head} below the delete at ${deleted.change.version}`);
+        assert.ok(deleted.change.version > created.change.version);
+
         await sub.unsubscribe();
       } finally {
         sub.close();
