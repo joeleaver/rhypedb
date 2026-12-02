@@ -69,7 +69,10 @@ fn compaction_preserves_concurrently_flushed_data() {
         (0, 0, 0, 0),
         "point reads lost committed keys after background compaction"
     );
-    assert_eq!(scanned, n as usize, "scan lost committed keys after compaction");
+    assert_eq!(
+        scanned, n as usize,
+        "scan lost committed keys after compaction"
+    );
 
     // Durability: reopen the tree from disk and confirm nothing was lost.
     drop(tree);
@@ -303,7 +306,10 @@ fn concurrent_conflicting_writers_no_torn_values() {
             .unwrap()
             .unwrap_or_else(|| panic!("key {k} missing after concurrent contention"));
         assert_eq!(v.len(), 3, "key {k} has a torn value: {v:?}");
-        assert!((v[0] as u64) < THREADS, "key {k} value from no real thread: {v:?}");
+        assert!(
+            (v[0] as u64) < THREADS,
+            "key {k} value from no real thread: {v:?}"
+        );
         assert_eq!(v[2], 0xAB, "key {k} value sentinel corrupted: {v:?}");
     }
 }
@@ -333,7 +339,8 @@ fn aborted_txn_data_visibility_probe() {
     // Write 200 keys in a txn, then ABORT (never commit).
     let mut txn = tree.begin_txn();
     for k in 0..200u64 {
-        tree.put(&mut txn, &key(k), Bytes::from(vec![9u8; 32])).unwrap();
+        tree.put(&mut txn, &key(k), Bytes::from(vec![9u8; 32]))
+            .unwrap();
     }
     tree.abort(&mut txn);
 
@@ -372,15 +379,20 @@ fn aborted_txn_data_does_not_resurrect_after_later_commit() {
 
     // Txn A writes the ghost key, then aborts (buffer dropped).
     let mut a = tree.begin_txn();
-    tree.put(&mut a, ghost, Bytes::from_static(b"GHOST")).unwrap();
+    tree.put(&mut a, ghost, Bytes::from_static(b"GHOST"))
+        .unwrap();
     tree.abort(&mut a);
 
     let snap0 = tree.read_snapshot();
-    assert!(tree.get_at(snap0, ghost).unwrap().is_none(), "ghost visible pre-commit");
+    assert!(
+        tree.get_at(snap0, ghost).unwrap().is_none(),
+        "ghost visible pre-commit"
+    );
 
     // Txn B writes a DIFFERENT key and commits.
     let mut b = tree.begin_txn();
-    tree.put(&mut b, other, Bytes::from_static(b"OTHER")).unwrap();
+    tree.put(&mut b, other, Bytes::from_static(b"OTHER"))
+        .unwrap();
     tree.commit(&mut b).unwrap();
 
     // The ghost stays gone — no resurrection.

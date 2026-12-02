@@ -163,7 +163,9 @@ impl LsmTree {
             }
         }
 
-        let rows = view.active.scan_from_max(prefix, start_user_key, version, max_distinct);
+        let rows = view
+            .active
+            .scan_from_max(prefix, start_user_key, version, max_distinct);
         source_saturated |= rows.len() == max_distinct;
         for (key, value) in rows {
             merged.insert(key, value);

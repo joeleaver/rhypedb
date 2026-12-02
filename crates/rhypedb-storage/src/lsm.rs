@@ -3,15 +3,16 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+use crate::Result;
 use crate::memtable::MemTable;
 use crate::mvcc::TransactionManager;
-use crate::sst::{SstCompression, SstReader};
+use crate::sst::SstCompression;
 use crate::wal::{RecordType, Wal};
-use crate::Result;
 
 mod bounded_scan;
 mod compaction;
 mod levels;
+mod manifest;
 mod merge;
 mod pause;
 mod read;
@@ -19,6 +20,7 @@ mod write;
 
 use compaction::compaction_worker;
 use levels::Levels;
+use manifest::ManifestState;
 use pause::PausePoint;
 
 pub use bounded_scan::ChunkScan;
@@ -185,6 +187,9 @@ pub struct LsmCore {
     /// segmented-WAL change could move that I/O out of the lock.)
     flush_lock: parking_lot::RwLock<()>,
     next_sst_id: std::sync::atomic::AtomicU64,
+    /// Serializes changes to the SST set with the manifest writes that record
+    /// them, and holds the superseded SSTs not deleted yet (see [`manifest`]).
+    manifest: parking_lot::Mutex<ManifestState>,
     /// Serializes simultaneous compaction attempts. The background worker
     /// AND any caller of public `compact()` both acquire this — guarantees
     /// at most one merge is reading SSTs / writing the temp SST / racing
@@ -193,8 +198,7 @@ pub struct LsmCore {
     /// Worker coordination. Wrapped in `Arc` so the worker thread holds a
     /// clone independent of LsmTree's lifetime (it's the channel through
     /// which `Drop` signals shutdown).
-    compaction_state:
-        Arc<(parking_lot::Mutex<CompactionState>, parking_lot::Condvar)>,
+    compaction_state: Arc<(parking_lot::Mutex<CompactionState>, parking_lot::Condvar)>,
     /// The test hook run at each [`PausePoint`] (see [`pause`]).
     #[cfg(test)]
     pause_hook: parking_lot::Mutex<Option<pause::PauseHook>>,
@@ -210,7 +214,8 @@ impl LsmTree {
     /// Open or create an LSM-tree at the given directory.
     ///
     /// Recovery procedure:
-    /// 1. Discover and open existing SST files, tracking max version
+    /// 1. Open the SST files the manifest names (deleting superseded ones),
+    ///    tracking max version
     /// 2. Replay WAL records into a fresh memtable, tracking max version
     /// 3. Initialize the transaction manager at the recovered max version
     /// 4. Spawn the compaction worker (unless `background_compaction` is
@@ -227,67 +232,10 @@ impl LsmTree {
         // another process already holds this data dir (see `crate::lock`).
         let dir_guard = crate::lock::DataDirGuard::acquire(&config.data_dir)?;
 
-        let mut max_version = 0u64;
-
-        // Discover existing SST files and find max version across all of them.
-        let mut sst_readers = Vec::new();
-        let mut max_sst_id = 0u64;
-        let sst_dir = config.data_dir.join("sst");
-        if sst_dir.exists() {
-            // Clean up partial SST temp files (`*.sst.tmp`) left by a crash during
-            // an SST write. Their data is still recoverable (WAL records for a
-            // flush; the un-deleted inputs for a compaction), so dropping them is
-            // safe and prevents an unbounded leak of orphaned temp files.
-            for entry in std::fs::read_dir(&sst_dir)?.filter_map(|e| e.ok()) {
-                let p = entry.path();
-                // Match exactly the `NNNNNNNN.sst.tmp` files SstWriter creates,
-                // not any `.tmp`, so this never collides with another component's
-                // temp files that might one day live here.
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".sst.tmp"))
-                {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-            let entries: Vec<_> = std::fs::read_dir(&sst_dir)?
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.path()
-                        .extension()
-                        .is_some_and(|ext| ext == "sst")
-                })
-                .collect();
-
-            // Open every SST, then order them oldest→newest by the highest
-            // version each contains (tie-broken by file id). A pure file-id sort
-            // is WRONG after a compaction: the merged SST is written with a high
-            // file id but holds OLD data (its max version ≤ the pre-compaction
-            // snapshot), so by id it would outrank SSTs flushed concurrently
-            // during the merge — inverting version shadowing across a restart and
-            // serving stale reads. Ordering by max version restores true age (and
-            // matches the in-memory order `compact_inner` maintains: merged
-            // oldest-first, concurrently-flushed newer SSTs after).
-            // Precompute each SST's max version ONCE (it's a full-file walk, and
-            // it's now fallible). Carry it in the tuple so the sort comparator
-            // stays a pure value compare.
-            let mut with_id: Vec<(u64, u64, SstReader)> = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let id = entry
-                    .path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                max_sst_id = max_sst_id.max(id);
-                let reader = SstReader::open(entry.path())?;
-                let sst_max_version = reader.max_version()?;
-                max_version = max_version.max(sst_max_version);
-                with_id.push((id, sst_max_version, reader));
-            }
-            with_id.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-            sst_readers = with_id.into_iter().map(|(_, _, r)| Arc::new(r)).collect();
-        }
+        // The live SSTs, per the manifest (see [`manifest`]); superseded files
+        // left by an interrupted or refused delete are removed, never loaded.
+        let live = manifest::open_live_set(&config.data_dir.join("sst"))?;
+        let mut max_version = live.max_version;
 
         // Replay WAL into a memtable, tracking max version.
         let wal_path = config.data_dir.join("wal.log");
@@ -338,11 +286,12 @@ impl LsmTree {
             dir_guard: Some(dir_guard),
             config,
             in_memory: false,
-            levels: RwLock::new(Arc::new(Levels::new(memtable, sst_readers))),
+            levels: RwLock::new(Arc::new(Levels::new(memtable, live.readers))),
             wal: Some(Arc::new(parking_lot::Mutex::new(wal))),
             txn_manager,
             flush_lock: parking_lot::RwLock::new(()),
-            next_sst_id: std::sync::atomic::AtomicU64::new(max_sst_id + 1),
+            next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
+            manifest: parking_lot::Mutex::new(ManifestState::with_obsolete(live.obsolete)),
             compaction_mutex: parking_lot::Mutex::new(()),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
@@ -401,6 +350,7 @@ impl LsmTree {
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
+            manifest: parking_lot::Mutex::new(ManifestState::default()),
             compaction_mutex: parking_lot::Mutex::new(()),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
@@ -443,6 +393,7 @@ impl LsmCore {
         if let Some(wal) = &self.wal {
             wal.lock().forget_unflushed_buffer();
         }
+        self.manifest.lock().forget();
     }
 
     /// Whether this tree was opened with [`LsmTree::open_in_memory`] (no

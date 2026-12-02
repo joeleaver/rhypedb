@@ -39,11 +39,7 @@ impl LsmCore {
     /// know they're about to issue many writes back-to-back (`create_batch`,
     /// link cascades), where per-call lock acquire + syscall overhead
     /// dominates the actual storage work.
-    pub fn put_batch(
-        &self,
-        txn: &mut Transaction,
-        entries: &[(Bytes, Bytes)],
-    ) -> Result<()> {
+    pub fn put_batch(&self, txn: &mut Transaction, entries: &[(Bytes, Bytes)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -61,11 +57,7 @@ impl LsmCore {
     /// cascade-delete path where a User-delete at K=100 ratings issues
     /// ~1,000 single deletes today — the per-call WAL + memtable lock
     /// overhead dominates, not the actual tombstone work.
-    pub fn delete_batch(
-        &self,
-        txn: &mut Transaction,
-        keys: &[Bytes],
-    ) -> Result<()> {
+    pub fn delete_batch(&self, txn: &mut Transaction, keys: &[Bytes]) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -220,7 +212,11 @@ impl LsmCore {
         let sst_id = self
             .next_sst_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let sst_path = self.config.data_dir.join("sst").join(format!("{sst_id:08}.sst"));
+        let sst_path = self
+            .config
+            .data_dir
+            .join("sst")
+            .join(format!("{sst_id:08}.sst"));
 
         // A failed write (typically ENOSPC) leaves a partial `.sst.tmp`; unlink
         // it on the error path so retries can't stack them up on a full disk.
@@ -240,18 +236,26 @@ impl LsmCore {
             writer.add(&key, &value).inspect_err(discard_tmp)?;
         }
         writer.finish().inspect_err(discard_tmp)?;
-        // CRASH BOUNDARY: SST durable on disk, but NOT yet registered for reads
-        // and the WAL is still full — reopen must discover the orphan SST and
-        // reconcile it against the full WAL (idempotent double-presence).
+        // CRASH BOUNDARY: SST durable on disk, but NOT yet in the manifest and
+        // the WAL is still full — reopen deletes the orphan SST and recovers
+        // its rows from the WAL.
         crash_inject::hit(Site::FlushAfterSstFinish);
 
-        // Open the new SST for reads and swap it in for the frozen memtable,
-        // in ONE publish: a reader sees the rows in one or the other, never
-        // in neither.
-        let reader = SstReader::open(&sst_path)?;
-        self.publish_levels(|levels| levels.with_flushed(&old_memtable, Arc::new(reader)));
-        // CRASH BOUNDARY: SST registered in RAM, WAL still full. In-RAM
-        // registration is lost on reopen (rebuilt by the SST dir scan).
+        // Open the new SST for reads, record it in the manifest, and swap it in
+        // for the frozen memtable in ONE publish: a reader sees the rows in one
+        // or the other, never in neither. Only once the manifest names the SST
+        // may the WAL that also holds its rows be truncated.
+        let reader =
+            SstReader::open(&sst_path).inspect_err(|_| self.discard_unnamed_sst(&sst_path))?;
+        let reader = Arc::new(reader);
+        self.publish_ssts(
+            |levels| levels.with_flushed(&old_memtable, Arc::clone(&reader)),
+            Vec::new(),
+            Some(&sst_path),
+        )?;
+        // CRASH BOUNDARY: SST in the manifest and registered in RAM, WAL still
+        // full: reopen loads the SST AND replays the WAL (idempotent
+        // double-presence — the same versions dedupe).
         crash_inject::hit(Site::FlushAfterSstRegister);
 
         // Truncate the WAL — flushed data is now durable in the SST.
@@ -267,6 +271,9 @@ impl LsmCore {
         // CRASH BOUNDARY: WAL truncated to a fresh header; flushed data lives
         // only in the SST now.
         crash_inject::hit(Site::FlushAfterWalTruncate);
+
+        // Retry deleting any superseded SST an earlier delete could not remove.
+        self.sweep_obsolete();
 
         // The flushed memtable (its skiplist and every key/value it owned) is
         // freed once the last reader drops it; hand those pages back.
@@ -351,16 +358,17 @@ impl LsmCore {
             }
         }
 
-        // CRASH BOUNDARY: every SST is in `dst`; `wal.log` not copied yet.
+        // The snapshot's own manifest: exactly these SSTs, in this order.
+        super::manifest::write(&dst_sst, &sst_names)?;
+
+        // CRASH BOUNDARY: every SST and the manifest are in `dst`; `wal.log`
+        // not copied yet.
         crash_inject::hit(Site::SnapshotBeforeWalCopy);
 
         // The WAL is mutable (truncated + recreated on flush), so ALWAYS copy
         // its bytes — never hard-link (a link would alias the live file and a
         // later truncate would corrupt the snapshot). Header-only post-flush.
-        let wal_bytes = std::fs::copy(
-            self.config.data_dir.join("wal.log"),
-            dst.join("wal.log"),
-        )?;
+        let wal_bytes = std::fs::copy(self.config.data_dir.join("wal.log"), dst.join("wal.log"))?;
 
         Ok(SstSnapshotManifest {
             sst_names,

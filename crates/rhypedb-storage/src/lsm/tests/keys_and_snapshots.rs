@@ -11,12 +11,15 @@ fn snapshot_to_roundtrip_reopens_with_same_data() {
     // Mix flushed (in an SST) + unflushed (only WAL/memtable) data so the
     // snapshot's flush-first step is exercised.
     let mut txn = tree.begin_txn();
-    tree.put(&mut txn, b"k:a", Bytes::from_static(b"va")).unwrap();
-    tree.put(&mut txn, b"k:b", Bytes::from_static(b"vb")).unwrap();
+    tree.put(&mut txn, b"k:a", Bytes::from_static(b"va"))
+        .unwrap();
+    tree.put(&mut txn, b"k:b", Bytes::from_static(b"vb"))
+        .unwrap();
     tree.commit(&mut txn).unwrap();
     tree.flush().unwrap(); // a + b now durable in an SST
     let mut txn = tree.begin_txn();
-    tree.put(&mut txn, b"k:c", Bytes::from_static(b"vc")).unwrap();
+    tree.put(&mut txn, b"k:c", Bytes::from_static(b"vc"))
+        .unwrap();
     tree.commit(&mut txn).unwrap(); // c only in the WAL/memtable
 
     // Snapshot to a fresh dir (same filesystem → hard-links).
@@ -31,9 +34,18 @@ fn snapshot_to_roundtrip_reopens_with_same_data() {
     // was only in the WAL at snapshot time (snapshot_to flushes first).
     let restored = LsmTree::open(test_config(snap_dir.path())).unwrap();
     let s = restored.read_snapshot();
-    assert_eq!(restored.get_at(s, b"k:a").unwrap().as_deref(), Some(&b"va"[..]));
-    assert_eq!(restored.get_at(s, b"k:b").unwrap().as_deref(), Some(&b"vb"[..]));
-    assert_eq!(restored.get_at(s, b"k:c").unwrap().as_deref(), Some(&b"vc"[..]));
+    assert_eq!(
+        restored.get_at(s, b"k:a").unwrap().as_deref(),
+        Some(&b"va"[..])
+    );
+    assert_eq!(
+        restored.get_at(s, b"k:b").unwrap().as_deref(),
+        Some(&b"vb"[..])
+    );
+    assert_eq!(
+        restored.get_at(s, b"k:c").unwrap().as_deref(),
+        Some(&b"vc"[..])
+    );
 }
 
 #[test]
@@ -41,7 +53,8 @@ fn snapshot_is_independent_point_in_time() {
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     let mut txn = tree.begin_txn();
-    tree.put(&mut txn, b"k:1", Bytes::from_static(b"before")).unwrap();
+    tree.put(&mut txn, b"k:1", Bytes::from_static(b"before"))
+        .unwrap();
     tree.commit(&mut txn).unwrap();
 
     let snap_dir = tempfile::tempdir().unwrap();
@@ -51,7 +64,8 @@ fn snapshot_is_independent_point_in_time() {
     // set with a compaction (which unlinks the old source SSTs the snapshot
     // hard-linked — the linked inodes must survive).
     let mut txn = tree.begin_txn();
-    tree.put(&mut txn, b"k:2", Bytes::from_static(b"after")).unwrap();
+    tree.put(&mut txn, b"k:2", Bytes::from_static(b"after"))
+        .unwrap();
     tree.commit(&mut txn).unwrap();
     tree.flush().unwrap();
     tree.compact().unwrap();
@@ -148,7 +162,11 @@ fn expect_family(tree: &LsmTree, keys: &[Vec<u8>], snap: u64, tag: &str, ctx: &s
         );
     }
     // A key nobody wrote, sitting inside the family's range, stays a miss.
-    assert_eq!(tree.get_at(snap, b"a11").unwrap(), None, "{ctx}: a11 must miss");
+    assert_eq!(
+        tree.get_at(snap, b"a11").unwrap(),
+        None,
+        "{ctx}: a11 must miss"
+    );
 }
 
 fn check_prefix_family(compression: SstCompression) {
@@ -186,7 +204,13 @@ fn check_prefix_family(compression: SstCompression) {
     let mut cfg = test_config(dir.path());
     cfg.block_compression = compression;
     let reopened = LsmTree::open(cfg).unwrap();
-    expect_family(&reopened, &keys, reopened.read_snapshot(), "v2:", "reopened");
+    expect_family(
+        &reopened,
+        &keys,
+        reopened.read_snapshot(),
+        "v2:",
+        "reopened",
+    );
 }
 
 #[test]
@@ -227,7 +251,11 @@ fn multi_get_at_prefix_families_across_blocks() {
         let refs: Vec<&[u8]> = probe.iter().map(|k| k.as_slice()).collect();
         let got = tree.multi_get_at(snap, &refs).unwrap();
         for (i, k) in probe.iter().enumerate() {
-            let want = if i < keys.len() { Some(k.as_slice()) } else { None };
+            let want = if i < keys.len() {
+                Some(k.as_slice())
+            } else {
+                None
+            };
             assert_eq!(got[i].as_deref(), want, "{compression:?} multi_get {k:?}");
             assert_eq!(
                 tree.get_at(snap, k).unwrap().as_deref(),
@@ -237,7 +265,6 @@ fn multi_get_at_prefix_families_across_blocks() {
         }
     }
 }
-
 
 // --- Scan order with prefix-related user keys ---------------------------
 
@@ -294,8 +321,7 @@ fn merge_layers_matches_a_btreemap_overwrite_merge() {
             let run = keys
                 .into_iter()
                 .map(|k| {
-                    let v = (next() % 4 != 0)
-                        .then(|| Bytes::from(format!("{case}-{rank}")));
+                    let v = (next() % 4 != 0).then(|| Bytes::from(format!("{case}-{rank}")));
                     (Bytes::from(k), v)
                 })
                 .collect();
@@ -426,12 +452,21 @@ fn live_object_ids_matches_a_full_object_scan() {
                     // with the objects (`o:` itself only ever holds object keys).
                     let mut txn = tree.begin_txn();
                     let (t, id) = (1 + next(3), next(40));
-                    tree.put(&mut txn, &KeyBuilder::object_version(t, id), Bytes::from_static(b"g"))
-                        .unwrap();
-                    tree.put(&mut txn, &KeyBuilder::reverse_edge(id, t, next(40)), Bytes::from_static(b"r"))
-                        .unwrap();
+                    tree.put(
+                        &mut txn,
+                        &KeyBuilder::object_version(t, id),
+                        Bytes::from_static(b"g"),
+                    )
+                    .unwrap();
+                    tree.put(
+                        &mut txn,
+                        &KeyBuilder::reverse_edge(id, t, next(40)),
+                        Bytes::from_static(b"r"),
+                    )
+                    .unwrap();
                     if next(4) == 0 {
-                        tree.delete(&mut txn, &KeyBuilder::edge(id, 1, next(40))).unwrap();
+                        tree.delete(&mut txn, &KeyBuilder::edge(id, 1, next(40)))
+                            .unwrap();
                     }
                     tree.commit(&mut txn).unwrap();
                 }

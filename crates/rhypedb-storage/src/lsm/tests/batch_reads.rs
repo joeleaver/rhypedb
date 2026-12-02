@@ -276,7 +276,8 @@ fn multi_get_at_correct_across_many_non_overlapping_ssts() {
             let id = block * 100 + i; // ids 0..9, 100..109, 200..209, ...
             let key = format!("k:{id:08}");
             let val = format!("v{id}");
-            tree.put(&mut txn, key.as_bytes(), Bytes::from(val)).unwrap();
+            tree.put(&mut txn, key.as_bytes(), Bytes::from(val))
+                .unwrap();
         }
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
@@ -324,7 +325,8 @@ fn multi_scan_prefix_at_correct_across_many_non_overlapping_ssts() {
             // user_key format: "p:<block>:<sub>:item"
             let key = format!("p:{block:02}:{sub:02}:item");
             let val = format!("b{block}s{sub}");
-            tree.put(&mut txn, key.as_bytes(), Bytes::from(val)).unwrap();
+            tree.put(&mut txn, key.as_bytes(), Bytes::from(val))
+                .unwrap();
         }
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
@@ -446,7 +448,11 @@ fn delete_batch_matches_individual_deletes() {
 
     let snap = tree.read_snapshot();
     for (k, _) in &entries[..20] {
-        assert_eq!(tree.get_at(snap, k).unwrap(), None, "should be tombstoned: {k:?}");
+        assert_eq!(
+            tree.get_at(snap, k).unwrap(),
+            None,
+            "should be tombstoned: {k:?}"
+        );
     }
     for (k, v) in &entries[20..] {
         assert_eq!(

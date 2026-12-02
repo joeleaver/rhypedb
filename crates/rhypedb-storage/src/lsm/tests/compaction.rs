@@ -49,7 +49,8 @@ fn open_fails_loudly_on_a_corrupt_sst_block() {
             let mut txn = tree.begin_txn();
             let key = format!("key-{i:04}");
             let value = format!("value-{i}-some-compressible-padding-aaaaaaaa");
-            tree.put(&mut txn, key.as_bytes(), Bytes::from(value)).unwrap();
+            tree.put(&mut txn, key.as_bytes(), Bytes::from(value))
+                .unwrap();
             tree.commit(&mut txn).unwrap();
         }
         tree.flush().unwrap();
@@ -201,7 +202,6 @@ fn compaction_skipped_with_fewer_than_two_ssts() {
     assert_eq!(tree.sst_count(), 1); // unchanged
 }
 
-
 /// Count every (version-suffixed) entry across all on-disk SSTs.
 fn total_sst_entries(tree: &LsmTree) -> usize {
     let mut n = 0;
@@ -234,7 +234,8 @@ fn compaction_gcs_old_versions_after_txns_are_merely_dropped() {
     const UPDATES: usize = 20;
     for i in 0..UPDATES {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, b"hot", Bytes::from(format!("v{i}"))).unwrap();
+        tree.put(&mut txn, b"hot", Bytes::from(format!("v{i}")))
+            .unwrap();
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
     }
@@ -242,7 +243,11 @@ fn compaction_gcs_old_versions_after_txns_are_merely_dropped() {
 
     tree.compact().unwrap();
     assert_eq!(tree.sst_count(), 1);
-    assert_eq!(total_sst_entries(&tree), 1, "only the latest version survives");
+    assert_eq!(
+        total_sst_entries(&tree),
+        1,
+        "only the latest version survives"
+    );
     let snap = tree.read_snapshot();
     assert_eq!(
         tree.get_at(snap, b"hot").unwrap().as_deref(),
@@ -266,13 +271,21 @@ fn compaction_keeps_floor_for_a_live_txn() {
     let reader = tree.begin_txn();
     for i in 1..5 {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, b"hot", Bytes::from(format!("v{i}"))).unwrap();
+        tree.put(&mut txn, b"hot", Bytes::from(format!("v{i}")))
+            .unwrap();
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
     }
     tree.compact().unwrap();
-    assert_eq!(total_sst_entries(&tree), 5, "versions >= the live floor kept");
-    assert_eq!(tree.get(&reader, b"hot").unwrap().as_deref(), Some(&b"v0"[..]));
+    assert_eq!(
+        total_sst_entries(&tree),
+        5,
+        "versions >= the live floor kept"
+    );
+    assert_eq!(
+        tree.get(&reader, b"hot").unwrap().as_deref(),
+        Some(&b"v0"[..])
+    );
 
     drop(reader);
     // Need >=2 SSTs to compact again.
@@ -291,7 +304,9 @@ fn compaction_keeps_floor_for_a_live_txn() {
 #[test]
 #[ignore = "needs RHYPEDB_TINY_FS pointing at a small (~1 MiB) filesystem"]
 fn enospc_compaction_unlinks_partial_tmp() {
-    let Ok(root) = std::env::var("RHYPEDB_TINY_FS") else { return };
+    let Ok(root) = std::env::var("RHYPEDB_TINY_FS") else {
+        return;
+    };
     let dir = tempfile::tempdir_in(root).unwrap();
     let mut cfg = test_config(dir.path());
     cfg.memtable_flush_size = 64 * 1024;
@@ -313,7 +328,12 @@ fn enospc_compaction_unlinks_partial_tmp() {
     let mut i = 0u32;
     loop {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, format!("k{i:06}").as_bytes(), Bytes::from(noise(4096))).unwrap();
+        tree.put(
+            &mut txn,
+            format!("k{i:06}").as_bytes(),
+            Bytes::from(noise(4096)),
+        )
+        .unwrap();
         if tree.commit(&mut txn).is_err() || tree.flush().is_err() {
             break;
         }
@@ -324,14 +344,19 @@ fn enospc_compaction_unlinks_partial_tmp() {
     let tmps = |d: &Path| {
         std::fs::read_dir(d.join("sst"))
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".sst.tmp"))
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".sst.tmp")
+            })
             .count()
     };
     assert_eq!(tmps(dir.path()), 0, "failed flushes must not strand tmps");
     assert!(tree.compact().is_err(), "compaction should hit ENOSPC");
     assert_eq!(tmps(dir.path()), 0, "failed compaction must unlink its tmp");
 }
-
 
 // --- GH #28: size-tiered, streaming compaction --------------------------
 
@@ -358,7 +383,11 @@ fn pick_tiered_run_merges_similar_sizes_from_the_newest_end() {
 }
 
 fn sst_names(tree: &LsmTree) -> Vec<PathBuf> {
-    tree.levels().ssts.iter().map(|s| s.path().to_path_buf()).collect()
+    tree.levels()
+        .ssts
+        .iter()
+        .map(|s| s.path().to_path_buf())
+        .collect()
 }
 
 /// The point of #28: new data no longer forces a rewrite of the big old
@@ -389,7 +418,9 @@ fn tiered_compaction_leaves_a_big_old_sst_alone() {
     let snap = tree.read_snapshot();
     for f in 0..4u32 {
         assert_eq!(
-            tree.get_at(snap, format!("small{f}").as_bytes()).unwrap().as_deref(),
+            tree.get_at(snap, format!("small{f}").as_bytes())
+                .unwrap()
+                .as_deref(),
             Some(&b"v"[..])
         );
     }
@@ -425,7 +456,11 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
     tree.compact_tiered().unwrap();
     assert_eq!(tree.sst_count(), 2, "small SSTs merged above the big one");
     let snap = tree.read_snapshot();
-    assert_eq!(tree.get_at(snap, b"victim").unwrap(), None, "tombstone kept");
+    assert_eq!(
+        tree.get_at(snap, b"victim").unwrap(),
+        None,
+        "tombstone kept"
+    );
     let mut tomb = 0;
     tree.levels().ssts[1]
         .try_for_each_entry(|k, v| {
@@ -450,7 +485,12 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
     assert_eq!(victim_entries, 0);
     drop(tree);
     let reopened = LsmTree::open(test_config(dir.path())).unwrap();
-    assert_eq!(reopened.get_at(reopened.read_snapshot(), b"victim").unwrap(), None);
+    assert_eq!(
+        reopened
+            .get_at(reopened.read_snapshot(), b"victim")
+            .unwrap(),
+        None
+    );
 }
 
 /// A key that extends `K` with 0xFF bytes sorts BETWEEN K's tombstone and
@@ -477,8 +517,15 @@ fn compaction_gc_groups_versions_split_by_an_interleaved_key() {
     tree.flush().unwrap();
     tree.compact().unwrap();
     let snap = tree.read_snapshot();
-    assert_eq!(tree.get_at(snap, b"K").unwrap(), None, "deleted K resurrected");
-    assert_eq!(tree.get_at(snap, &between).unwrap().as_deref(), Some(&b"neighbor"[..]));
+    assert_eq!(
+        tree.get_at(snap, b"K").unwrap(),
+        None,
+        "deleted K resurrected"
+    );
+    assert_eq!(
+        tree.get_at(snap, &between).unwrap().as_deref(),
+        Some(&b"neighbor"[..])
+    );
     let mut k_entries = 0;
     tree.levels().ssts[0]
         .try_for_each_entry(|k, _| {

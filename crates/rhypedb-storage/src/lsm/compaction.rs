@@ -87,8 +87,7 @@ impl LsmCore {
             let inputs: Vec<Arc<SstReader>> = ssts[run].to_vec();
             (inputs, bottommost, self.txn_manager.min_active_snapshot())
         };
-        let merged_paths: Vec<PathBuf> =
-            inputs.iter().map(|s| s.path().to_path_buf()).collect();
+        let merged_paths: Vec<PathBuf> = inputs.iter().map(|s| s.path().to_path_buf()).collect();
         if self.in_memory {
             return self.compact_in_memory(inputs, merged_paths, bottommost, min_snapshot);
         }
@@ -130,45 +129,51 @@ impl LsmCore {
         drop(merge);
 
         let meta = writer.finish().inspect_err(discard_tmp)?;
-        // CRASH BOUNDARY: merged SST published on disk; inputs still present and
-        // not yet swapped. Reopen sees the merged SST AND all inputs (redundant
-        // but correct — same versions dedupe; the next compaction reclaims them).
+        // CRASH BOUNDARY: merged SST published on disk, but the manifest still
+        // names the inputs: reopen loads the inputs and deletes the merged SST
+        // as an orphan.
         crash_inject::hit(Site::CompactionAfterMergedPublished);
 
+        // Release our handles on the inputs before they can be deleted: once
+        // no `Arc` remains, their mappings are unmapped (and on platforms that
+        // refuse to delete a mapped file, the delete can succeed).
+        drop(inputs);
+
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
+        let mut retire = merged_paths.clone();
         let new_reader = if meta.entry_count == 0 {
-            // Everything we merged was compacted away — drop the empty output.
-            let _ = std::fs::remove_file(&sst_path);
+            // Everything we merged was compacted away: the empty output is
+            // never named, and goes with the inputs.
+            retire.push(sst_path.clone());
             None
         } else {
-            Some(Arc::new(SstReader::open(&sst_path)?))
+            let reader =
+                SstReader::open(&sst_path).inspect_err(|_| self.discard_unnamed_sst(&sst_path))?;
+            Some(Arc::new(reader))
         };
+        let added = new_reader.as_ref().map(|_| sst_path.as_path());
 
         // Splice the output in where the merged run was, PRESERVING every SST
         // outside the run — older ones before it, and newer ones after it
         // (including any flushed while the merge ran). This keeps the SST list
         // oldest→newest, so point reads' newest-first `.rev()` and the scan
         // readers' oldest-first merge both resolve the newest version of every
-        // key. `open()` reconstructs this exact order by max version (not file
-        // id), so it survives a restart too — see `open()`.
-        self.publish_levels(|levels| levels.with_run_replaced(&merged, new_reader));
-        // CRASH BOUNDARY: in-RAM swap done (lost on reopen — rebuilt by the dir
-        // scan), inputs still on disk. Same recoverable state as above.
+        // key. The manifest records this exact order, so it survives a restart.
+        // From the manifest write on, the inputs are superseded: they are
+        // never loaded again, whether or not their delete below succeeds.
+        self.publish_ssts(
+            |levels| levels.with_run_replaced(&merged, new_reader.clone()),
+            retire,
+            added,
+        )?;
+        // CRASH BOUNDARY: manifest names the merged SST, inputs still on disk:
+        // reopen deletes the inputs without reading them.
         crash_inject::hit(Site::CompactionAfterSwap);
 
-        // Release our handles on the inputs BEFORE unlinking them: once no
-        // `Arc` remains, their mappings are unmapped (and on platforms that
-        // refuse to delete a mapped file, the unlink can succeed).
-        drop(inputs);
-
-        // Delete ONLY the files we actually merged.
-        for path in &merged_paths {
-            let _ = std::fs::remove_file(path);
-            // CRASH BOUNDARY: some inputs unlinked, some remain, merged present.
-            // Reopen must reconcile (merged has all the data; remaining inputs are
-            // a redundant subset).
-            crash_inject::hit(Site::CompactionMidUnlink);
-        }
+        // Delete the inputs (and any earlier leftover). A reader still mapping
+        // one may make the platform refuse; it stays queued and is retried
+        // after the next flush or compaction, and at the next open.
+        self.sweep_obsolete();
 
         Ok(true)
     }
@@ -274,7 +279,6 @@ pub(super) fn compaction_worker(
     guard.running = false;
     state.1.notify_all();
 }
-
 
 /// Which SSTs a compaction merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,7 +424,12 @@ struct OpenKey {
 
 impl VersionGc {
     fn new(min_snapshot: u64, bottommost: bool) -> Self {
-        Self { min_snapshot, bottommost, open: Vec::new(), spare: Vec::new() }
+        Self {
+            min_snapshot,
+            bottommost,
+            open: Vec::new(),
+            spare: Vec::new(),
+        }
     }
 
     /// Whether to write `internal_key` (`is_tombstone`: its value is a delete).
@@ -429,7 +438,8 @@ impl VersionGc {
             return false;
         }
         let user_key = &internal_key[..internal_key.len() - 8];
-        let version = !u64::from_be_bytes(internal_key[internal_key.len() - 8..].try_into().unwrap());
+        let version =
+            !u64::from_be_bytes(internal_key[internal_key.len() - 8..].try_into().unwrap());
 
         // Close every key whose range this entry is past.
         let mut i = 0;
@@ -451,7 +461,10 @@ impl VersionGc {
                 let mut buf = self.spare.pop().unwrap_or_default();
                 buf.clear();
                 buf.extend_from_slice(user_key);
-                self.open.push(OpenKey { user_key: buf, floor_kept: false });
+                self.open.push(OpenKey {
+                    user_key: buf,
+                    floor_kept: false,
+                });
                 self.open.len() - 1
             }
         };

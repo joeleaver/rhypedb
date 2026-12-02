@@ -100,7 +100,11 @@ pub(super) fn merge_layers_newest_wins(mut layers: Vec<Run>) -> Vec<(Bytes, Byte
         // that barely interleave (SSTs flushed over a growing id range) cost
         // one comparison per entry instead of a heap push and pop.
         for (k, v) in runs[rank].by_ref() {
-            let next = Head { key: k, value: v, rank };
+            let next = Head {
+                key: k,
+                value: v,
+                rank,
+            };
             if heap.peek().is_some_and(|top| *top > next) {
                 heap.push(next);
                 break;

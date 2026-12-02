@@ -152,7 +152,7 @@ A data directory is self-contained. After running, `/var/lib/rhypedb` contains:
 
 | Entry | What it is |
 | --- | --- |
-| `sst/` | LSM-tree sorted-string-table files (the bulk of the data). |
+| `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which names the live ones. On open, any `*.sst` it does not name (one a compaction superseded) is deleted; a directory without a `MANIFEST` (written by an older version) takes every `*.sst` as live and gains one. |
 | `wal.log` | Write-ahead log for durability between flushes. |
 | `schema.rhype` | The schema (written here by `restore`/`import`; the server otherwise reads `--schema`). |
 | `hnsw_<field>.bin` | Persisted HNSW vector index, one per indexed `Vector` field. Rebuilt from the raw vectors if missing or stale. |

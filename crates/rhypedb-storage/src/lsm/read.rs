@@ -3,8 +3,8 @@
 
 use bytes::Bytes;
 
-use crate::mvcc::Transaction;
 use crate::Result;
+use crate::mvcc::Transaction;
 
 use super::LsmCore;
 use super::merge::{Run, merge_layers_newest_wins};
@@ -41,7 +41,9 @@ impl LsmCore {
     /// from one consistent view, so a concurrent flush or compaction cannot
     /// make it miss an entry; writes committed after it starts may or may not
     /// be reflected.
-    pub fn live_object_ids(&self) -> Result<std::collections::BTreeMap<u64, roaring::RoaringTreemap>> {
+    pub fn live_object_ids(
+        &self,
+    ) -> Result<std::collections::BTreeMap<u64, roaring::RoaringTreemap>> {
         let version = self.read_snapshot();
         let mut merge = crate::idsum::LiveIdMerge::default();
         let view = self.read_view();
@@ -113,11 +115,7 @@ impl LsmCore {
     ///
     /// Returns a `Vec<Option<Bytes>>` in the same order as `user_keys`. `None`
     /// entries are misses (or tombstones — same observable result to callers).
-    pub fn multi_get_at(
-        &self,
-        version: u64,
-        user_keys: &[&[u8]],
-    ) -> Result<Vec<Option<Bytes>>> {
+    pub fn multi_get_at(&self, version: u64, user_keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
         let n = user_keys.len();
         let mut out: Vec<Option<Bytes>> = vec![None; n];
         if n == 0 {
@@ -190,11 +188,7 @@ impl LsmCore {
 
     /// Scan for all keys with the given prefix, visible at the transaction's snapshot.
     /// Returns `(user_key, value)` pairs. Tombstones are excluded from results.
-    pub fn scan_prefix(
-        &self,
-        txn: &Transaction,
-        prefix: &[u8],
-    ) -> Result<Vec<(Bytes, Bytes)>> {
+    pub fn scan_prefix(&self, txn: &Transaction, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
         self.scan_prefix_at(txn.snapshot(), prefix)
     }
 
@@ -316,11 +310,7 @@ impl LsmCore {
 
     /// Scan for all keys with the given prefix, visible at the given snapshot
     /// version, without requiring a `Transaction`. Used by the read-only fast path.
-    pub fn scan_prefix_at(
-        &self,
-        version: u64,
-        prefix: &[u8],
-    ) -> Result<Vec<(Bytes, Bytes)>> {
+    pub fn scan_prefix_at(&self, version: u64, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
         // One sorted run per source, oldest first: SSTs, then immutable
         // memtables, then the active memtable.
         let view = self.read_view();

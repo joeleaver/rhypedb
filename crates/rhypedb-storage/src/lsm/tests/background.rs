@@ -22,8 +22,12 @@ fn background_compaction_worker_merges_ssts_on_threshold() {
 
     for i in 0..3 {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, format!("k{i}").as_bytes(), Bytes::from(format!("v{i}")))
-            .unwrap();
+        tree.put(
+            &mut txn,
+            format!("k{i}").as_bytes(),
+            Bytes::from(format!("v{i}")),
+        )
+        .unwrap();
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
     }
@@ -58,8 +62,12 @@ fn background_compaction_signals_coalesce() {
 
     for i in 0..3 {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, format!("k{i}").as_bytes(), Bytes::from(format!("v{i}")))
-            .unwrap();
+        tree.put(
+            &mut txn,
+            format!("k{i}").as_bytes(),
+            Bytes::from(format!("v{i}")),
+        )
+        .unwrap();
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
     }
@@ -81,8 +89,7 @@ fn drop_joins_compaction_worker_cleanly() {
     // drop deadlocks, the test will hang and the harness will time out.
     let dir = tempfile::tempdir().unwrap();
     {
-        let tree =
-            LsmTree::open(test_config_with_bg_compaction(dir.path())).unwrap();
+        let tree = LsmTree::open(test_config_with_bg_compaction(dir.path())).unwrap();
         for i in 0..3 {
             let mut txn = tree.begin_txn();
             tree.put(
@@ -131,7 +138,10 @@ fn drop_during_background_compaction_releases_the_lock_before_returning() {
 
     let dropper = std::thread::spawn(move || drop(tree));
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(!dropper.is_finished(), "drop returned while the worker still held the core");
+    assert!(
+        !dropper.is_finished(),
+        "drop returned while the worker still held the core"
+    );
 
     {
         let mut g = state.0.lock();
@@ -139,10 +149,16 @@ fn drop_during_background_compaction_releases_the_lock_before_returning() {
         state.1.notify_all();
     }
     dropper.join().unwrap();
-    assert!(core.upgrade().is_none(), "core (files + lock) outlived drop");
+    assert!(
+        core.upgrade().is_none(),
+        "core (files + lock) outlived drop"
+    );
     let reopened = LsmTree::open(test_config(dir.path())).expect("reopen right after drop");
     let txn = reopened.begin_txn();
-    assert_eq!(reopened.get(&txn, b"k0").unwrap(), Some(Bytes::from_static(b"v")));
+    assert_eq!(
+        reopened.get(&txn, b"k0").unwrap(),
+        Some(Bytes::from_static(b"v"))
+    );
 }
 
 // --- single-writer data-dir guard (crate::lock) ---------------------
@@ -239,14 +255,22 @@ fn compaction_halts_when_owner_token_stomped() {
     // Build several SSTs so compaction has real inputs to merge + unlink.
     for i in 0..3 {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, format!("k{i}").as_bytes(), Bytes::from(format!("v{i}")))
-            .unwrap();
+        tree.put(
+            &mut txn,
+            format!("k{i}").as_bytes(),
+            Bytes::from(format!("v{i}")),
+        )
+        .unwrap();
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
     }
     let sst_dir = dir.path().join("sst");
     let before = sst_file_names(&sst_dir);
-    assert!(before.len() >= 2, "need >= 2 SSTs to compact, got {}", before.len());
+    assert!(
+        before.len() >= 2,
+        "need >= 2 SSTs to compact, got {}",
+        before.len()
+    );
 
     // A second writer that got past a no-op flock (network FS) stamps its own
     // owner token over the LOCK file.
@@ -275,7 +299,10 @@ fn compaction_halts_when_owner_token_stomped() {
     let mut txn = tree.begin_txn();
     tree.put(&mut txn, b"k9", Bytes::from("v9")).unwrap();
     assert!(
-        matches!(tree.commit(&mut txn).unwrap_err(), crate::Error::DataDirOwnershipLost(_)),
+        matches!(
+            tree.commit(&mut txn).unwrap_err(),
+            crate::Error::DataDirOwnershipLost(_)
+        ),
         "commit after a fenced compaction must fail fast"
     );
 }
@@ -318,7 +345,10 @@ fn owner_fence_halt_preserves_committed_data() {
     // The flush halts at the boundary BEFORE rotating the memtable, writing a
     // colliding SST, or truncating the WAL.
     assert!(
-        matches!(tree.flush().unwrap_err(), crate::Error::DataDirOwnershipLost(_)),
+        matches!(
+            tree.flush().unwrap_err(),
+            crate::Error::DataDirOwnershipLost(_)
+        ),
         "flush must halt on a foreign owner-stamp"
     );
 
@@ -358,8 +388,12 @@ fn sync_compact_serializes_with_background_worker() {
 
     for i in 0..3 {
         let mut txn = tree.begin_txn();
-        tree.put(&mut txn, format!("k{i}").as_bytes(), Bytes::from(format!("v{i}")))
-            .unwrap();
+        tree.put(
+            &mut txn,
+            format!("k{i}").as_bytes(),
+            Bytes::from(format!("v{i}")),
+        )
+        .unwrap();
         tree.commit(&mut txn).unwrap();
         tree.flush().unwrap();
     }

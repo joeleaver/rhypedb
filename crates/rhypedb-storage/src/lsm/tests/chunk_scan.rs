@@ -29,7 +29,9 @@ fn collect_via_chunks(tree: &LsmTree, chunk_size: usize) -> Vec<u64> {
             Some(c) => ckey(c + 1),
         };
         let snap = tree.txn_manager().current_version();
-        let chunk = tree.scan_chunk_raw(snap, prefix, &start, chunk_size).unwrap();
+        let chunk = tree
+            .scan_chunk_raw(snap, prefix, &start, chunk_size)
+            .unwrap();
         let Some(hw) = chunk.high_water.clone() else {
             break;
         };
@@ -73,7 +75,9 @@ fn collect_via_raw_resume(tree: &LsmTree, chunk_size: usize) -> Vec<u64> {
     let mut start = Bytes::from(prefix.to_vec());
     for _ in 0..10_000 {
         let snap = tree.txn_manager().current_version();
-        let chunk = tree.scan_chunk_raw(snap, prefix, &start, chunk_size).unwrap();
+        let chunk = tree
+            .scan_chunk_raw(snap, prefix, &start, chunk_size)
+            .unwrap();
         out.extend(chunk.live.iter().map(|(k, _)| ckey_id(k)));
         match chunk.high_water {
             Some(hw) if chunk.more => {
@@ -150,9 +154,7 @@ fn scan_chunk_raw_more_reflects_cross_source_overflow() {
     // saturates — but merged is 10 distinct > 8, so the first chunk MUST
     // set more=true.
     let snap = tree.txn_manager().current_version();
-    let first = tree
-        .scan_chunk_raw(snap, b"P:", b"P:", 8)
-        .unwrap();
+    let first = tree.scan_chunk_raw(snap, b"P:", b"P:", 8).unwrap();
     assert_eq!(first.live.len(), 8);
     assert!(first.more, "cross-source overflow must report more=true");
 

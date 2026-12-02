@@ -6,14 +6,15 @@ mod chunk_scan;
 mod compaction;
 mod concurrency;
 mod keys_and_snapshots;
+mod manifest;
 mod recovery;
 mod visibility;
 
 use bytes::Bytes;
 
 use super::*;
-use crate::sst::SstWriter;
 use crate::Error;
+use crate::sst::SstWriter;
 
 fn test_config(dir: &Path) -> LsmConfig {
     LsmConfig {

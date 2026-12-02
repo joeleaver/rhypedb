@@ -39,7 +39,9 @@ fn legacy_wal_converted_to_framed_on_open() {
     let snap = tree.read_snapshot();
     for i in 0..3u64 {
         assert!(
-            tree.get_at(snap, format!("lk{i}").as_bytes()).unwrap().is_some(),
+            tree.get_at(snap, format!("lk{i}").as_bytes())
+                .unwrap()
+                .is_some(),
             "legacy record lk{i} lost on upgrade open"
         );
     }
@@ -51,7 +53,8 @@ fn legacy_wal_converted_to_framed_on_open() {
 
     // A subsequent committed write + reopen still works on the framed WAL.
     let mut txn = tree.begin_txn();
-    tree.put(&mut txn, b"lk_new", Bytes::from_static(b"v")).unwrap();
+    tree.put(&mut txn, b"lk_new", Bytes::from_static(b"v"))
+        .unwrap();
     tree.commit(&mut txn).unwrap();
     drop(tree);
     let reopened = LsmTree::open(LsmConfig {
@@ -124,7 +127,11 @@ fn recovery_orders_ssts_by_version_not_file_id() {
     );
     let scanned = tree.scan_prefix_at(snap, b"v:").unwrap();
     assert_eq!(scanned.len(), 1);
-    assert_eq!(scanned[0].1, Bytes::copy_from_slice(b"new"), "scan must too");
+    assert_eq!(
+        scanned[0].1,
+        Bytes::copy_from_slice(b"new"),
+        "scan must too"
+    );
 }
 
 #[test]
@@ -236,7 +243,6 @@ fn many_writes_trigger_flush() {
         assert!(val.is_some(), "key {key} missing after flush");
     }
 }
-
 
 #[test]
 fn recovery_from_wal_after_reopen() {
@@ -417,8 +423,16 @@ fn count_prefix_at_counts_live_keys_only() {
     tree.commit(&mut txn).unwrap();
 
     let snap = tree.read_snapshot();
-    assert_eq!(tree.count_prefix_at(snap, b"a:").unwrap(), 3, "3 live under a:");
-    assert_eq!(tree.count_prefix_at(snap, b"b:").unwrap(), 1, "prefix isolates b:");
+    assert_eq!(
+        tree.count_prefix_at(snap, b"a:").unwrap(),
+        3,
+        "3 live under a:"
+    );
+    assert_eq!(
+        tree.count_prefix_at(snap, b"b:").unwrap(),
+        1,
+        "prefix isolates b:"
+    );
     assert_eq!(tree.count_prefix_at(snap, b"z:").unwrap(), 0, "no match");
 
     // A tombstone is not counted; the count tracks the delete's snapshot,
@@ -427,11 +441,18 @@ fn count_prefix_at_counts_live_keys_only() {
     tree.delete(&mut txn, b"a:2").unwrap();
     tree.commit(&mut txn).unwrap();
     let snap2 = tree.read_snapshot();
-    assert_eq!(tree.count_prefix_at(snap2, b"a:").unwrap(), 2, "deleted key not counted");
+    assert_eq!(
+        tree.count_prefix_at(snap2, b"a:").unwrap(),
+        2,
+        "deleted key not counted"
+    );
     // The old snapshot still sees the pre-delete count (MVCC).
-    assert_eq!(tree.count_prefix_at(snap, b"a:").unwrap(), 3, "pre-delete snapshot unchanged");
+    assert_eq!(
+        tree.count_prefix_at(snap, b"a:").unwrap(),
+        3,
+        "pre-delete snapshot unchanged"
+    );
 }
-
 
 #[test]
 fn read_snapshot_does_not_register_in_active_set() {
