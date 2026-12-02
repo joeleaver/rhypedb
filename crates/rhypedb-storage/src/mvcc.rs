@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// A committed transaction's written keys, for conflict detection: the SORTED,
 /// de-duplicated 64-bit fingerprints of the keys (8 bytes per key, binary
@@ -169,6 +169,7 @@ impl TransactionManager {
             index: HashMap::default(),
             read_guards: Vec::new(),
             conflict_tokens: Vec::new(),
+            statements: None,
             hold: Some(Arc::clone(&self.active_snapshots)),
         }
     }
@@ -336,10 +337,15 @@ impl TransactionManager {
 /// A transaction handle. Holds the read snapshot and the buffered writes.
 ///
 /// Writes are buffered here and applied to the WAL + memtable atomically at
-/// commit; an abort drops them. A transaction does NOT see its own uncommitted
-/// writes (reads go to `snapshot`, the buffer is write-only) — which exactly
-/// preserves the engine's pre-existing behavior (a put stamped above the read
-/// snapshot was already invisible to that snapshot).
+/// commit; an abort drops them. By default a transaction does NOT see its own
+/// uncommitted writes (reads go to `snapshot`, the buffer is write-only) —
+/// which exactly preserves the engine's pre-existing behavior (a put stamped
+/// above the read snapshot was already invisible to that snapshot).
+///
+/// A transaction made of several statements (the engine's multi-object write
+/// transaction) calls [`end_statement`](Self::end_statement) after each one:
+/// from then on its reads see every write of its FINISHED statements, layered
+/// over the snapshot, but still never the writes of the statement in progress.
 pub struct Transaction {
     snapshot: u64,
     /// Buffered writes, insertion-ordered with at most one entry per key
@@ -356,6 +362,10 @@ pub struct Transaction {
     /// [`record_conflict_token`](Self::record_conflict_token)): fingerprinted
     /// into the committed write set, never applied, logged or persisted.
     conflict_tokens: Vec<Bytes>,
+    /// Statement-level read-your-own-writes, `None` until the first
+    /// [`end_statement`](Self::end_statement) (so a single-statement
+    /// transaction pays nothing and reads exactly as before).
+    statements: Option<Statements>,
     /// The live hold on `snapshot` in the manager's active set; `Some` until the
     /// txn is finished (commit/abort) or dropped. `take()`-on-release makes the
     /// release exactly-once across commit/abort/drop. It owns no write path, so
@@ -419,13 +429,65 @@ impl Transaction {
     }
 
     fn upsert(&mut self, key: Bytes, value: Option<Bytes>) {
-        if let Some(&i) = self.index.get(&key) {
+        let i = if let Some(&i) = self.index.get(&key) {
             self.writes[i].1 = value;
+            i
         } else {
             let i = self.writes.len();
             self.index.insert(key.clone(), i);
             self.writes.push((key, value));
+            i
+        };
+        if let Some(st) = &mut self.statements {
+            st.dirty.push(i);
         }
+    }
+
+    /// End the current statement: every write buffered so far becomes visible
+    /// to this transaction's own reads ([`LsmTree::get`](crate::lsm::LsmTree)
+    /// and `scan_prefix` with this transaction), layered over its snapshot. A
+    /// buffered tombstone hides the key. Writes buffered after this call stay
+    /// invisible until the next call.
+    ///
+    /// This is statement-level read-your-own-writes: a statement sees what the
+    /// statements before it wrote, never its own partial writes, so code that
+    /// stages one statement can rely on reading the state it started from.
+    /// Visibility only: nothing here touches commit, conflict detection or the
+    /// WAL, which all work from the buffered writes as before.
+    pub fn end_statement(&mut self) {
+        match &mut self.statements {
+            None => {
+                let visible = self.writes.iter().cloned().collect();
+                self.statements = Some(Statements { visible, dirty: Vec::new() });
+            }
+            Some(st) => {
+                for i in st.dirty.drain(..) {
+                    let (key, value) = &self.writes[i];
+                    st.visible.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    /// This transaction's own write of `key` from a finished statement (see
+    /// [`end_statement`](Self::end_statement)): `Some(Some(v))` written,
+    /// `Some(None)` deleted, `None` not written (read the snapshot).
+    pub fn statement_write(&self, key: &[u8]) -> Option<Option<&Bytes>> {
+        self.statements.as_ref()?.visible.get(key).map(Option::as_ref)
+    }
+
+    /// This transaction's own writes from finished statements under `prefix`,
+    /// in key order (tombstones as `None`). Empty unless
+    /// [`end_statement`](Self::end_statement) was called.
+    pub fn statement_writes_with_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Option<Bytes>)> {
+        let Some(st) = &self.statements else {
+            return Vec::new();
+        };
+        st.visible
+            .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     /// The buffered writes (insertion-ordered, deduped) — the single sequence the
@@ -438,6 +500,17 @@ impl Transaction {
     pub fn is_empty(&self) -> bool {
         self.writes.is_empty()
     }
+}
+
+/// The writes of a transaction's finished statements, as its own reads see
+/// them (see [`Transaction::end_statement`]).
+struct Statements {
+    /// Key → its last write by a finished statement (`None` = tombstone),
+    /// sorted for prefix scans. Shares the buffered `Bytes`, so it costs one
+    /// tree node per key, not a copy of the data.
+    visible: BTreeMap<Bytes, Option<Bytes>>,
+    /// Indices into `writes` written since the last `end_statement`.
+    dirty: Vec<usize>,
 }
 
 impl Drop for Transaction {
