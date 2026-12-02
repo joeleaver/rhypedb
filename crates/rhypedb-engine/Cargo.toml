@@ -30,6 +30,11 @@ onnx-dynamic = ["fastembed", "rhypedb-embed/onnx-dynamic"]
 # OFF by default — a shipped engine build is byte-identical to one that never
 # named this feature (`crash_inject::hit` monomorphizes to nothing).
 crash-fuzz = ["rhypedb-storage/crash-fuzz"]
+# Test seams for OTHER crates' tests (e.g. rhypedb-server's), enabled only from
+# their `[dev-dependencies]`: `Vectorizer::set_embedder_loader`, so a test can
+# drive the embedding worker with a deterministic in-process embedder instead
+# of downloading an ONNX model. Never enabled by a shipped build.
+test-support = []
 
 [dependencies]
 rhypedb-storage = { workspace = true }

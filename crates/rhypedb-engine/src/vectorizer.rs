@@ -327,7 +327,7 @@ pub struct Vectorizer {
     /// Factory for lazily-created embedders. A `parking_lot::Mutex` (not a
     /// plain field) so tests can swap it after construction — production code
     /// never re-assigns it once `new`/`with_config` returns.
-    embedder_loader: parking_lot::Mutex<Box<EmbedderLoader>>,
+    pub(crate) embedder_loader: parking_lot::Mutex<Box<EmbedderLoader>>,
     /// The most recent model-load failure message, or `None` once a load has
     /// succeeded (or none has ever failed). See [`Self::model_error`].
     model_error: parking_lot::Mutex<Option<String>>,
@@ -376,6 +376,9 @@ pub struct Vectorizer {
     /// Whether the cross-encoder reranker has ever loaded successfully. See
     /// [`Self::reranker_loaded`].
     reranker_loaded: AtomicBool,
+    /// Per-type `@vectorize` fields, from this vectorizer's schema: what
+    /// [`Self::jobs_for_write`] builds a committed write's jobs from.
+    pub(crate) write_templates: crate::auto_vectorize::WriteTemplates,
 }
 
 /// Effective index config for a Vector field with no (or a partial) `@index`
@@ -570,6 +573,8 @@ impl Vectorizer {
         }
 
         let next_retry_delay = config.model_retry_initial;
+        let write_templates =
+            crate::auto_vectorize::write_templates(&schema, &type_ids, &field_ids);
         let vectorizer = Self {
             storage,
             schema,
@@ -594,6 +599,7 @@ impl Vectorizer {
             reranker_loader: parking_lot::Mutex::new(default_reranker_loader()),
             reranker_error: parking_lot::Mutex::new(None),
             reranker_loaded: AtomicBool::new(false),
+            write_templates,
             config,
         };
 
@@ -1010,8 +1016,8 @@ impl Vectorizer {
     /// (`Pending`, no queue row) if a later job's commit failed. All-or-nothing:
     /// on `Err` no job was enqueued.
     ///
-    /// A `WriteConflict` here means a foreground write (the server's
-    /// `enqueue_vectorize` for one of these objects) committed the same `s:`
+    /// A `WriteConflict` here means a foreground write (the post-commit
+    /// enqueue of a write to one of these objects; see `auto_vectorize`) committed the same `s:`
     /// key first — i.e. that object just got a NEWER job of its own. Retrying
     /// re-asserts `Pending` and adds this (now redundant, harmless: a later
     /// `store_and_index` is idempotent) entry; bounded so a pathological
