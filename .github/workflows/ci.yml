@@ -1,8 +1,24 @@
 name: ci
 
-# Build, lint and test on every push to master and every PR. Before this, CI
-# only ran the crash-fuzz ship guard: nothing built the code or ran a test, and
-# a Windows-only compile break (PR #23) reached a downstream release first.
+# Build, lint and test. Before this, CI only ran the crash-fuzz ship guard:
+# nothing built the code or ran a test, and a Windows-only compile break (PR #23)
+# reached a downstream release first.
+#
+# Batched merges (CLAUDE.md, "CI and batched merges"). Two kinds of PR:
+#
+#   * a COMPONENT PR (any head branch) runs only the fast jobs: `clippy (linux)`
+#     and `typescript client`. Its author runs the tests of the crates it touches
+#     locally before pushing.
+#   * a BATCH PR (head branch `batch/...`) carries several reviewed component
+#     PRs and runs everything: the Linux test suite and the Windows/macOS
+#     embedder legs. It is the gate to master.
+#
+# A push to master and a manual dispatch (`gh workflow run ci --ref <branch>`)
+# also run everything.
+#
+# The slow jobs are skipped by a JOB-LEVEL `if` on `github.head_ref`, never by a
+# trigger filter: a skipped job reports as skipped, while a filtered-out check
+# never reports and reads the same as "not started yet".
 
 on:
   push:
@@ -13,9 +29,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR replaces that PR's run in progress. A run on master is
+# never cancelled: each merge's full run is the record that master is green.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Pinned so a new clippy lint lands as a deliberate toolchain bump, not as a
@@ -26,10 +44,11 @@ env:
   FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed_cache
 
 jobs:
-  test:
-    name: test (linux)
+  clippy:
+    # Fast: every PR, component or batch.
+    name: clippy (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
@@ -37,13 +56,29 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c clippy
           rustup default "$RUST_TOOLCHAIN"
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (onnx-dynamic)
+        run: cargo clippy -p rhypedb-embed --no-default-features --features onnx-dynamic --all-targets -- -D warnings
+
+  test:
+    # Slow: batch PRs, master and manual runs only (see the header).
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'batch/')
+    name: test (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2
       - name: Cache embedding models
         uses: actions/cache@v4
         with:
           path: .fastembed_cache
           key: fastembed-models-v1
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --no-fail-fast
       - name: Test storage crash-recovery fuzz harness
@@ -54,7 +89,6 @@ jobs:
         # aborts itself on a hang; the step timeout is a second guard.
         timeout-minutes: 15
         run: |
-          cargo clippy -p rhypedb-embed --no-default-features --features onnx-dynamic --all-targets -- -D warnings
           cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --lib ort_runtime
           cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --test onnx_dynamic_unloadable
 
@@ -63,6 +97,8 @@ jobs:
     # Runs the storage + engine tests, not just a compile check: platform
     # differences in file locking, rename-over-existing and directory fsync only
     # show up when the code runs (GH #25).
+    # Slow: batch PRs, master and manual runs only (see the header).
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'batch/')
     name: test (${{ matrix.os }}, embedder crates)
     strategy:
       fail-fast: false
