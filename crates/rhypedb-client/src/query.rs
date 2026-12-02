@@ -45,6 +45,14 @@ impl<T> Query<T> {
         Query::raw(format!("{type_name}.get({id})"))
     }
 
+    /// `Type.get_many([id, ...])` — the existing objects among `ids`, in
+    /// ascending id order with duplicates removed; missing ids are skipped.
+    /// Chains like any set source (`.filter`, `.similar`, `.update`, …).
+    pub fn get_many(type_name: &str, ids: &[u64]) -> Self {
+        let list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        Query::raw(format!("{type_name}.get_many([{list}])"))
+    }
+
     /// `Type.filter(<predicate>)` — objects matching a predicate.
     pub fn filter_on(type_name: &str, predicate: &str) -> Self {
         Query::raw(format!("{type_name}.filter({predicate})"))
@@ -187,6 +195,11 @@ mod tests {
     fn query_builder_composes_expected_strings() {
         assert_eq!(Query::<User>::all("User").as_str(), "User");
         assert_eq!(Query::<User>::get("User", 7).as_str(), "User.get(7)");
+        assert_eq!(
+            Query::<User>::get_many("User", &[3, 1, u64::MAX]).as_str(),
+            "User.get_many([3, 1, 18446744073709551615])"
+        );
+        assert_eq!(Query::<User>::get_many("User", &[]).as_str(), "User.get_many([])");
         assert_eq!(
             Query::<User>::filter_on("User", ".age > 18").as_str(),
             "User.filter(.age > 18)"
