@@ -203,7 +203,7 @@ User.get(1)
 
 // Mutations
 User.create({ name: "Alice", email: "alice@example.com" })
-User.get(1).favorite_movies.link(Movie.get(42), { rating: 4.5 })
+User.get(1).link(.favorite_movies, Movie.get(42), { rating: 4.5 })
 Movie.get(42).delete()  // triggers @on_delete policies
 ```
 

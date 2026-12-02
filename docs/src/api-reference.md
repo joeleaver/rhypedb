@@ -204,7 +204,7 @@ See **[Schema Migrations](migrations.md)** and **[Backup & Recovery](backup-reco
 
 ## CLI reference
 
-```
+```text
 rhypedb-cli [GLOBAL FLAGS] [SUBCOMMAND]
 ```
 
@@ -220,7 +220,7 @@ With no subcommand and no `-e`, the CLI starts an interactive REPL (`quit`/`exit
 
 ### Subcommands
 
-```
+```text
 migrate start   --type T --field F --to TYPE --converter NAME
                 [--converter-version V] [--chunk N] [--parallel P]
                 [--policy stop|skip|quarantine] [--quarantine-cap N] [--dry-run]
@@ -248,7 +248,7 @@ verify-export <export-file>
 
 Import a logical export into a fresh data directory (server stopped):
 
-```
+```text
 rhypedb-import <export-file> --data-dir <path> [--force] [--vectors raw|none|reembed]
 ```
 
@@ -258,7 +258,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 
 ### Frame format
 
-```
+```text
 [ len: u32 BE ] [ req_id: u32 BE ] [ type: u8 ] [ payload: (len - 5) bytes ]
 ```
 
