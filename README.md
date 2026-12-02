@@ -14,7 +14,7 @@ rhypedb is a database that treats objects, relationships, and vectors as core pr
 
 ## Schema
 
-```
+```schema
 type User {
   name: String
   email: String @unique
@@ -29,19 +29,23 @@ type Post {
   tags: [Tag] @on_delete(remove)
   embedding: Vector<1536>
 }
+
+type Tag {
+  name: String @unique
+}
 ```
 
 ## Query Language
 
 One path-based language for lookups, filters, relationship traversal, mutations, and vector search:
 
-```
+```query
 // Traverse relationships
 User.get(1).friends.posts.filter(.title != "")
 
 // Create and relate
-Post.create({ title: "Hello", author: User.get(1) })
-User.get(1).favorite_movies.link(Movie.get(42), { rating: 4.5 })
+Post.create({ title: "Hello", author: 1 })          // a relation field takes the target's id
+User.get(1).link(.friends, User.get(2))
 
 // Vector search, optionally narrowed by a filter
 Post.filter(.published == true).similar(.embedding, "vector databases", k: 10)
@@ -91,7 +95,7 @@ In another terminal, talk to it with the CLI (`-e` runs one query; with no args 
 ```bash
 # create
 rhypedb-cli -e 'User.create({ name: "Alice", email: "alice@example.com", age: 30 })'
-rhypedb-cli -e 'Post.create({ title: "Hello", body: "first post", author: User.get(1) })'
+rhypedb-cli -e 'Post.create({ title: "Hello", body: "first post", author: 1 })'
 
 # read & traverse relationships
 rhypedb-cli -e 'User.filter(.age > 18).limit(10)'

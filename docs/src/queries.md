@@ -2,12 +2,14 @@
 
 rhypedb has a single, path-based query language used for reads, writes, relationship traversal, and vector search. A query reads left to right: it starts from a **source** and then applies zero or more **steps**, each separated by a dot.
 
-```
+```text
 User.get(1).posts.filter(.title == "Hello").limit(10)
 └─ source ─┘└ step ┘└────── step ──────────┘└─ step ─┘
 ```
 
 You send a query as a string — via the CLI (`-e '<query>'` or the REPL), `POST /query`, or the binary TCP protocol. The result comes back as JSON. See the **[API Reference](api-reference.md)** for response shapes.
+
+In the examples on this page, text after `//` is a note for the reader. The query language has no comment syntax, so leave the notes out when you run a query.
 
 ## Sources
 
@@ -22,7 +24,7 @@ Every query begins with one of these:
 | `Type.create({ ... })` | Create one object; returns it (with its assigned `id`). |
 | `Type.create_batch([{ ... }, ...])` | Create many objects in one call. |
 
-```
+```query
 User.get(42)
 User.get_many([42, 7, 19])
 User.filter(.age >= 18)
@@ -33,18 +35,20 @@ User.create_batch([{ name: "Bob" }, { name: "Carol" }])
 
 `get_many` is a set source: it chains like `Type.filter(...)`. A `.filter`, a traversal, `.limit` / `.offset`, a `.similar` or `.matches` (which ranks only the listed objects, so `k` is the true top-k within them), and the writes `.update` / `.delete` / `.link` / `.unlink` (with [guarded-write](#guarded-writes-compare-and-set) semantics: an id deleted after the read is skipped, not an error) all apply to the objects it found:
 
-```
+```query
 User.get_many([3, 9, 12]).filter(.active == true).update({ seen: true })
 Post.get_many([4, 8, 15, 16, 23, 42]).similar(.embedding, "rust", k: 3)
 ```
 
 The order the ids are written in, and any repeats, do not matter: `User.get_many([9, 3, 9])` returns user 3 then user 9. Under security rules every returned object must pass the `read` rule, exactly as for `get` (an unreadable one is dropped), and a write straight after the source is gated per object by that write's own rule, as `get(id).update(...)` is. Each listed id counts as one examined row against the query governor's row budget, so a list longer than that budget is refused; the request size bounds it too (16 MiB per TCP frame, the HTTP body limit for `POST /query`). Lists of many thousands of ids are fine.
 
-Object ids are assigned by the server. You reference other objects by embedding a `get` in a create:
+Object ids are assigned by the server. To reference another object in a create, give the relation field that object's integer id:
 
+```query
+Post.create({ title: "Hello", author: 1 })      // the post's author is user 1
 ```
-Post.create({ title: "Hello", author: User.get(1) })
-```
+
+The value is a plain id literal, not a `Type.get(id)` expression; the target's type comes from the field's declaration. To add links after the object exists, or to set a relationship's edge fields, use [`.link`](#links--link-unlink).
 
 ## Steps
 
@@ -54,7 +58,7 @@ Steps transform or act on the current set of objects.
 
 Follow a relationship field to the objects on the other side. Traversals chain:
 
-```
+```query
 User.get(1).posts                       // posts authored by user 1
 User.get(1).friends.posts               // posts by user 1's friends
 User.get(1).posts.tags                  // tags on user 1's posts
@@ -64,7 +68,7 @@ User.get(1).posts.tags                  // tags on user 1's posts
 
 Keep only objects matching a predicate.
 
-```
+```query
 User.filter(.age > 18)
 User.get(1).posts.filter(.title == "Hello")
 ```
@@ -75,7 +79,7 @@ Inside a predicate, `.field` refers to a field of the current object.
 
 **Boolean operators:** `&&` (or `and`), `||` (or `or`), with parentheses for grouping. `&&` binds tighter than `||`.
 
-```
+```query
 User.filter(.age >= 18 && .active == true)
 User.filter(.age < 13 || .age >= 65)
 User.filter((.role == "admin" || .role == "mod") && .active == true)
@@ -83,7 +87,7 @@ User.filter((.role == "admin" || .role == "mod") && .active == true)
 
 **Substring — `.field.contains("text")`:** true when a `String` field contains the literal text. It is **case-sensitive**, never uses an index (the type is scanned like any other unindexed filter), and composes with the other operators. A `null` value never matches. Applying it to a non-`String` field is an error.
 
-```
+```query
 Post.filter(.title.contains("invoice"))
 Post.filter(.published == true && .body.contains("4471"))
 ```
@@ -94,7 +98,7 @@ For ranked keyword search that *does* use an index, see [Full-text search](#full
 
 Find the nearest neighbours of a query in a `Vector` field. Covered in depth in **[Vector Search](vectors.md)**.
 
-```
+```query
 Post.similar(.embedding, "distributed systems", k: 10)        // text query (auto-embedded)
 Post.similar(.embedding, [0.1, 0.2, 0.3], k: 10)              // raw vector query
 Post.similar(.embedding, "databases", k: 10, ef: 200, rerank: 50)
@@ -110,7 +114,7 @@ Post.similar(.embedding, "databases", k: 10, ef: 200, rerank: 50)
 
 `.similar` can also follow a filter, narrowing the candidate set first:
 
-```
+```query
 Post.filter(.published == true).similar(.embedding, "rust", k: 5)
 ```
 
@@ -120,7 +124,7 @@ Post.filter(.published == true).similar(.embedding, "rust", k: 5)
 
 Ranked keyword search over a `String` field declared `@fulltext` (see [Schema → `@fulltext`](schema.md#fulltext--fulltextanalyzer-simple-positions-false)). Sits where `.similar` sits: bare on a type, or after a filter or traversal that narrows the candidates.
 
-```
+```query
 Post.matches(.body, "invoice 4471", k: 20)
 Post.filter(.published == true).matches(.body, "distributed consensus", k: 10)
 User.get(1).posts.matches(.title, "+draft budget", k: 5)
@@ -171,7 +175,7 @@ A `.filter`, `.limit` or `.offset` after a ranked step keeps the order and the s
 
 ### Mutations — `.update`, `.delete`
 
-```
+```query
 User.get(1).update({ name: "Alice B.", age: 31 })
 Post.get(7).delete()
 ```
@@ -182,7 +186,7 @@ Post.get(7).delete()
 
 A write after a filter re-checks that filter on every object, atomically with the write, so a filter on a field's old value works as compare-and-set:
 
-```
+```query
 Account.filter(.handle == "h" && .step == 41).update({ step: 42 })
 Ledger.filter(.key == "k" && .high_water < 900).update({ high_water: 900 })
 Session.filter(.token == "t" && .revoked == false).delete()
@@ -223,15 +227,17 @@ A `create` rule sees only the incoming fields (`request.*`), which no other writ
 
 Create or remove a relationship between objects. Edge-field values (if the relationship declares any) go in the optional object literal.
 
+```query
+User.get(1).link(User.get(2))                            // user 2 becomes a friend of user 1
+User.get(1).link(Movie.get(42), { rating: 4.5 })         // with an edge field on favorite_movies
+User.get(1).unlink(User.get(2))
 ```
-User.get(1).friends.link(User.get(2))
-User.get(1).favorite_movies.link(Movie.get(42), { rating: 4.5 })
-User.get(1).friends.unlink(User.get(2))
-```
+
+The source is whatever the query has reached when `.link` runs. `User.get(1).link(...)` links from user 1; a traversal before it moves the source, so `User.get(1).friends.link(User.get(2))` links each of user 1's friends to user 2, not user 1. The target is always written as `Type.get(id)`.
 
 The link is made on the source object's relation field to the target's type. When the source type has only one such field, it is found automatically. When it has several (a `parent` and a `related`, both pointing to `Page`), name the field first; the unnamed form is then an error that asks you to:
 
-```
+```query
 Page.get(7).link(.parent, Page.get(3))
 Page.get(7).link(.related, Page.get(9), { weight: 0.5 })
 Page.get(7).unlink(.parent, Page.get(3))
@@ -241,7 +247,7 @@ A named field must be a relation field of the source type that points to the tar
 
 An `@inverse` field can't be linked or unlinked directly: it has no edges of its own, and shows the links made through the forward field it names. Link from the forward side instead. With `parent: Page` and `children: [Page] @inverse(Page.parent)`, to make page 7 a child of page 3:
 
-```
+```query
 Page.get(7).link(.parent, Page.get(3))     // page 3's children now include 7
 Page.get(3).link(.children, Page.get(7))   // error: link from the other side
 ```
@@ -250,7 +256,7 @@ An inverse field still counts when the unnamed form looks for a field, so a type
 
 ### Pagination — `.offset`, `.limit`
 
-```
+```query
 User.filter(.age > 18).limit(10)
 User.filter(.age > 18).offset(20).limit(10)
 ```
@@ -274,11 +280,11 @@ language has no inline type annotations. A string literal becomes a `DateTime`
 when written to a `DateTime` field, base64-decodes into a `Bytes` field, and a
 raw JSON object/array literal is stored in a `Json` field:
 
-```text
+```query
 Event.create({
-  created: "2026-06-20T12:00:00Z",   # DateTime  (RFC 3339; or an integer epoch-millis)
-  blob:    "aGVsbG8=",               # Bytes     (base64)
-  meta:    { "k": 1, "tags": ["a"] } # Json      (raw JSON value)
+  created: "2026-06-20T12:00:00Z",    // DateTime  (RFC 3339; or an integer epoch-millis)
+  blob:    "aGVsbG8=",                // Bytes     (base64)
+  meta:    { "k": 1, "tags": ["a"] }  // Json      (raw JSON value)
 })
 ```
 
@@ -288,7 +294,7 @@ base64, or unparseable JSON) is a clear error, not a silent default.
 
 ## Examples
 
-```
+```query
 // Create
 User.create({ name: "Alice", email: "alice@example.com", age: 30 })
 
@@ -304,7 +310,7 @@ User.get(1).update({ reputation: 150 })
 Post.get(7).delete()
 
 // Relate
-User.get(1).favorite_movies.link(Movie.get(42), { rating: 5.0 })
+User.get(1).link(.favorite_movies, Movie.get(42), { rating: 5.0 })
 
 // Vector search, narrowed by a filter
 Post.filter(.published == true).similar(.embedding, "vector databases", k: 10, rerank: 50)

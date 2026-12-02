@@ -351,7 +351,7 @@ impl AsyncClient {
         decode_query_frame(&self.round_trip(kind, &payload).await?)
     }
 
-    async fn round_trip(&self, kind: u8, payload: &[u8]) -> Result<protocol::Frame> {
+    pub(crate) async fn round_trip(&self, kind: u8, payload: &[u8]) -> Result<protocol::Frame> {
         let mut conn = self.conn.lock().await;
         conn.round_trip(kind, payload, self.read_timeout, self.write_timeout)
             .await

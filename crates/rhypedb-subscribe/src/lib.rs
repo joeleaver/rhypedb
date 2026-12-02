@@ -11,6 +11,10 @@ use serde::Serialize;
 /// [`Update`]: ChangeKind::Update
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangeEvent {
+    /// The commit version of the write that produced this event. Versions
+    /// increase with every commit; the engine's `Database::head_version()`
+    /// (the network `HeadVersion` request) returns the latest one, so a
+    /// subscriber can tell which events a read made after it already reflects.
     pub version: u64,
     pub kind: ChangeKind,
     pub type_name: String,

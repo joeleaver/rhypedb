@@ -31,6 +31,7 @@ use rhypedb_schema::{
 mod admin;
 mod config;
 mod converters;
+mod head;
 pub mod import;
 pub mod protocol;
 mod query_cache;
@@ -1145,11 +1146,7 @@ pub async fn run() {
     // inodes don't accumulate on the volume.
     admin::reap_backup_temp_dirs(&cfg.data_dir);
 
-    let app = Router::new()
-        .route("/query", post(handle_query))
-        .route("/status", get(handle_status))
-        .route("/health", get(handle_health))
-        .route("/schema", get(handle_schema))
+    let app = data_plane_router()
         // All admin/operational routes (/admin/compact, /admin/reload,
         // /admin/migrations*) are gated by RHYPEDB_ADMIN_TOKEN inside admin_router.
         .merge(admin::admin_router(state.clone()))
@@ -1175,6 +1172,7 @@ pub async fn run() {
     println!("  POST /query     — execute queries");
     println!("  GET  /health    — health check");
     println!("  GET  /schema    — schema introspection (JSON + SDL)");
+    println!("  GET  /head      — latest committed version (change-event `version`)");
     if admin_enabled {
         println!("  *    /admin/* (compact, reload, migrations*) — admin (token configured)");
         println!(
@@ -1191,6 +1189,17 @@ pub async fn run() {
     serve(state, app, listener, tcp_listener, shutdown_signal()).await;
 }
 
+
+/// The open data-plane HTTP routes (no admin token): `POST /query`,
+/// `GET /status`, `GET /health`, `GET /schema` and `GET /head`.
+fn data_plane_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/query", post(handle_query))
+        .route("/status", get(handle_status))
+        .route("/health", get(handle_health))
+        .route("/schema", get(handle_schema))
+        .route("/head", get(head::handle_http))
+}
 
 /// Resolve on the first shutdown signal: SIGTERM (the platform's graceful stop)
 /// or SIGINT / Ctrl-C. On non-unix only Ctrl-C is wired. A SIGTERM-handler install
@@ -1662,6 +1671,7 @@ async fn handle_connection_stream<R, W>(
                     | protocol::REQ_EXECUTE
                     | protocol::REQ_EXECUTE_WITH_ORIGIN
                     | protocol::REQ_VECTOR_BATCH
+                    | protocol::REQ_HEAD_VERSION
             )
         {
             let msg = "this connection has active subscriptions; open a separate \
@@ -1683,6 +1693,20 @@ async fn handle_connection_stream<R, W>(
         }
 
         match frame.kind {
+            protocol::REQ_HEAD_VERSION => {
+                if let Err(e) = head::write_tcp_reply(
+                    writer,
+                    &mut response_buf,
+                    frame.req_id,
+                    &frame.payload,
+                    &state,
+                )
+                .await
+                {
+                    eprintln!("tcp head version write error: {e}");
+                    return;
+                }
+            }
             protocol::REQ_PING => {
                 if let Err(e) = protocol::write_frame_buffered(
                     writer,

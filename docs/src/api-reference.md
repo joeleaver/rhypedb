@@ -77,6 +77,21 @@ subscribers (each paired with a `SubLagged` push — see [Subscriptions](#subscr
 }
 ```
 
+#### `GET /head`
+
+The **head version**: the latest committed version, the number every change
+event carries as `version`. A decimal string, like the event payload's, so the
+full 64-bit range survives a JavaScript `JSON.parse`. `"0"` means nothing has
+been committed yet.
+
+```json
+{ "version": "1042" }
+```
+
+It is how a change-feed consumer lines the feed up with its reads; see
+[Head version](#head-version) for the ordering guarantees. Like the other
+data-plane endpoints it is open.
+
 #### `GET /schema`
 
 A structured introspection of the **live** schema (the post-migration schema, not the on-disk file) plus its canonical SDL — intended for tooling and typed-client codegen. Each field's `kind` is `scalar`, `relation`, or `vector`:
@@ -204,7 +219,7 @@ See **[Schema Migrations](migrations.md)** and **[Backup & Recovery](backup-reco
 
 ## CLI reference
 
-```
+```text
 rhypedb-cli [GLOBAL FLAGS] [SUBCOMMAND]
 ```
 
@@ -220,7 +235,7 @@ With no subcommand and no `-e`, the CLI starts an interactive REPL (`quit`/`exit
 
 ### Subcommands
 
-```
+```text
 migrate start   --type T --field F --to TYPE --converter NAME
                 [--converter-version V] [--chunk N] [--parallel P]
                 [--policy stop|skip|quarantine] [--quarantine-cap N] [--dry-run]
@@ -248,7 +263,7 @@ verify-export <export-file>
 
 Import a logical export into a fresh data directory (server stopped):
 
-```
+```text
 rhypedb-import <export-file> --data-dir <path> [--force] [--vectors raw|none|reembed]
 ```
 
@@ -258,7 +273,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 
 ### Frame format
 
-```
+```text
 [ len: u32 BE ] [ req_id: u32 BE ] [ type: u8 ] [ payload: (len - 5) bytes ]
 ```
 
@@ -278,6 +293,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x08` | Auth | the raw UTF-8 end-user JWT (the whole payload) |
 | `0x09` | QueryWithOrigin | `[ origin: u64 BE ][ q_len: u32 BE ][ utf-8 query ]` — a Query whose writes carry a [write origin](#write-origins) |
 | `0x0A` | ExecuteWithOrigin | `[ origin: u64 BE ][ stmt_id: u64 BE ]` — an Execute whose writes carry a [write origin](#write-origins) |
+| `0x0B` | HeadVersion | *(empty)* — read the latest committed version (see [Head version](#head-version)) |
 
 ### Server response types
 
@@ -294,6 +310,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x88` | SubLagged | *(empty; **server-pushed** lag notice)* |
 | `0x89` | Scored | `[ count: u32 BE ]` then, per row, `[ score: f32 BE ]` + one encoded object — a **ranked** result (`.matches` / `.similar`) in rank order |
 | `0x8A` | Reranked | `[ count: u32 BE ]` then, per row, `[ score: f32 BE ][ rerank_score: f32 BE ]` + one encoded object — a ranked `.similar` result in which at least one row was scored by the cross-encoder; `rerank_score` is **NaN** on a row it did not score. Sent instead of `Scored` only in that case, so clients that predate it keep working wherever the cross-encoder is off |
+| `0x8B` | HeadVersion | `[ version: u64 BE ]` — reply to `HeadVersion` |
 
 `VectorBatch` (`0x03`) bulk-ingests caller-supplied `f32` vectors for one type's `Vector` field — the path used by `rhypedb-import` and the recommended way to load precomputed vectors at scale.
 
@@ -353,6 +370,49 @@ decide whom a change "belongs to". It plays no part in the security rules,
 which judge a write by the request's verified principal alone; write the value
 you want subscribers to skip, nothing more.
 
+### Head version
+
+`HeadVersion` (`0x0B`, empty payload) replies `HeadVersion` (`0x8B`) with the
+database's latest committed version: the number every change event carries as
+`version`, and what an embedded caller reads with `Database::head_version()`.
+On HTTP it is [`GET /head`](#get-head). The official clients expose it as
+`head_version()` (Rust `Client` and `AsyncClient`) and `headVersion()`
+(TypeScript, a `bigint`).
+
+It lets a consumer line the change feed up with its own reads:
+
+1. **Subscribe**, and wait for the `Subscribed` ack.
+2. **Read the head**, `h`.
+3. **Read** the state it needs.
+4. **Apply only events with `version > h`.** Every commit at or below `h` is
+   already in the reads of step 3. Every change the feed reports that commits
+   above `h` reaches the subscription as an `Event`, unless a `SubLagged` says
+   events were dropped (then re-read). The head can also move past commits
+   that publish no event (background derived writes such as embeddings), so
+   a gap in the versions you see is normal.
+
+Events from concurrent commits can arrive **out of version order**: each
+commit publishes after it releases the commit lock. Order by `version`, not
+by arrival: keep the highest version applied per object and ignore an event
+whose `version` is at or below it.
+
+The server guarantees, across connections and across TCP and HTTP:
+
+- **An acknowledged write is at or below the head.** Once the reply to a write
+  has arrived, a head read sent afterwards returns at least that write's commit
+  version.
+- **The head never goes back.** A later head read never returns a smaller value.
+- **Reads sent after a head read see everything up to it.** A query sent after
+  the reply to a head read of `h` observes every commit `<= h` in the stored
+  objects and their scalar, unique and relation indexes. The full-text index
+  (`.matches`) and vector embeddings (`.similar`) are derived after a commit
+  becomes visible, so for a commit that was still in flight when the head was
+  read, those two can briefly trail it.
+
+Like a query, `HeadVersion` is refused on a subscription connection; read it on
+a query connection. A server that predates it answers `0x0B` with its "unknown
+request type" `Error`.
+
 ### Subscriptions
 
 `Subscribe` (`0x06`) registers a live change-event stream on the connection and
@@ -374,7 +434,7 @@ demultiplex frames by **kind first** and never assume "the next frame answers my
 last request". To keep simple synchronous clients safe, **a connection that
 issues a `Subscribe` becomes a subscription connection**: it serves only
 `Subscribe`/`Unsubscribe`/`Ping` and rejects `Query`/`Prepare`/`Execute` (with or
-without an origin)/`VectorBatch` with an `Error`. Run queries on a separate connection. A connection
+without an origin)/`VectorBatch`/`HeadVersion` with an `Error`. Run queries on a separate connection. A connection
 that never subscribes never receives a push, so existing request/response clients
 are unaffected. (An old server replies `Error` to a `Subscribe` — treat that as
 "subscriptions unsupported".)

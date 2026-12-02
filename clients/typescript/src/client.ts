@@ -10,6 +10,7 @@ import { type Socket } from "node:net";
 
 import { dialSocket } from "./dial.ts";
 import { RhypedbError } from "./errors.ts";
+import { decodeHeadVersionPayload } from "./head.ts";
 import { type Query, type Row } from "./query.ts";
 import { type Origin, executeRequest, queryRequest } from "./origin.ts";
 import { AsyncSubscription, type SubscriptionFilter } from "./subscription.ts";
@@ -151,6 +152,27 @@ export class AsyncClient {
   async ping(): Promise<void> {
     const frame = await this.#roundTrip(Req.Ping, Buffer.alloc(0));
     if (frame.kind === Resp.Pong) return;
+    if (frame.kind === Resp.Error) throw serverError(frame.payload);
+    throw unexpected(frame.kind);
+  }
+
+  /**
+   * The database's latest committed version (the "head"): the number every
+   * change event carries as `version`. Subscribe first, then read the head
+   * `h`, then read state: those reads reflect every commit `<= h`, so apply
+   * only the events whose `version > h`. Events from concurrent commits can
+   * arrive out of version order: keep the highest `version` applied per object.
+   *
+   * The server guarantees that a write whose reply has arrived is at or below
+   * any head read sent afterwards, that the head never goes back, and that a
+   * query sent after a head read of `h` observes every commit `<= h` (the
+   * full-text index and vector embeddings, derived after a commit becomes
+   * visible, can briefly trail a commit that was still in flight). A server
+   * that predates this request rejects it with a `server` error.
+   */
+  async headVersion(): Promise<bigint> {
+    const frame = await this.#roundTrip(Req.HeadVersion, Buffer.alloc(0));
+    if (frame.kind === Resp.HeadVersion) return decode(() => decodeHeadVersionPayload(frame.payload));
     if (frame.kind === Resp.Error) throw serverError(frame.payload);
     throw unexpected(frame.kind);
   }

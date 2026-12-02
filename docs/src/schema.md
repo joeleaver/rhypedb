@@ -2,7 +2,7 @@
 
 A rhypedb schema is a text file (conventionally `*.rhype`) that declares your object types, their fields, and the relationships between them. The server reads it at startup (`--schema`), and it is the single source of truth for what the database will store and enforce.
 
-```
+```schema,no-parse
 type User {
     name: String
     email: String @unique
@@ -17,7 +17,7 @@ type User {
 
 A schema is a collection of `type` declarations. Each `type` has a name (used as-is in queries) and a brace-delimited block of fields:
 
-```
+```schema,no-parse
 type TypeName {
     field_name: FieldType
     another_field: FieldType @directive
@@ -34,11 +34,11 @@ Every object has an `id` — a database-assigned **unsigned 64-bit integer** tha
 - **Globally unique, not per-type.** The counter is shared across all types, so a `User` and a `Post` created in sequence get different ids (e.g. `1` and `2`) — ids are unique across the whole database, not `1..N` within each type.
 - **Never reused.** Deleting an object does not recycle its id; the counter only moves forward (it is re-seeded past the highest existing id when the database reopens).
 
-You reference objects by id in queries:
+You reference objects by id in queries. A relation field in a create takes the target's id as a plain integer:
 
-```
+```query
 User.get(1)
-Post.create({ title: "Hello", author: User.get(1) })
+Post.create({ title: "Hello", author: 1 })
 ```
 
 ### ids on the wire
@@ -80,7 +80,7 @@ Because JSON numbers are IEEE-754 doubles in most clients, an id above 2⁵³ ca
 
 A field whose type is another type name is a **relationship**:
 
-```
+```schema,no-parse
 author: User          // to-one
 posts: [Post]         // to-many
 ```
@@ -89,7 +89,7 @@ Relationships are stored and traversed by the database — there are no foreign-
 
 ### Vectors
 
-```
+```schema,no-parse
 embedding: Vector<384>
 ```
 
@@ -99,7 +99,7 @@ embedding: Vector<384>
 
 A relationship can carry its own scalar fields — data that belongs to the *link*, not to either object. Declare them in a block after the relation:
 
-```
+```schema,no-parse
 type User {
     favorite_movies: [Movie] {
         rating: f32
@@ -108,7 +108,7 @@ type User {
 }
 ```
 
-You set edge fields when linking: `User.get(1).favorite_movies.link(Movie.get(42), { rating: 4.5 })`.
+You set edge fields when linking, from the source object: `User.get(1).link(.favorite_movies, Movie.get(42), { rating: 4.5 })`. (Naming `.favorite_movies` is optional when it is the only field of `User` that points to `Movie`; see [Links](queries.md#links--link-unlink).)
 
 ## Directives
 
@@ -118,7 +118,7 @@ Directives annotate a field with `@name` or `@name(args)`.
 
 On a scalar field, enforces that no two objects of the type share a value. A violating insert is rejected atomically.
 
-```
+```schema,no-parse
 email: String @unique
 ```
 
@@ -126,7 +126,7 @@ email: String @unique
 
 On a scalar field, builds a secondary index so `filter` queries on that field don't scan the whole type. Use it for fields you filter or look up by frequently.
 
-```
+```schema,no-parse
 year: i64 @indexed
 ```
 
@@ -136,7 +136,7 @@ Each indexed field adds one index entry per object. For small objects that entry
 
 On a `String` field, builds a **full-text inverted index** so the field can be searched by keyword with `Type.matches(.field, "terms", k: N)` (see [Queries → Full-text search](queries.md#full-text-search--matchesfield-query-k-n)). The index is maintained synchronously inside each object's transaction, like `@unique` and `@indexed`, so it is never stale and survives a crash exactly as the object does.
 
-```
+```schema
 type Post {
     title: String @fulltext
     body:  String @fulltext(analyzer: "simple", positions: false)
@@ -166,7 +166,7 @@ On a relationship, declares what happens to the link (and possibly the target) w
 | `cascade` | Delete the target object too (recursively). |
 | `deny` | Refuse the delete while the link exists. |
 
-```
+```schema,no-parse
 posts: [Post] @on_delete(cascade)
 friends: [User] @on_delete(remove)
 ```
@@ -175,7 +175,7 @@ friends: [User] @on_delete(remove)
 
 Marks two relationship fields as the two ends of a single bidirectional relationship. Linking one side makes the other side reflect it automatically.
 
-```
+```schema
 type User {
     posts: [Post] @inverse(Post.author)
 }
@@ -188,7 +188,7 @@ type Post {
 
 On a `Vector<N>` field, configures the HNSW index used for similarity search. All parameters are optional and have defaults.
 
-```
+```schema,no-parse
 embedding: Vector<768> @index(hnsw, metric: cosine, quantization: turboquant_4bit, m: 16, ef_construction: 200)
 ```
 
@@ -205,7 +205,7 @@ Fewer quantization bits means a smaller index and faster search at some recall c
 
 On a `Vector<N>` field, tells the server to **compute the embedding for you** from a `String` field on the same object whenever it is created or updated.
 
-```
+```schema,no-parse
 text: String
 embedding: Vector<384> @vectorize(source: "text", model: "all-MiniLM-L6-v2")
 ```
@@ -228,7 +228,7 @@ Those stored target ids have to stay in step with the links themselves. Versions
 
 ## A complete example
 
-```
+```schema
 type User {
     name: String
     email: String @unique

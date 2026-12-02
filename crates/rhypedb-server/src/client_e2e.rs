@@ -35,6 +35,11 @@ mod cas;
 #[path = "client_e2e_origin.rs"]
 mod origin;
 
+// The head version (`HeadVersion` frame, `head_version()` on both clients,
+// `GET /head`); reuses this module's real-server harness.
+#[path = "client_e2e_head.rs"]
+mod head;
+
 // Subscription delivery under read rules: edge events reach a subscriber that
 // may read both ends of the edge, and no one else.
 #[path = "client_e2e_rules.rs"]

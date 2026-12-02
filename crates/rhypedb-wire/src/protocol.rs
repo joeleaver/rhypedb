@@ -24,10 +24,15 @@
 //! | 0x08 | Auth        | raw UTF-8 JWT (the whole payload)        |
 //! | 0x09 | QueryWithOrigin   | `[origin: u64 BE]` + a Query payload |
 //! | 0x0A | ExecuteWithOrigin | `[origin: u64 BE][stmt_id: u64 BE]`  |
+//! | 0x0B | HeadVersion       | empty                                |
 //!
 //! `QueryWithOrigin`/`ExecuteWithOrigin` run like `Query`/`Execute` and stamp
 //! every change event the statement's writes produce with `origin`, a
 //! per-request loop-breaker tag (see the [`origin`] module).
+//!
+//! `HeadVersion` reads the latest committed version — the number change events
+//! carry as `version` — so a subscriber can tell which events its reads already
+//! reflect (see the [`head`] module for the ordering guarantees).
 //!
 //! A `Prepare` parses + caches the query for the LIFETIME OF THE CONNECTION and
 //! returns a `Prepared(stmt_id)`; subsequent `Execute(stmt_id)` re-run it with no
@@ -47,6 +52,9 @@
 //! | 0x86 | Subscribed| empty (reply to Subscribe; ack by `req_id`)        |
 //! | 0x87 | Event     | UTF-8 JSON of a `WireEvent` (server-PUSHED)        |
 //! | 0x88 | SubLagged | empty (server-PUSHED; see Subscriptions)           |
+//! | 0x89 | Scored    | ranked list (see `RESP_SCORED`)                    |
+//! | 0x8A | Reranked  | ranked list with rerank scores (see `RESP_RERANKED`) |
+//! | 0x8B | HeadVersion | `[version: u64 BE]` (reply to HeadVersion)       |
 //!
 //! # Subscriptions (server-initiated pushes)
 //!
@@ -61,8 +69,8 @@
 //! subscription. To keep the simple synchronous clients safe, a connection that
 //! has issued a `Subscribe` becomes a **subscription connection**: it serves
 //! only `Subscribe`/`Unsubscribe`/`Ping`, and rejects `Query`/`Prepare`/
-//! `Execute` (with or without an origin)/`VectorBatch` with an `Error`. Run
-//! queries on a separate connection.
+//! `Execute` (with or without an origin)/`VectorBatch`/`HeadVersion` with an
+//! `Error`. Run queries on a separate connection.
 //! A connection that never subscribes NEVER receives a push, so existing
 //! request/response clients are unaffected. An old server replies `Error` to a
 //! `Subscribe` (unknown kind) — a new client treats that as "subscriptions
@@ -117,6 +125,11 @@ pub use subscribe::{
 };
 pub mod vector_batch;
 pub use vector_batch::{decode_vector_batch_payload, encode_vector_batch_payload, VectorBatch};
+pub mod head;
+pub use head::{
+    decode_head_version_payload, decode_head_version_request, encode_head_version_payload,
+    encode_head_version_payload_into, REQ_HEAD_VERSION, RESP_HEAD_VERSION,
+};
 pub mod origin;
 pub use origin::{
     decode_execute_request, decode_execute_with_origin_payload, decode_query_request,
