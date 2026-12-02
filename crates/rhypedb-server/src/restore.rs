@@ -269,9 +269,16 @@ pub(crate) fn restore_from_snapshot(
     let _ = std::fs::remove_file(data_dir.join(SENTINEL));
     let _ = fsync_dir(data_dir);
 
-    // Clear stale data: LsmTree::open loads EVERY *.sst (no manifest), so a
-    // leftover foreign SST would corrupt the restore.
-    let _ = std::fs::remove_dir_all(data_dir.join("sst"));
+    // Clear stale data, failing if `sst/` won't clear: a leftover SST would mix
+    // in, and a leftover `sst/MANIFEST` would make open delete the restored
+    // SSTs as unlisted. The snapshot's `sst/MANIFEST` is not copied (step 1
+    // checked its SSTs against `MANIFEST.json`), so open takes them all as live.
+    match std::fs::remove_dir_all(data_dir.join("sst")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("clear the old sst directory: {e}"));
+        }
+        _ => {}
+    }
     let _ = std::fs::remove_file(data_dir.join("wal.log"));
     remove_hnsw_bins(data_dir);
     std::fs::create_dir_all(data_dir.join("sst")).map_err(|e| format!("create sst dir: {e}"))?;

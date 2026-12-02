@@ -27,6 +27,14 @@
 //!    `owner_id`; we detect the mismatch and fail loud (poisoning the guard)
 //!    BEFORE overwriting its SSTs / truncating its WAL.
 //!
+//! 3. **Continuity token (for the SST manifest).** The LOCK file also carries
+//!    a `continuity=` token, which each open by this version copies forward
+//!    from the previous holder's stamp. A version without it (an older
+//!    release, which rewrites the whole file at its open) breaks the chain.
+//!    The SST manifest (`crate::lsm::manifest`) records the token too, and
+//!    trusts its own record only while the two still match: a mismatch means
+//!    something else has opened, and may have changed, the directory since.
+//!
 //! Layer 2 is NOT a cross-host exclusion guarantee — only the cluster/ownership
 //! layer (leader election + write-boundary fencing) can provide that. It turns
 //! silent corruption into a detectable, halting error on substrates where the
@@ -39,6 +47,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{Error, Result};
 
 const LOCK_FILE: &str = "LOCK";
+/// Key of the continuity line in the LOCK stamp (see the module doc, layer 3).
+const CONTINUITY_KEY: &str = "continuity=";
 
 /// Held for the lifetime of an open [`crate::lsm::LsmTree`]. Dropping it closes
 /// the LOCK file, which releases the OS advisory lock.
@@ -52,6 +62,8 @@ pub struct DataDirGuard {
     /// Latched once a `verify_owner` mismatch is seen, so every subsequent
     /// write/flush fails fast without re-reading the file.
     fenced: AtomicBool,
+    /// The continuity token found in the previous holder's stamp, if any.
+    continuity: Option<u128>,
 }
 
 impl DataDirGuard {
@@ -79,17 +91,43 @@ impl DataDirGuard {
             )));
         }
 
-        // We own the lock. Stamp our fence token + diagnostics over any stale
-        // metadata left by a previous (now-dead) holder.
+        // We own the lock. Carry the previous holder's continuity token
+        // forward (an unreadable or older-format stamp has none), then stamp
+        // our fence token + diagnostics over its stale metadata.
+        let continuity = read_held(&file, &lock_path)
+            .ok()
+            .as_deref()
+            .and_then(parse_continuity);
         let owner_id = random_owner_id();
-        write_metadata(&file, owner_id)?;
+        write_metadata(&file, owner_id, continuity)?;
 
         Ok(Self {
             file,
             lock_path,
             owner_id,
             fenced: AtomicBool::new(false),
+            continuity,
         })
+    }
+
+    /// The continuity token this open inherited from the previous holder's
+    /// stamp: `None` when there was no LOCK file, it was unreadable, or the
+    /// previous holder was a version that does not carry one.
+    pub fn continuity(&self) -> Option<u128> {
+        self.continuity
+    }
+
+    /// This holder's fence token: fresh and random for every open, so it can
+    /// also start a new continuity chain.
+    pub fn owner_id(&self) -> u128 {
+        self.owner_id
+    }
+
+    /// Stamp `token` as the continuity token later opens inherit. Rewrites
+    /// the LOCK file in place, so call it only while no flush or compaction
+    /// can run `verify_owner` (during open).
+    pub fn set_continuity(&self, token: u128) -> Result<()> {
+        write_metadata(&self.file, self.owner_id, Some(token))
     }
 
     /// Cheap poisoned-state check (atomic load only) for the commit hot path.
@@ -109,7 +147,11 @@ impl DataDirGuard {
         if self.fenced.load(Ordering::Acquire) {
             return Err(self.ownership_lost_err());
         }
-        match read_held(&self.file, &self.lock_path).ok().as_deref().and_then(parse_owner_id) {
+        match read_held(&self.file, &self.lock_path)
+            .ok()
+            .as_deref()
+            .and_then(parse_owner_id)
+        {
             Some(id) if id == self.owner_id => Ok(()),
             _ => {
                 self.fenced.store(true, Ordering::Release);
@@ -137,13 +179,16 @@ fn random_owner_id() -> u128 {
 
 /// Rewrite the LOCK file with our owner token plus diagnostics. We hold the
 /// advisory lock, so no concurrent writer races this.
-fn write_metadata(file: &File, owner_id: u128) -> Result<()> {
+fn write_metadata(file: &File, owner_id: u128, continuity: Option<u128>) -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
-    let body = format!(
+    let mut body = format!(
         "owner_id={owner_id:032x}\npid={}\nhost={}\n",
         std::process::id(),
         hostname(),
     );
+    if let Some(token) = continuity {
+        body.push_str(&format!("{CONTINUITY_KEY}{token:032x}\n"));
+    }
     file.set_len(0)?;
     let mut f: &File = file;
     f.seek(SeekFrom::Start(0))?;
@@ -151,6 +196,13 @@ fn write_metadata(file: &File, owner_id: u128) -> Result<()> {
     f.flush()?;
     file.sync_all()?;
     Ok(())
+}
+
+/// The `continuity=` line of a LOCK stamp, if it has a well-formed one.
+fn parse_continuity(s: &str) -> Option<u128> {
+    s.lines()
+        .find_map(|line| line.strip_prefix(CONTINUITY_KEY))
+        .and_then(|hex| u128::from_str_radix(hex.trim(), 16).ok())
 }
 
 fn parse_owner_id(s: &str) -> Option<u128> {
@@ -240,9 +292,7 @@ fn read_held(_file: &File, path: &Path) -> std::io::Result<String> {
 fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: writing up to `buf.len()` bytes into a buffer we own.
-    let ret = unsafe {
-        libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len())
-    };
+    let ret = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if ret != 0 {
         return "unknown".to_string();
     }
@@ -261,9 +311,8 @@ fn hostname() -> String {
     // SAFETY: `buf` is a writable buffer of `len` UTF-16 units that we own;
     // on success the call writes at most `len` units and stores the count
     // (excluding the terminator) back into `len`.
-    let ok = unsafe {
-        GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len)
-    };
+    let ok =
+        unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len) };
     if ok == 0 {
         return "unknown".to_string();
     }
@@ -337,6 +386,31 @@ mod tests {
         assert!(matches!(err, Error::DataDirOwnershipLost(_)), "got {err:?}");
         // Poison is sticky: the cheap path now fails too.
         assert!(g.check_fenced().is_err());
+    }
+
+    #[test]
+    fn continuity_is_carried_to_the_next_open_until_an_older_stamp_breaks_it() {
+        let dir = tempdir().unwrap();
+        let g = DataDirGuard::acquire(dir.path()).unwrap();
+        assert_eq!(g.continuity(), None, "a fresh directory has no chain");
+        g.set_continuity(0xabc).unwrap();
+        g.verify_owner().unwrap();
+        drop(g);
+        // Carried by every open of this version, even one that sets nothing.
+        let g = DataDirGuard::acquire(dir.path()).unwrap();
+        assert_eq!(g.continuity(), Some(0xabc));
+        drop(g);
+        let g = DataDirGuard::acquire(dir.path()).unwrap();
+        assert_eq!(g.continuity(), Some(0xabc));
+        drop(g);
+        // An older release rewrites the whole stamp without the line.
+        std::fs::write(
+            dir.path().join(LOCK_FILE),
+            "owner_id=0000000000000000000000000000beef\npid=1\nhost=old\n",
+        )
+        .unwrap();
+        let g = DataDirGuard::acquire(dir.path()).unwrap();
+        assert_eq!(g.continuity(), None);
     }
 
     // Reads LOCK by path while held: refused on Windows (mandatory lock).

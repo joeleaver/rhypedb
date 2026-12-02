@@ -1,0 +1,354 @@
+//! The read paths: point lookups, prefix scans and counts, each over one
+//! consistent view of the tree's sources (see [`super::levels`]).
+
+use bytes::Bytes;
+
+use crate::Result;
+use crate::mvcc::Transaction;
+
+use super::LsmCore;
+use super::merge::{Run, merge_layers_newest_wins};
+
+impl LsmCore {
+    /// Begin a new transaction.
+    pub fn begin_txn(&self) -> Transaction {
+        self.txn_manager.begin()
+    }
+
+    /// Hand this process's mapping of every SST's pages back to the kernel
+    /// (`MADV_DONTNEED` on the read-only file mappings; a no-op off unix).
+    /// Nothing is lost: the files are unchanged and later reads fault the
+    /// pages back in — from the page cache, usually, so it costs little. Use
+    /// after a large one-off read (an import, a maintenance pass, an
+    /// application's startup loads) so the pages it touched stop counting
+    /// toward the process's resident set, which is what system monitors show.
+    /// Steady-state reads re-establish only what they keep using.
+    pub fn release_file_pages(&self) {
+        for sst in self.levels().ssts.iter() {
+            sst.release_all_pages();
+        }
+    }
+
+    /// Every live object id per type id, as of the current snapshot, built
+    /// from each source's object-id summary (memtables, then SSTs newest
+    /// first) without reading object values. Equivalent to scanning the whole
+    /// object keyspace and keeping the live keys: per id the newest source
+    /// mentioning it decides, the same precedence the read path's merge
+    /// applies across sources. SSTs written before summaries existed are
+    /// walked (their object keyspace only), as a full scan would have.
+    ///
+    /// Meant for open, before concurrent writers start. Every source is read
+    /// from one consistent view, so a concurrent flush or compaction cannot
+    /// make it miss an entry; writes committed after it starts may or may not
+    /// be reflected.
+    pub fn live_object_ids(
+        &self,
+    ) -> Result<std::collections::BTreeMap<u64, roaring::RoaringTreemap>> {
+        let version = self.read_snapshot();
+        let mut merge = crate::idsum::LiveIdMerge::default();
+        let view = self.read_view();
+        merge.apply(&view.active.object_id_summary(version));
+        for mt in view.immutables.iter().rev() {
+            merge.apply(&mt.object_id_summary(version));
+        }
+        for sst in view.ssts.iter().rev() {
+            merge.apply(&sst.object_id_summary()?);
+        }
+        Ok(merge.finish())
+    }
+
+    /// Take a snapshot for a read-only operation. Returns the latest committed
+    /// version as a `u64`. Pair with [`get_at`](Self::get_at) / [`scan_prefix_at`](Self::scan_prefix_at) for the
+    /// read-only fast path that skips MVCC active-set registration.
+    ///
+    /// Use this for reads only. A transaction is still required for writes
+    /// because conflict detection depends on the active set.
+    pub fn read_snapshot(&self) -> u64 {
+        self.txn_manager.current_version()
+    }
+
+    /// Read a user key at the transaction's snapshot version.
+    ///
+    /// Search order: active memtable → immutable memtables → SST files (newest first).
+    pub fn get(&self, txn: &Transaction, user_key: &[u8]) -> Result<Option<Bytes>> {
+        self.get_at(txn.snapshot(), user_key)
+    }
+
+    /// Read a user key at the given snapshot version, without requiring a
+    /// `Transaction`. Used by the read-only fast path.
+    pub fn get_at(&self, version: u64, user_key: &[u8]) -> Result<Option<Bytes>> {
+        // The first source holding the key decides; a tombstone (`None`)
+        // decides too, as an absent key.
+        let view = self.read_view();
+
+        // 1. Active memtable.
+        if let Some(val) = view.active.get(user_key, version) {
+            return Ok(val);
+        }
+
+        // 2. Immutable memtables (newest first).
+        for mt in view.immutables.iter().rev() {
+            if let Some(val) = mt.get(user_key, version) {
+                return Ok(val);
+            }
+        }
+
+        // 3. SST files (newest first).
+        for sst in view.ssts.iter().rev() {
+            if let Some(val) = sst.get_versioned(user_key, version)? {
+                return Ok(val);
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Batch point lookup at the given snapshot version.
+    ///
+    /// Sorts the input keys once, then walks each layer (active memtable →
+    /// immutables newest-first → SSTs newest-first) with its batched primitive:
+    /// `MemTable::multi_get` / `SstReader::multi_get_versioned`. The SST path
+    /// is the meaningful win — sorted-batch + threshold-gallop turns N
+    /// independent sparse-index seeks into ~one block-read per ~6 dense
+    /// lookups. After each layer, needles that resolved (hit OR tombstone) are
+    /// pruned so older layers don't redo their work.
+    ///
+    /// Returns a `Vec<Option<Bytes>>` in the same order as `user_keys`. `None`
+    /// entries are misses (or tombstones — same observable result to callers).
+    pub fn multi_get_at(&self, version: u64, user_keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let n = user_keys.len();
+        let mut out: Vec<Option<Bytes>> = vec![None; n];
+        if n == 0 {
+            return Ok(out);
+        }
+
+        // Sort by user-key bytes, remembering original index for reordering.
+        let mut remaining: Vec<(usize, &[u8])> = user_keys.iter().copied().enumerate().collect();
+        remaining.sort_unstable_by(|a, b| a.1.cmp(b.1));
+
+        // One consistent view of every source, taken once.
+        let view = self.read_view();
+
+        // Layer probe helper: takes a per-key lookup closure that returns
+        // `Option<MemValue>` (None=miss, Some(_) = hit-or-tombstone). Records
+        // hits/tombstones in `out` and prunes them from `remaining`.
+        macro_rules! probe_layer {
+            ($lookup:expr) => {{
+                let lookup = $lookup;
+                let keys: Vec<&[u8]> = remaining.iter().map(|(_, k)| *k).collect();
+                let vals: Vec<Option<crate::memtable::MemValue>> = lookup(&keys)?;
+                let mut next = Vec::with_capacity(remaining.len());
+                for ((orig_idx, key), val) in remaining.into_iter().zip(vals.into_iter()) {
+                    match val {
+                        // Hit (put) or tombstone: stop looking; tombstones
+                        // surface as `None` in the final output, matching the
+                        // single-key `get_at` semantics.
+                        Some(memval) => out[orig_idx] = memval,
+                        None => next.push((orig_idx, key)),
+                    }
+                }
+                remaining = next;
+            }};
+        }
+
+        probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(view.active.multi_get(keys, version)) });
+
+        for mt in view.immutables.iter().rev() {
+            if remaining.is_empty() {
+                break;
+            }
+            probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(mt.multi_get(keys, version)) });
+        }
+
+        for sst in view.ssts.iter().rev() {
+            if remaining.is_empty() {
+                break;
+            }
+            // Range prune: skip SSTs whose [first_user_key, last_user_key]
+            // doesn't overlap the batch. For 20 SSTs created by sequential
+            // memtable flushes, most have non-overlapping ranges — pruning
+            // cuts ~90% of per-needle bloom calls on a typical traversal.
+            let keys: Vec<&[u8]> = remaining.iter().map(|(_, k)| *k).collect();
+            if !sst.range_overlaps_sorted(&keys) {
+                continue;
+            }
+            let vals = sst.multi_get_versioned(&keys, version)?;
+            let mut next = Vec::with_capacity(remaining.len());
+            for ((orig_idx, key), val) in remaining.into_iter().zip(vals) {
+                match val {
+                    Some(memval) => out[orig_idx] = memval,
+                    None => next.push((orig_idx, key)),
+                }
+            }
+            remaining = next;
+        }
+
+        Ok(out)
+    }
+
+    /// Scan for all keys with the given prefix, visible at the transaction's snapshot.
+    /// Returns `(user_key, value)` pairs. Tombstones are excluded from results.
+    pub fn scan_prefix(&self, txn: &Transaction, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+        self.scan_prefix_at(txn.snapshot(), prefix)
+    }
+
+    /// Batched prefix scan: sorts the input prefixes once, then walks each
+    /// layer with its batched primitive (`MemTable::multi_scan_prefix` /
+    /// `SstReader::multi_scan_prefix_versioned`). The SST primitive is the
+    /// payoff — one cursor sweep with threshold gallop turns N independent
+    /// sparse-index seeks per SST into ~one block-read per ~6 dense prefixes,
+    /// the same shape that landed for point lookups.
+    ///
+    /// Layer-merge: SSTs oldest-first → immutable memtables oldest-first →
+    /// active memtable last. Per-prefix accumulator keeps the newest entry
+    /// per user_key; tombstones surface as `None` in the accumulator and
+    /// drop in the final filter. Input order restored at the end.
+    ///
+    /// Replaces the prior v1 implementation that only amortized RwLock
+    /// acquisitions across the batch.
+    pub fn multi_scan_prefix_at(
+        &self,
+        version: u64,
+        prefixes: &[&[u8]],
+    ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
+        let n = prefixes.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Sort prefixes by bytes, remember original index for output reordering.
+        let mut indexed: Vec<(usize, &[u8])> = prefixes.iter().copied().enumerate().collect();
+        indexed.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        let sorted_prefixes: Vec<&[u8]> = indexed.iter().map(|(_, p)| *p).collect();
+
+        // Per-sorted-prefix sorted runs, one per source, oldest first; merged
+        // newest-wins at the end (output in user-key order, matching
+        // `scan_prefix_at`).
+        let mut layers: Vec<Vec<Run>> = (0..n).map(|_| Vec::new()).collect();
+
+        let view = self.read_view();
+
+        // SSTs (oldest first). Newer entries overwrite older ones in the
+        // per-prefix accumulator. Range-prune SSTs that can't possibly match
+        // any prefix in the batch — same insight as `multi_get_at`, but the
+        // overlap predicate has to account for prefix-of-first-key cases.
+        for sst in view.ssts.iter() {
+            if !sst.prefix_range_overlaps_sorted(&sorted_prefixes) {
+                continue;
+            }
+            let layer = sst.multi_scan_prefix_versioned(&sorted_prefixes, version);
+            for (sp_idx, entries) in layer.into_iter().enumerate() {
+                if !entries.is_empty() {
+                    layers[sp_idx].push(entries);
+                }
+            }
+        }
+
+        // Immutable memtables (oldest first).
+        for mt in view.immutables.iter() {
+            let layer = mt.multi_scan_prefix(&sorted_prefixes, version);
+            for (sp_idx, entries) in layer.into_iter().enumerate() {
+                if !entries.is_empty() {
+                    layers[sp_idx].push(entries);
+                }
+            }
+        }
+
+        // Active memtable (newest).
+        let layer = view.active.multi_scan_prefix(&sorted_prefixes, version);
+        for (sp_idx, entries) in layer.into_iter().enumerate() {
+            if !entries.is_empty() {
+                layers[sp_idx].push(entries);
+            }
+        }
+
+        // Merge, drop tombstones and restore input order.
+        let mut out: Vec<Vec<(Bytes, Bytes)>> = (0..n).map(|_| Vec::new()).collect();
+        for (sp_idx, (orig_idx, _)) in indexed.iter().enumerate() {
+            out[*orig_idx] = merge_layers_newest_wins(std::mem::take(&mut layers[sp_idx]));
+        }
+        Ok(out)
+    }
+
+    /// Filtered prefix scan: walks the same prefix as `scan_prefix_at` but
+    /// passes a `FieldPredicate` to each SST so blocks whose zone bounds
+    /// rule out a match can be skipped wholesale (no entry decode).
+    ///
+    /// **Caller still re-evaluates the predicate** on the returned entries —
+    /// zone maps are a coarse-grained pre-filter, not an exact one. For the
+    /// 100 K filter-scan bench, the typical pattern is "this block's max year
+    /// is 1985, predicate wants year > 2010 — skip 16 entries with one compare."
+    ///
+    /// Memtables don't have zone maps, so the active + immutable layers fall
+    /// back to the full `scan_prefix` path. The win comes entirely from the
+    /// SST layer where most data lives at scale.
+    pub fn scan_prefix_filtered_at(
+        &self,
+        version: u64,
+        prefix: &[u8],
+        predicate: &crate::zone::FieldPredicate,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
+
+        let view = self.read_view();
+
+        // SSTs first (oldest).
+        for sst in view.ssts.iter() {
+            layers.push(sst.scan_prefix_filtered(prefix, version, predicate));
+        }
+
+        // Immutable memtables (oldest first). No zone map — full scan_prefix.
+        for mt in view.immutables.iter() {
+            layers.push(mt.scan_prefix(prefix, version));
+        }
+
+        // Active memtable (newest).
+        layers.push(view.active.scan_prefix(prefix, version));
+
+        Ok(merge_layers_newest_wins(layers))
+    }
+
+    /// Scan for all keys with the given prefix, visible at the given snapshot
+    /// version, without requiring a `Transaction`. Used by the read-only fast path.
+    pub fn scan_prefix_at(&self, version: u64, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+        // One sorted run per source, oldest first: SSTs, then immutable
+        // memtables, then the active memtable.
+        let view = self.read_view();
+        let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
+        for sst in view.ssts.iter() {
+            layers.push(sst.scan_prefix(prefix, version));
+        }
+        for mt in view.immutables.iter() {
+            layers.push(mt.scan_prefix(prefix, version));
+        }
+        layers.push(view.active.scan_prefix(prefix, version));
+
+        Ok(merge_layers_newest_wins(layers))
+    }
+
+    /// Count live user keys under `prefix` at `version` — tombstone-correct across
+    /// SSTs + memtables, WITHOUT retaining value payloads: each source's values
+    /// are reduced to a liveness marker as soon as that source is read, so an
+    /// LZ4 SST's decompressed blocks are released before the next source (the
+    /// query governor counts a type this way precisely to avoid materializing
+    /// it). O(n) in the keys under the prefix; intended for the
+    /// infrequently-polled metering counters, not a hot path.
+    pub fn count_prefix_at(&self, version: u64, prefix: &[u8]) -> Result<u64> {
+        let live = Bytes::new();
+        let marker = |run: Run| -> Run {
+            run.into_iter()
+                .map(|(k, v)| (k, v.map(|_| live.clone())))
+                .collect()
+        };
+        let view = self.read_view();
+        let mut layers: Vec<Run> = Vec::new();
+        for sst in view.ssts.iter() {
+            layers.push(marker(sst.scan_prefix(prefix, version)));
+        }
+        for mt in view.immutables.iter() {
+            layers.push(marker(mt.scan_prefix(prefix, version)));
+        }
+        layers.push(marker(view.active.scan_prefix(prefix, version)));
+        Ok(merge_layers_newest_wins(layers).len() as u64)
+    }
+}

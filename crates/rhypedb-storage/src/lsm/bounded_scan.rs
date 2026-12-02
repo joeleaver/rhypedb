@@ -146,18 +146,16 @@ impl LsmTree {
         // window — it may hold more keys past the window we can't see yet.
         let mut source_saturated = false;
 
-        let ssts = self.sst_files.read();
-        for sst in ssts.iter() {
+        let view = self.read_view();
+        for sst in view.ssts.iter() {
             let rows = sst.scan_from_max(prefix, start_user_key, version, max_distinct);
             source_saturated |= rows.len() == max_distinct;
             for (key, value) in rows {
                 merged.insert(key, value);
             }
         }
-        drop(ssts);
 
-        let immutables = self.immutable_memtables.read().clone();
-        for mt in immutables.iter() {
+        for mt in view.immutables.iter() {
             let rows = mt.scan_from_max(prefix, start_user_key, version, max_distinct);
             source_saturated |= rows.len() == max_distinct;
             for (key, value) in rows {
@@ -165,8 +163,9 @@ impl LsmTree {
             }
         }
 
-        let active = self.active_memtable.read().clone();
-        let rows = active.scan_from_max(prefix, start_user_key, version, max_distinct);
+        let rows = view
+            .active
+            .scan_from_max(prefix, start_user_key, version, max_distinct);
         source_saturated |= rows.len() == max_distinct;
         for (key, value) in rows {
             merged.insert(key, value);
