@@ -16,6 +16,7 @@
 
 export { AsyncClient, Prepared } from "./client.ts";
 export type { ClientOptions, QueryResult } from "./client.ts";
+export type { Origin } from "./origin.ts";
 export { Query } from "./query.ts";
 export type { Row } from "./query.ts";
 export { RhypedbError } from "./errors.ts";

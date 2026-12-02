@@ -2694,6 +2694,7 @@ dependencies = [
  "rhypedb-engine",
  "rhypedb-schema",
  "rhypedb-storage",
+ "rhypedb-subscribe",
  "serde_json",
  "tempfile",
  "thiserror",

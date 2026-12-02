@@ -47,6 +47,7 @@ fn run(db: &Database, q: &str) -> Result<QueryOutput, QueryError> {
         governor: Governor::disabled(),
         principal: rhypedb_authz::Principal::anonymous(),
         rules: None,
+        origin: None,
     };
     execute(&ctx, &parse_query(q).unwrap())
 }

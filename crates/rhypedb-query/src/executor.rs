@@ -115,6 +115,13 @@ pub struct ExecContext<'a> {
     /// executor takes its exact pre-P4 path (no gate, no principal check), so every rules-off
     /// deployment is byte-unchanged. `Some` ⇒ create/write/read are gated (P0-DBA-1).
     pub rules: Option<std::sync::Arc<rhypedb_authz::RulesProgram>>,
+    /// The write origin to stamp on every change event this query's writes produce — the
+    /// `origin` the engine's `*_with_origin` verbs take: creates (`create`, `create_batch`),
+    /// `.update()` and `.delete()` (with every cascaded delete). `.link()`/`.unlink()` emit no
+    /// change event, so there is nothing for it to tag; a read-only query ignores it. `None`
+    /// (the default) is an untagged write. It is an opaque loop-breaker tag chosen by the
+    /// caller, never an identity: it plays no part in authorization.
+    pub origin: Option<u64>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -131,6 +138,7 @@ impl<'a> ExecContext<'a> {
             governor: Governor::disabled(),
             principal: rhypedb_authz::Principal::anonymous(),
             rules: None,
+            origin: None,
         }
     }
 }
@@ -405,7 +413,7 @@ fn execute_source(
             }
             // P4 create authz: gate the incoming fields before the write (no-op when rules off).
             crate::authz::gate_create(ctx, type_name, &field_map)?;
-            let obj = db.create(type_name, field_map)?;
+            let obj = db.create_with_origin(type_name, field_map, ctx.origin)?;
             Ok(QueryOutput::Single(obj))
         }
 
@@ -430,7 +438,7 @@ fn execute_source(
             for fm in &field_maps {
                 crate::authz::gate_create(ctx, type_name, fm)?;
             }
-            let objects = db.create_batch(type_name, field_maps)?;
+            let objects = db.create_batch_with_origin(type_name, field_maps, ctx.origin)?;
             Ok(QueryOutput::Objects(objects))
         }
 
@@ -795,7 +803,7 @@ fn execute_step(
             let mut updated = Vec::with_capacity(ids.len());
             for id in &ids {
                 ctx.governor.check_deadline()?;
-                if let Some(obj) = mutate::update_one(db, (guard, gate.as_ref()), &type_name, *id, &field_map)? {
+                if let Some(obj) = mutate::update_one(db, (guard, gate.as_ref()), ctx.origin, &type_name, *id, &field_map)? {
                     updated.push(obj);
                 }
             }
@@ -818,7 +826,7 @@ fn execute_step(
                 crate::authz::WriteGate::prepare(ctx, rhypedb_authz::Op::Delete, &type_name, &ids, None)?;
             for id in ids {
                 ctx.governor.check_deadline()?;
-                mutate::delete_one(db, (guard, gate.as_ref()), &type_name, id)?;
+                mutate::delete_one(db, (guard, gate.as_ref()), ctx.origin, &type_name, id)?;
             }
             Ok(QueryOutput::Done)
         }

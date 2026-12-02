@@ -26,7 +26,11 @@
 //! re-sent query text. Precomputed vectors are bulk-loaded with
 //! [`ingest_vectors`](Client::ingest_vectors). Live change events stream from
 //! [`subscribe`](Client::subscribe), which returns a blocking [`Subscription`]
-//! iterator over its own dedicated connection.
+//! iterator over its own dedicated connection. A process that writes in
+//! reaction to that feed tags its writes with a write origin
+//! ([`create_with_origin`](Client::create_with_origin) and the other
+//! `*_with_origin` verbs) and skips its own events with
+//! [`SubscriptionFilter::excluding_origin`].
 //!
 //! The native async client (`AsyncClient`, behind the `async` feature) mirrors
 //! this surface — sync is the substrate, async is additive.
@@ -43,6 +47,7 @@ use serde::de::DeserializeOwned;
 
 #[cfg(feature = "async")]
 mod async_client;
+mod origin;
 mod query;
 mod subscription;
 #[cfg(feature = "async")]
@@ -320,8 +325,7 @@ impl Client {
 
     /// Run a raw query string, returning the untyped [`QueryResult`].
     pub fn query(&self, query: &str) -> Result<QueryResult> {
-        let frame = self.round_trip(protocol::REQ_QUERY, &protocol::encode_query_payload(query))?;
-        decode_query_frame(&frame)
+        self.run_query(query, None)
     }
 
     /// Run a typed [`Query`] and materialize every row into `T`.
@@ -370,7 +374,7 @@ impl Client {
 
     /// Run a [`Prepared`] statement, returning the untyped [`QueryResult`].
     pub fn execute_prepared<T>(&self, stmt: &Prepared<T>) -> Result<QueryResult> {
-        decode_query_frame(&self.run_prepared(stmt)?)
+        self.run_prepared(stmt, None)
     }
 
     /// Run a [`Prepared`] statement and materialize every row into `T`.
@@ -436,14 +440,23 @@ impl Client {
         Subscription::open(self.peer_addr, self.connect_timeout, self.write_timeout, &filter)
     }
 
+    /// Round-trip a query, tagged with `origin` when there is one (a plain
+    /// `Query` frame when there is not; see the crate's `origin` module).
+    fn run_query(&self, query: &str, origin: Option<u64>) -> Result<QueryResult> {
+        let (kind, payload) = protocol::encode_query_request(query, origin);
+        decode_query_frame(&self.round_trip(kind, &payload)?)
+    }
+
     /// Verify a [`Prepared`] belongs to this client (statement ids are
-    /// per-connection), then round-trip an `Execute`. Branding is checked before
-    /// any I/O, so a foreign handle never touches the wire.
-    fn run_prepared<T>(&self, stmt: &Prepared<T>) -> Result<protocol::Frame> {
+    /// per-connection), then round-trip an `Execute`, tagged with `origin` when
+    /// there is one. Branding is checked before any I/O, so a foreign handle
+    /// never touches the wire.
+    fn run_prepared<T>(&self, stmt: &Prepared<T>, origin: Option<u64>) -> Result<QueryResult> {
         if stmt.client_id != self.client_id {
             return Err(Error::ForeignStatement);
         }
-        self.round_trip(protocol::REQ_EXECUTE, &protocol::encode_execute_payload(stmt.stmt_id))
+        let (kind, payload) = protocol::encode_execute_request(stmt.stmt_id, origin);
+        decode_query_frame(&self.round_trip(kind, &payload)?)
     }
 
     fn round_trip(&self, kind: u8, payload: &[u8]) -> Result<protocol::Frame> {

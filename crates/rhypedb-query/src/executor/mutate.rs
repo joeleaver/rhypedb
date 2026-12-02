@@ -17,6 +17,10 @@
 //! version the write is based on, atomically with it, and re-decided on every
 //! retry. A denied object is `PermissionDenied` with nothing written for it.
 //!
+//! Update and delete stamp the statement's write origin (`ExecContext::origin`)
+//! on the change events they produce, as the engine's `*_with_origin` verbs
+//! do; link and unlink produce no change events, so they take none.
+//!
 //! The guarantee is per object, not per statement: a multi-object write is a
 //! sequence of independent per-object transactions, each atomic with its own
 //! re-check. (The rules' early check refuses a statement before any row is
@@ -147,18 +151,19 @@ fn settle(
 pub(super) fn update_one(
     db: &Database,
     (guard, gate): (&WriteGuard<'_>, Option<&WriteGate<'_>>),
+    origin: Option<u64>,
     type_name: &str,
     id: u64,
     fields: &FieldMap,
 ) -> QueryResult<Option<Object>> {
     if *guard == WriteGuard::Point && gate.is_none() {
-        return Ok(Some(db.update(type_name, id, fields.clone())?));
+        return Ok(Some(db.update_with_origin(type_name, id, fields.clone(), origin)?));
     }
     let out = db.update_if(
         type_name,
         id,
         fields,
-        None,
+        origin,
         &engine_guard(predicates(guard), gate),
     )?;
     settle(guard, gate, (type_name, id), out.is_some(), true)?;
@@ -169,14 +174,15 @@ pub(super) fn update_one(
 pub(super) fn delete_one(
     db: &Database,
     (guard, gate): (&WriteGuard<'_>, Option<&WriteGate<'_>>),
+    origin: Option<u64>,
     type_name: &str,
     id: u64,
 ) -> QueryResult<bool> {
     if *guard == WriteGuard::Point && gate.is_none() {
-        db.delete(type_name, id)?;
+        db.delete_with_origin(type_name, id, origin)?;
         return Ok(true);
     }
-    let deleted = db.delete_if(type_name, id, None, &engine_guard(predicates(guard), gate))?;
+    let deleted = db.delete_if(type_name, id, origin, &engine_guard(predicates(guard), gate))?;
     settle(guard, gate, (type_name, id), deleted, true)?;
     Ok(deleted)
 }

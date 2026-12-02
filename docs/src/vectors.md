@@ -42,7 +42,11 @@ Now you only supply the text — the server fills in the vector on create and re
 Post.create({ body: "distributed systems are hard" })
 ```
 
-The embedding is computed asynchronously by a background worker. `GET /status` reports how many embeddings are pending, how many vectors each index holds, and whether the embedding model is currently loaded:
+The embedding is computed asynchronously by a background worker. Every write that sets the source field queues one — `create`, `create_batch`, and single- or multi-object `update`, over HTTP or TCP. An update that doesn't set the source field keeps the existing vector, since the vector depends only on the source text; writing the source field again, even with the same text, re-embeds it.
+
+Embedded users (calling `rhypedb-engine` directly) get the same behaviour by attaching their `Vectorizer` to the database once, before writing: `db.attach_vectorizer(Arc::clone(&vectorizer))`. There is no need to call `Vectorizer::enqueue` per write.
+
+`GET /status` reports how many embeddings are pending, how many vectors each index holds, and whether the embedding model is currently loaded:
 
 ```json
 {
