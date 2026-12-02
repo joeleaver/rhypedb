@@ -37,9 +37,13 @@ const CRC_PREFIX: &str = "crc32 ";
 const TAIL_BYTES: u64 = 4096;
 
 /// What identifies one particular file behind a name: its length, its
-/// modification time, and a CRC32 of its last [`TAIL_BYTES`]. A file written
-/// later under the same name (an older release reuses the next free number)
-/// differs in its modification time at least.
+/// modification time, and a CRC32 of its last [`TAIL_BYTES`]. This is a
+/// heuristic, not a content hash. A file written later under the same name
+/// (an older release reuses the next free number) normally differs in its
+/// modification time. On a filesystem with coarse (1 to 2 second) timestamps,
+/// a reused name with the same length and tail within one tick would be taken
+/// for the original; that is unlikely, since names are reused only after the
+/// directory has been emptied of higher numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     len: u64,

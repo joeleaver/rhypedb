@@ -182,7 +182,10 @@ the next opportunity, and at the next open.
 
 On open, rhypedb compares the token the manifest was written under with the one
 `LOCK` carries. Every open by a release with the manifest carries that token
-forward; any other opener (an older release, a restore) breaks it.
+forward. An opener that does not (an older release, or a copy of the directory
+made without `LOCK`) breaks it, and the next open treats the manifest as possibly
+stale. A restore made with this release's `rhypedb restore` is safe: it removes
+`sst/MANIFEST` and carries the token forward, so nothing is left to mismatch.
 
 - **No manifest** (a directory from a release before it): every `*.sst` is live,
   as before, and a manifest is written. Existing data opens unchanged.
@@ -195,8 +198,8 @@ forward; any other opener (an older release, a restore) breaks it.
   manifest does not list as obsolete is kept and loaded, including ones it has
   never heard of, and a listed SST that is gone is assumed to have been compacted
   away. An obsolete SST is still deleted, provided it is still the very file that
-  was listed (same length, tail bytes and modification time): an older release
-  may have reused its name for new data.
+  was listed (same length, modification time and CRC of its last 4 KiB): an older
+  release may have reused its name for new data. See the limits below.
 
 Each decision other than a routine delete is logged to stderr, with lines
 starting `rhypedb: the SST manifest in …`.
@@ -215,6 +218,26 @@ and `sst/MANIFEST` (`obsolete` lines) show any that remain.
 
 **Copying a data directory.** Copy it whole, with `LOCK`, preserving modification
 times (`cp -a`, `rsync -a`), or use [backups](backup-recovery.md).
+
+**Limits of the fingerprint.** It relies on a file's length, modification time and
+tail CRC; it is not a content hash. Two consequences, both outside the supported
+paths:
+
+- A copy that drops `LOCK` and does not preserve modification times can make a
+  superseded file look different from the one listed, so it would be kept and
+  loaded again. That is an unsupported way to copy a data directory.
+- On a filesystem with coarse timestamps (1 to 2 seconds), a file that reuses a
+  superseded file's name with the same length and tail bytes, within one timestamp
+  tick of it, could in theory be mistaken for the superseded file and deleted.
+  This is unlikely: an older release reuses a name only after the directory has
+  been emptied of higher numbers, which takes a restart.
+
+**Restoring with an older rhypedb.** A v0.2.x `restore` ignores errors when it
+clears `sst/` and does not touch `LOCK`. After restoring with an old binary or
+CLI, before starting the new binary make sure `sst/` holds only the restored
+files and no `sst/MANIFEST` remains (or, with the server stopped, delete `LOCK`).
+Otherwise a leftover `MANIFEST` whose token still matches `LOCK` would make the
+new binary treat the restored SSTs as unlisted and delete them.
 
 **Recovery.** Open fails, with a message naming the files, in two cases:
 

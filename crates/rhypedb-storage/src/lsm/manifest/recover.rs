@@ -113,7 +113,8 @@ pub(in crate::lsm) fn open_live_set(
 
     // Listed superseded. When current, the name alone is certain: this
     // version never reuses one. When stale, an older release may have reused
-    // it, so the file must still be the very one that was listed.
+    // it, so the file must still look like the one that was listed (length,
+    // modification time and tail CRC: a heuristic, see `Fingerprint`).
     let mut superseded: Vec<PathBuf> = Vec::new();
     let mut unlisted: Vec<(String, PathBuf)> = Vec::new();
     for (name, listed) in &manifest.obsolete {

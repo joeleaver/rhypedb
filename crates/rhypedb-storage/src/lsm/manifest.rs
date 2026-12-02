@@ -50,12 +50,17 @@
 //! fingerprint it was listed with: an older release numbers its next SST one
 //! past the highest on disk, so after deletes it can reuse a listed name, and
 //! a file that differs (in length, tail bytes or modification time) is kept
-//! and loaded. Telling a reused name apart by modification time assumes the
-//! older release wrote it at least one filesystem timestamp tick later, which
-//! a process restart always takes. A copy of a data directory should
-//! therefore keep `LOCK` and the files' modification times (`cp -a`,
-//! `rsync -a`): without `LOCK` the copy opens stale, and a superseded file
-//! whose modification time the copy changed would then be kept and loaded. Each decision except a routine delete is logged to stderr.
+//! and loaded. The fingerprint relies on length, modification time and a tail
+//! CRC; it is not a content hash. A copy of a data directory should keep
+//! `LOCK` and the files' modification times (`cp -a`, `rsync -a`): a copy
+//! that drops `LOCK` and does not preserve modification times can let a
+//! superseded file load again (an unsupported way to copy). On a filesystem
+//! with coarse (1 to 2 second) timestamps, a reused name with the same length
+//! and tail within one tick would in theory be mistaken for the superseded
+//! file; that is unlikely, since numbering reuses names only after the
+//! directory has been emptied.
+//!
+//! Each decision except a routine delete is logged to stderr.
 //! `open` then writes a fresh manifest of the result (starting a new token
 //! chain when the old one was broken) before deleting anything.
 //!
