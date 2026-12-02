@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::pause::PausePoint;
 use super::*;
 use crate::key::{KeyBuilder, KeyPrefix, SEPARATOR};
 use crate::zone::{CompareOp, FieldPredicate};

@@ -1,6 +1,6 @@
 //! Test-only pause points inside the tree's flush and read paths.
 //!
-//! A unit test installs a hook on one tree ([`LsmCore::set_pause_hook`]); the
+//! A unit test installs a hook on one tree (`LsmCore::set_pause_hook`); the
 //! tree calls it at each [`PausePoint`] it reaches, and the hook may block
 //! there while the test drives another thread into the window. This is how the
 //! flush/read interleavings are tested deterministically instead of by
