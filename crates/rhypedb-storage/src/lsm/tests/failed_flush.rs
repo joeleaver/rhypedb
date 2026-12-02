@@ -64,13 +64,15 @@ fn is_disk_full(err: &Error) -> bool {
 }
 
 /// The stranded-memtable case on one tree: a flush fails after freezing the
-/// memtable, a newer value is written, and a later flush succeeds. Reads must
-/// see the newer value throughout, and the later flush must take the older
-/// memtable's rows to an SST with it.
+/// memtable, then a newer value is written once the fault clears. That write
+/// first retries the flush, which takes the frozen memtable to its own SST,
+/// so the newer value lands in an active memtable with nothing frozen behind
+/// it. A last flush puts it in a second, newer SST. Reads must see every
+/// acknowledged row during the failure, and the newer value after it.
 fn fail_then_flush_again(tree: &LsmTree) {
     put_kv(tree, b"ka", b"a1");
     put_kv(tree, b"kb", b"b1");
-    fail_at(tree, FailPoint::FlushWriteSst);
+    fail_at(tree, FailPoint::WriteSst);
     assert!(is_disk_full(&tree.flush().unwrap_err()));
     tree.set_fail_hook(None);
 
@@ -78,12 +80,18 @@ fn fail_then_flush_again(tree: &LsmTree) {
     assert_eq!(get(tree, b"ka").as_deref(), Some(&b"a1"[..]));
     assert_eq!(scan(tree), rows(&[("ka", "a1"), ("kb", "b1")]));
 
-    // A newer value for `ka`, then a flush that succeeds.
+    // A newer value for `ka`: its write retries the failed flush first, so
+    // the frozen memtable is in an SST before `a2` is applied.
     put_kv(tree, b"ka", b"a2");
+    assert!(
+        tree.levels().immutables.is_empty(),
+        "the write flushed the frozen memtable before applying"
+    );
+    assert_eq!(tree.levels().ssts.len(), 1);
     tree.flush().unwrap();
 
-    // The newer value wins on every read path; the frozen memtable's older
-    // value must not shadow it from the frozen list.
+    // The newer value, now in the newer SST, wins on every read path over
+    // the older value in the first SST.
     assert_eq!(get(tree, b"ka").as_deref(), Some(&b"a2"[..]));
     assert_eq!(get(tree, b"kb").as_deref(), Some(&b"b1"[..]));
     assert_eq!(scan(tree), rows(&[("ka", "a2"), ("kb", "b1")]));
@@ -127,7 +135,7 @@ fn try_put(tree: &LsmTree, key: &str, value: &[u8]) -> Result<u64> {
 /// failed flush is acknowledged: its rows were already in the WAL and the
 /// memtable when the flush ran.
 fn fill_until_a_flush_fails(tree: &LsmTree) -> Vec<String> {
-    fail_at(tree, FailPoint::FlushWriteSst);
+    fail_at(tree, FailPoint::WriteSst);
     let value = [7u8; 200];
     let mut acked = Vec::new();
     while tree.levels().immutables.is_empty() {
@@ -215,7 +223,7 @@ fn a_failed_wal_replacement_keeps_the_wal_whole() {
         let tree = LsmTree::open(config(dir.path())).unwrap();
         put_kv(&tree, b"ka", b"a1");
         let wal_before = std::fs::read(&wal).unwrap();
-        fail_at(&tree, FailPoint::FlushResetWal);
+        fail_at(&tree, FailPoint::ResetWal);
         assert!(is_disk_full(&tree.flush().unwrap_err()));
 
         // The SST is in place; the old WAL is untouched, and the fresh file
@@ -237,7 +245,7 @@ fn a_failed_wal_replacement_keeps_the_wal_whole() {
     drop(tree);
 
     let tree = LsmTree::open(config(dir.path())).unwrap();
-    fail_at(&tree, FailPoint::FlushResetWal);
+    fail_at(&tree, FailPoint::ResetWal);
     assert!(tree.flush().is_err());
     // The next write finishes the flush, replacing the WAL, then applies.
     tree.set_fail_hook(None);
@@ -247,6 +255,80 @@ fn a_failed_wal_replacement_keeps_the_wal_whole() {
     assert_eq!(scan(&tree), rows(&[("ka", "a1"), ("kb", "b1")]));
     let levels = tree.levels();
     assert_eq!(levels.active.len(), 1, "the WAL held only `kb`");
+}
+
+/// A flush whose WAL replacement fails at `point`, a step after the fresh WAL
+/// was written. `check_files` is given the data dir and the WAL's bytes from
+/// before the flush, and checks what the failure left on disk.
+///
+/// Every acknowledged row must read back while the flush is unfinished and
+/// after a reopen, writes must be refused while the step keeps failing, and
+/// they must resume once it succeeds.
+fn a_failed_wal_install_loses_nothing(point: FailPoint, check_files: impl Fn(&Path, &[u8])) {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal.log");
+    {
+        let tree = LsmTree::open(config(dir.path())).unwrap();
+        put_kv(&tree, b"ka", b"a1");
+        put_kv(&tree, b"kb", b"b1");
+        let wal_before = std::fs::read(&wal).unwrap();
+        fail_at(&tree, point);
+        assert!(is_disk_full(&tree.flush().unwrap_err()));
+
+        // The SST is in place and the fresh file is gone, wherever the
+        // replacement stopped.
+        assert_eq!(tree.sst_count(), 1);
+        assert!(tree.levels().immutables.is_empty());
+        assert!(!dir.path().join("wal.log.tmp").exists());
+        check_files(dir.path(), &wal_before);
+        assert_eq!(scan(&tree), rows(&[("ka", "a1"), ("kb", "b1")]));
+
+        // The flush is unfinished, so a write retries it, and is refused
+        // while that fails, appending nothing.
+        let wal_failed = std::fs::read(&wal).unwrap();
+        assert!(is_disk_full(&try_put(&tree, "kc", b"c1").unwrap_err()));
+        assert_eq!(get(&tree, b"kc"), None);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_failed);
+        assert_eq!(scan(&tree), rows(&[("ka", "a1"), ("kb", "b1")]));
+    }
+    // Closed while unfinished: every acknowledged row is still there.
+    let tree = LsmTree::open(config(dir.path())).unwrap();
+    assert_eq!(scan(&tree), rows(&[("ka", "a1"), ("kb", "b1")]));
+
+    // The same failure on a reopened tree, then the fault clears: the next
+    // write finishes the flush, replacing the WAL, then applies.
+    put_kv(&tree, b"kc", b"c1");
+    fail_at(&tree, point);
+    assert!(is_disk_full(&tree.flush().unwrap_err()));
+    assert!(is_disk_full(&try_put(&tree, "kd", b"refused").unwrap_err()));
+    tree.set_fail_hook(None);
+    try_put(&tree, "kd", b"d1").unwrap();
+    let all = rows(&[("ka", "a1"), ("kb", "b1"), ("kc", "c1"), ("kd", "d1")]);
+    assert_eq!(scan(&tree), all);
+    drop(tree);
+
+    let tree = LsmTree::open(config(dir.path())).unwrap();
+    assert_eq!(scan(&tree), all);
+    assert_eq!(tree.levels().active.len(), 1, "the WAL held only `kd`");
+}
+
+#[test]
+fn a_failed_wal_rename_keeps_the_wal_whole() {
+    a_failed_wal_install_loses_nothing(FailPoint::InstallWal, |dir, wal_before| {
+        // The rename never happened: the old WAL is untouched.
+        assert_eq!(std::fs::read(dir.join("wal.log")).unwrap(), wal_before);
+    });
+}
+
+#[test]
+fn a_failed_wal_dir_sync_after_the_rename_loses_nothing() {
+    a_failed_wal_install_loses_nothing(FailPoint::SyncWalDir, |dir, wal_before| {
+        // The rename happened: `wal.log` is the fresh, header-only file, a
+        // strict prefix of any WAL that holds records.
+        let wal_now = std::fs::read(dir.join("wal.log")).unwrap();
+        assert!(wal_now.len() < wal_before.len(), "the WAL was replaced");
+        assert!(wal_before.starts_with(&wal_now), "with a bare header");
+    });
 }
 
 /// A fresh WAL a flush wrote but never put in place is removed at open.
@@ -272,7 +354,7 @@ fn a_snapshot_after_a_failed_flush_holds_every_row() {
     {
         let tree = LsmTree::open(config(dir.path())).unwrap();
         put_kv(&tree, b"ka", b"a1");
-        fail_at(&tree, FailPoint::FlushWriteSst);
+        fail_at(&tree, FailPoint::WriteSst);
         assert!(tree.flush().is_err());
         tree.set_fail_hook(None);
         put_kv(&tree, b"kb", b"b1");

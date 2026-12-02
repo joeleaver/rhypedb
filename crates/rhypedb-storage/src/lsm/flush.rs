@@ -184,7 +184,7 @@ impl LsmCore {
     /// Write `frozen`, a memtable on the frozen list, to a new SST and swap
     /// that SST in for it. On failure `frozen` stays on the frozen list.
     fn flush_frozen(&self, frozen: &Arc<MemTable>) -> Result<()> {
-        self.fail_point(FailPoint::FlushWriteSst)?;
+        self.fail_point(FailPoint::WriteSst)?;
         if self.in_memory {
             return self.flush_frozen_to_memory(frozen);
         }
@@ -270,19 +270,23 @@ impl LsmCore {
         // about to be replaced. A crash here leaves SSTs + full WAL =
         // idempotent double-replay (the data-loss bug this ordering was fixed
         // to prevent).
-        crash_inject::hit(Site::FlushBeforeWalTruncate);
+        crash_inject::hit(Site::FlushBeforeWalReplace);
         let fresh = FreshWal::prepare(&wal_path)?;
-        if let Err(e) = self.fail_point(FailPoint::FlushResetWal) {
+        if let Err(e) = self.fail_point(FailPoint::ResetWal) {
             fresh.discard();
             return Err(e);
         }
         // Once the rename succeeds, `wal.log` names the fresh file: appends
         // must move to it at once, even if making the rename durable fails.
-        *wal.lock() = fresh.install()?;
+        *wal.lock() = fresh.install_with(|from, to| {
+            self.fail_point(FailPoint::InstallWal)?;
+            Ok(std::fs::rename(from, to)?)
+        })?;
+        self.fail_point(FailPoint::SyncWalDir)?;
         FreshWal::sync_dir(&wal_path)?;
         // CRASH BOUNDARY: WAL replaced by a fresh header; flushed data lives
         // only in the SSTs now.
-        crash_inject::hit(Site::FlushAfterWalTruncate);
+        crash_inject::hit(Site::FlushAfterWalReplace);
         Ok(())
     }
 }

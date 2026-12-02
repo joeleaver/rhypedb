@@ -69,9 +69,17 @@ impl FreshWal {
     /// making the rename durable then fails (see [`Self::sync_dir`]): appends
     /// to the old handle would reach a file no name refers to.
     pub fn install(self) -> Result<Wal> {
-        if let Err(e) = std::fs::rename(&self.tmp, &self.path) {
+        self.install_with(|from, to| Ok(std::fs::rename(from, to)?))
+    }
+
+    /// [`Self::install`], with `rename` moving the fresh file (its first
+    /// argument) over the live WAL (its second). A flush passes a rename that
+    /// a test can make fail, as a real rename can, to check what a failed
+    /// rename leaves behind.
+    pub fn install_with(self, rename: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<Wal> {
+        if let Err(e) = rename(&self.tmp, &self.path) {
             remove_tmp(&self.tmp);
-            return Err(e.into());
+            return Err(e);
         }
         Ok(Wal {
             path: self.path,

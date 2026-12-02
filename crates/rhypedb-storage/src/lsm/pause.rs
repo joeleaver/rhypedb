@@ -35,10 +35,15 @@ pub(crate) enum PausePoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailPoint {
     /// Writing a frozen memtable's SST, before anything is written.
-    FlushWriteSst,
+    WriteSst,
     /// Replacing the WAL with a fresh one, once its rows are all in SSTs:
     /// after the fresh file is written, before it takes the WAL's place.
-    FlushResetWal,
+    ResetWal,
+    /// Renaming the fresh WAL over the live one: the rename itself fails.
+    InstallWal,
+    /// Making the fresh WAL's rename durable by syncing its directory, after
+    /// the rename has succeeded.
+    SyncWalDir,
 }
 
 /// What a test installs: called with every [`PausePoint`] the tree reaches.
