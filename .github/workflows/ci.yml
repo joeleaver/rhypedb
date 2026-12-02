@@ -84,7 +84,8 @@ jobs:
         run: cargo test -p rhypedb-storage -p rhypedb-engine --no-default-features --no-fail-fast
       - name: Test onnx-dynamic with no ONNX Runtime (GH #70)
         # The platform's library name and loader differ; see the linux job.
-        timeout-minutes: 20
+        # The first run builds fastembed's stack from a cold cache.
+        timeout-minutes: 30
         shell: bash
         run: |
           cargo test -p rhypedb-embed --no-default-features --features onnx-dynamic --lib ort_runtime

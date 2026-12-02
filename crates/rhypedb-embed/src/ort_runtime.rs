@@ -47,10 +47,10 @@ const DEFAULT_LIBRARY: &str = "libonnxruntime.dylib";
 #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
 const DEFAULT_LIBRARY: &str = "libonnxruntime.so";
 
-/// The validated library whose API table was given to `ort::set_api`. Set
-/// once and never dropped, because ort calls into it for the rest of the
-/// process.
-static INSTALLED: OnceLock<libloading::Library> = OnceLock::new();
+/// The validated library whose API table was given to `ort::set_api`, and
+/// the path it was loaded from. Set once and never dropped, because ort calls
+/// into the library for the rest of the process.
+static INSTALLED: OnceLock<(libloading::Library, PathBuf)> = OnceLock::new();
 
 /// Whether ort has the runtime: set after both steps succeed. Held as a lock
 /// so concurrent first loads check and install once, in order.
@@ -66,8 +66,8 @@ pub(crate) fn ensure_loaded() -> EmbedResult<()> {
         return Ok(());
     }
 
-    let path = resolve_library_path().map_err(EmbedError::Unavailable)?;
     if INSTALLED.get().is_none() {
+        let path = resolve_library_path().map_err(EmbedError::Unavailable)?;
         let (library, api) = open_and_validate(&path).map_err(EmbedError::Unavailable)?;
         // SAFETY: `api` is the non-null table `GetApi(ORT_API_VERSION)`
         // returned, from a runtime whose minor version is at least that API
@@ -76,15 +76,19 @@ pub(crate) fn ensure_loaded() -> EmbedResult<()> {
         let table = unsafe { (*api).clone() };
         // Store the library before ort can see the table, so the table never
         // outlives it. `set` cannot fail: `READY` serializes this block.
-        let _ = INSTALLED.set(library);
+        let _ = INSTALLED.set((library, path));
         // `false` means an API was installed before ours (by another user of
         // ort in this process). Ort then already has a working table.
         let _ = ort::set_api(table);
     }
+    // Always the path whose API table was installed, even on a retry after
+    // `init_from` failed and `ORT_DYLIB_PATH` has changed since: the table
+    // and the library ort looks symbols up in must be the same runtime.
+    let (_, path) = INSTALLED.get().expect("installed above");
 
     // The builder is only for configuring ort's environment, which fastembed
     // does itself; recording the library is the part we need.
-    let _builder = ort::init_from(&path).map_err(|e| {
+    let _builder = ort::init_from(path).map_err(|e| {
         EmbedError::Unavailable(format!(
             "ONNX Runtime at `{}` passed its checks but ort could not load it: {e}",
             path.display()
