@@ -13,9 +13,12 @@
 //! 3. **Read** whatever state it needs (on a query connection).
 //!
 //! Every commit at or below `h` is already reflected in those reads, so the
-//! consumer skips events whose `version` is `<= h`. Every commit above `h`
-//! reaches the subscription as an event, or else a `SubLagged` tells it to
-//! re-read.
+//! consumer skips events whose `version` is `<= h`. Every change the feed
+//! reports that commits above `h` reaches the subscription as an event, or
+//! else a `SubLagged` tells it to re-read. (The head also moves past commits
+//! that publish no event, such as background derived writes.) Events from
+//! concurrent commits can arrive out of version order, so a consumer orders
+//! by `version` per object rather than by arrival.
 //!
 //! What the server guarantees:
 //!

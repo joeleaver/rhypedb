@@ -3,8 +3,10 @@
 //! The head version is the database's latest committed version: the number
 //! every change event carries as `version`. A consumer subscribes, reads the
 //! head `h`, then reads state; every commit `<= h` is in those reads, so it
-//! skips events whose `version <= h`, and every commit above `h` arrives as an
-//! event (or a lag notice says to re-read).
+//! skips events whose `version <= h`. Every change the feed reports that
+//! commits above `h` arrives as an event (or a lag notice says to re-read).
+//! Events from concurrent commits can arrive out of version order, so order
+//! by `version` per object, not by arrival.
 //!
 //! ```text
 //! HeadVersion request (0x0B)  empty payload

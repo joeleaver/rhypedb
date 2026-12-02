@@ -80,9 +80,11 @@ fn the_head_survives_a_reopen() {
     assert!(db.head_version() >= head, "a reopened database's head never goes back");
 }
 
-/// Writers commit on several threads while a reader repeatedly reads the head
-/// and then scans. Every create whose event version is `<= h` must be in the
-/// scan that followed the head read of `h`, and the head must never go back.
+/// Writers commit on several threads while a reader repeatedly reads the head,
+/// then scans the type and probes the `@unique` index for every name a writer
+/// will create. Every create whose event version is `<= h` must be found by
+/// both reads that followed the head read of `h` (the object rows and the
+/// index rows commit together), and the head must never go back.
 #[test]
 fn a_read_after_a_head_read_observes_every_commit_up_to_it() {
     const WRITERS: usize = 4;
@@ -107,7 +109,13 @@ fn a_read_after_a_head_read_observes_every_commit_up_to_it() {
                 assert!(head >= last, "head went back: {last} -> {head}");
                 last = head;
                 let ids: HashSet<u64> = db.scan_type("Item").unwrap().iter().map(|o| o.id).collect();
-                samples.push((head, ids));
+                let by_unique: HashSet<u64> = (0..WRITERS)
+                    .flat_map(|w| (0..PER_WRITER).map(move |i| format!("w{w}-{i}")))
+                    .filter_map(|name| {
+                        db.find_by_unique("Item", "name", &Value::String(name)).unwrap().map(|o| o.id)
+                    })
+                    .collect();
+                samples.push((head, ids, by_unique));
                 if finished {
                     return samples;
                 }
@@ -136,17 +144,22 @@ fn a_read_after_a_head_read_observes_every_commit_up_to_it() {
     assert_eq!(creates.len(), WRITERS * PER_WRITER, "one event per create");
 
     // The reader's last sample started after every writer returned.
-    let (final_head, final_ids) = samples.last().unwrap();
+    let (final_head, final_ids, final_unique) = samples.last().unwrap();
     assert!(creates.iter().all(|(v, _)| v <= final_head), "every returned create is <= the head");
     assert_eq!(final_ids.len(), WRITERS * PER_WRITER);
+    assert_eq!(final_unique, final_ids, "the unique index finds exactly the scanned objects");
 
     let mut checked = 0usize;
-    for (head, ids) in &samples {
+    for (head, ids, by_unique) in &samples {
         for (version, id) in &creates {
             if version <= head {
                 assert!(
                     ids.contains(id),
                     "create of {id} at version {version} is <= head {head} but the scan after it missed it"
+                );
+                assert!(
+                    by_unique.contains(id),
+                    "create of {id} at version {version} is <= head {head} but the unique lookup after it missed it"
                 );
                 checked += 1;
             }

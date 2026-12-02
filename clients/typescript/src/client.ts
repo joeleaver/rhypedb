@@ -160,7 +160,8 @@ export class AsyncClient {
    * The database's latest committed version (the "head"): the number every
    * change event carries as `version`. Subscribe first, then read the head
    * `h`, then read state: those reads reflect every commit `<= h`, so apply
-   * only the events whose `version > h`.
+   * only the events whose `version > h`. Events from concurrent commits can
+   * arrive out of version order: keep the highest `version` applied per object.
    *
    * The server guarantees that a write whose reply has arrived is at or below
    * any head read sent afterwards, that the head never goes back, and that a

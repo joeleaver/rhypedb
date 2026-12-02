@@ -47,9 +47,11 @@ impl Client {
     /// any head read sent afterwards, that the head never goes back, and that a
     /// query sent after a head read of `h` observes every commit `<= h` (the
     /// full-text index and vector embeddings, derived after a commit becomes
-    /// visible, can briefly trail a commit that was still in flight). Every commit
-    /// above `h` reaches a subscription acked before the head read, unless a
-    /// `Lagged` notice says events were dropped.
+    /// visible, can briefly trail a commit that was still in flight). Every change
+    /// the feed reports that commits above `h` reaches a subscription acked
+    /// before the head read, unless a `Lagged` notice says events were dropped.
+    /// Events from concurrent commits can arrive out of version order: keep the
+    /// highest `version` applied per object rather than trusting arrival order.
     ///
     /// The request is the `HeadVersion` frame (`0x0B`); a server that predates it
     /// answers with an "unknown request type" [`Error::Server`](crate::Error::Server).

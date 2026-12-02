@@ -382,9 +382,16 @@ It lets a consumer line the change feed up with its own reads:
 2. **Read the head**, `h`.
 3. **Read** the state it needs.
 4. **Apply only events with `version > h`.** Every commit at or below `h` is
-   already in the reads of step 3; every commit above it reaches the
-   subscription as an `Event`, unless a `SubLagged` says events were dropped
-   (then re-read).
+   already in the reads of step 3. Every change the feed reports that commits
+   above `h` reaches the subscription as an `Event`, unless a `SubLagged` says
+   events were dropped (then re-read). The head can also move past commits
+   that publish no event (background derived writes such as embeddings), so
+   a gap in the versions you see is normal.
+
+Events from concurrent commits can arrive **out of version order**: each
+commit publishes after it releases the commit lock. Order by `version`, not
+by arrival: keep the highest version applied per object and ignore an event
+whose `version` is at or below it.
 
 The server guarantees, across connections and across TCP and HTTP:
 
