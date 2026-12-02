@@ -234,7 +234,18 @@ impl LsmTree {
 
         // The live SSTs, per the manifest (see [`manifest`]); superseded files
         // left by an interrupted or refused delete are removed, never loaded.
-        let live = manifest::open_live_set(&config.data_dir.join("sst"))?;
+        let live = manifest::open_live_set(
+            &config.data_dir.join("sst"),
+            dir_guard.continuity(),
+            dir_guard.owner_id(),
+        )?;
+        // The manifest now carries `live.stamp`; when that starts a new chain,
+        // the lock carries it too, so the next open of this version trusts
+        // the manifest. (A crash between the two writes only makes that open
+        // treat it as possibly stale, which keeps every unlisted file.)
+        if dir_guard.continuity() != Some(live.stamp) {
+            dir_guard.set_continuity(live.stamp)?;
+        }
         let mut max_version = live.max_version;
 
         // Replay WAL into a memtable, tracking max version.
@@ -291,7 +302,7 @@ impl LsmTree {
             txn_manager,
             flush_lock: parking_lot::RwLock::new(()),
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
-            manifest: parking_lot::Mutex::new(ManifestState::with_obsolete(live.obsolete)),
+            manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
             compaction_mutex: parking_lot::Mutex::new(()),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
@@ -350,7 +361,7 @@ impl LsmTree {
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
-            manifest: parking_lot::Mutex::new(ManifestState::default()),
+            manifest: parking_lot::Mutex::new(ManifestState::new(Vec::new(), 0)),
             compaction_mutex: parking_lot::Mutex::new(()),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),

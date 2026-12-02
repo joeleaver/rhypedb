@@ -3,17 +3,6 @@
 
 use super::*;
 
-/// The `.sst` files in `dir/sst`, sorted.
-fn sst_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("sst"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
-        .collect();
-    files.sort();
-    files
-}
-
 /// A key written, then deleted, each flushed to its own SST, so a bottommost
 /// merge of the two drops the tombstone along with the value. Returns the
 /// tree and the SST holding the (since deleted) value.
@@ -152,57 +141,125 @@ fn a_directory_without_a_manifest_opens_and_gains_one() {
     assert_eq!(tree.get(&txn, b"a").unwrap().as_deref(), Some(&b"2"[..]));
 }
 
-/// The manifest is trusted only when it is intact and every file it names is
-/// there; otherwise open refuses rather than guessing.
+/// The manifest is trusted only when it is intact, and — while only this
+/// version has opened the directory — every file it names live must be there;
+/// otherwise open refuses rather than guessing, on every attempt, until the
+/// operator takes the documented way out.
 #[test]
 fn a_damaged_manifest_or_a_missing_live_sst_fails_open() {
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     put_kv(&tree, b"a", b"1");
     tree.flush().unwrap();
+    put_kv(&tree, b"b", b"2");
+    tree.flush().unwrap();
     drop(tree);
     let manifest = dir.path().join("sst").join("MANIFEST");
     let good = std::fs::read_to_string(&manifest).unwrap();
 
-    std::fs::write(&manifest, good.replace("00000001.sst", "00000002.sst")).unwrap();
-    assert!(matches!(
-        LsmTree::open(test_config(dir.path())),
-        Err(Error::SstCorrupted(_))
-    ));
+    std::fs::write(&manifest, good.replace("00000001.sst", "00000003.sst")).unwrap();
+    let err = expect_open_error(dir.path());
+    assert!(
+        err.contains("damaged") && err.contains("operations guide"),
+        "{err}"
+    );
 
-    std::fs::remove_file(sst_files(dir.path()).pop().unwrap()).unwrap();
     std::fs::write(&manifest, &good).unwrap();
-    assert!(matches!(
-        LsmTree::open(test_config(dir.path())),
-        Err(Error::SstCorrupted(_))
-    ));
+    std::fs::remove_file(sst_files(dir.path()).remove(0)).unwrap();
+    // A failed open stamps the lock too; it must not make the next attempt
+    // lose track of whose manifest this is.
+    for _ in 0..2 {
+        let err = expect_open_error(dir.path());
+        assert!(
+            err.contains("00000001.sst") && err.contains("LOCK"),
+            "{err}"
+        );
+    }
+
+    // The documented way to accept the loss: delete LOCK while nothing runs.
+    std::fs::remove_file(dir.path().join("LOCK")).unwrap();
+    let tree = LsmTree::open(test_config(dir.path())).unwrap();
+    let txn = tree.begin_txn();
+    assert_eq!(tree.get(&txn, b"a").unwrap(), None);
+    assert_eq!(tree.get(&txn, b"b").unwrap().as_deref(), Some(&b"2"[..]));
 }
 
-/// The manifest keeps its names in the order given (not by id: a merged SST
-/// has a higher id than SSTs flushed while it was merged, yet is older), and
-/// rejects a changed or malformed file.
+fn expect_open_error(dir: &Path) -> String {
+    match LsmTree::open(test_config(dir)) {
+        Err(Error::SstCorrupted(msg)) => msg,
+        Err(other) => panic!("expected SstCorrupted, got {other:?}"),
+        Ok(_) => panic!("open should have failed"),
+    }
+}
+
+/// The manifest keeps its live names in the order given (not by id: a merged
+/// SST has a higher id than SSTs flushed while it was merged, yet is older),
+/// its stamp and its obsolete list, and rejects a changed or malformed file.
 #[test]
-fn the_manifest_round_trips_names_in_order() {
+fn the_manifest_round_trips() {
+    use crate::lsm::manifest::{Fingerprint, Manifest, write};
     let dir = tempfile::tempdir().unwrap();
-    let names = vec!["00000007.sst".to_string(), "00000003.sst".to_string()];
-    crate::lsm::manifest::write(dir.path(), &names).unwrap();
+    let file = dir.path().join("00000002.sst");
+    std::fs::write(&file, b"superseded").unwrap();
+    let manifest = Manifest {
+        stamp: Some(0x1234_5678_9abc_def0_1234_5678_9abc_def0),
+        live: vec!["00000007.sst".to_string(), "00000003.sst".to_string()],
+        obsolete: vec![(
+            "00000002.sst".to_string(),
+            Fingerprint::of(&file).unwrap().unwrap(),
+        )],
+    };
+    write(dir.path(), &manifest).unwrap();
     let text = std::fs::read_to_string(dir.path().join("MANIFEST")).unwrap();
-    assert_eq!(crate::lsm::manifest::parse(&text).unwrap(), names);
-    assert!(crate::lsm::manifest::parse(&text.replace("00000007", "00000008")).is_err());
-    assert!(crate::lsm::manifest::parse("rhypedb sst manifest 1\n../evil\n").is_err());
+    assert_eq!(Manifest::parse(&text).unwrap(), manifest);
+
+    let snapshot = Manifest {
+        stamp: None,
+        ..manifest.clone()
+    };
+    write(dir.path(), &snapshot).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("MANIFEST")).unwrap();
+    assert_eq!(Manifest::parse(&text).unwrap(), snapshot);
+
+    assert!(Manifest::parse(&text.replace("00000007", "00000008")).is_err());
+    let unsigned = |body: &str| format!("{body}crc32 {:08x}\n", crc32fast::hash(body.as_bytes()));
+    let header = "rhypedb sst manifest 1\nstamp none\n";
+    assert!(Manifest::parse(&unsigned(header)).is_ok());
+    for bad in [
+        format!("{header}live ../evil\n"),
+        format!("{header}live 00000001.sst\nlive 00000001.sst\n"),
+        format!("{header}obsolete 00000001.sst 1 2\n"),
+        format!("{header}removed 00000001.sst\n"),
+        "rhypedb sst manifest 1\nlive 00000001.sst\n".to_string(),
+    ] {
+        assert!(Manifest::parse(&unsigned(&bad)).is_err(), "{bad}");
+    }
 }
 
-/// A snapshot carries its own manifest, naming exactly the SSTs it copied.
+/// A snapshot carries its own manifest, naming exactly the SSTs it copied,
+/// and opens to the snapshotted rows.
 #[test]
 fn a_snapshot_has_a_manifest_of_its_ssts() {
+    use crate::lsm::manifest::Manifest;
     let dir = tempfile::tempdir().unwrap();
     let snap = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     put_kv(&tree, b"a", b"1");
+    tree.flush().unwrap();
+    put_kv(&tree, b"b", b"2");
     let copied = tree.snapshot_to(snap.path()).unwrap();
+    put_kv(&tree, b"c", b"after the snapshot");
     let text = std::fs::read_to_string(snap.path().join("sst").join("MANIFEST")).unwrap();
-    assert_eq!(
-        crate::lsm::manifest::parse(&text).unwrap(),
-        copied.sst_names
-    );
+    let manifest = Manifest::parse(&text).unwrap();
+    assert_eq!(manifest.live, copied.sst_names);
+    assert_eq!(manifest.stamp, None);
+    assert!(manifest.obsolete.is_empty());
+    drop(tree);
+
+    let opened = LsmTree::open(test_config(snap.path())).unwrap();
+    let txn = opened.begin_txn();
+    assert_eq!(opened.get(&txn, b"a").unwrap().as_deref(), Some(&b"1"[..]));
+    assert_eq!(opened.get(&txn, b"b").unwrap().as_deref(), Some(&b"2"[..]));
+    assert_eq!(opened.get(&txn, b"c").unwrap(), None);
+    assert_eq!(opened.sst_count(), copied.sst_names.len());
 }

@@ -359,7 +359,15 @@ impl LsmCore {
         }
 
         // The snapshot's own manifest: exactly these SSTs, in this order.
-        super::manifest::write(&dst_sst, &sst_names)?;
+        // No process owns the snapshot, so it carries no continuity stamp:
+        // opening it treats the manifest as possibly stale, which keeps every
+        // SST in the directory (the snapshot holds only these).
+        let snapshot_manifest = super::manifest::Manifest {
+            stamp: None,
+            live: sst_names.clone(),
+            obsolete: Vec::new(),
+        };
+        super::manifest::write(&dst_sst, &snapshot_manifest)?;
 
         // CRASH BOUNDARY: every SST and the manifest are in `dst`; `wal.log`
         // not copied yet.

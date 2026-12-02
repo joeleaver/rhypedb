@@ -341,8 +341,9 @@ pub(super) fn pick_tiered_run(sizes: &[u64], min_merge: usize) -> Option<std::op
 /// Streaming k-way merge of SSTs' entries in internal-key order, holding one
 /// block per input. An internal key present in more than one input (left by a
 /// compaction that crashed before unlinking its inputs) is yielded once — its
-/// copies are identical.
-struct KWayMerge<'a> {
+/// copies are identical. (Visible to `lsm::tests`, whose model of a release
+/// before the SST manifest compacts with it.)
+pub(super) struct KWayMerge<'a> {
     cursors: Vec<crate::sst::SstEntryCursor<'a>>,
     /// Each cursor's current entry's value; its key lives in `heap`.
     heads: Vec<Option<Bytes>>,
@@ -351,7 +352,7 @@ struct KWayMerge<'a> {
 }
 
 impl<'a> KWayMerge<'a> {
-    fn new(inputs: &'a [Arc<SstReader>]) -> Result<Self> {
+    pub(super) fn new(inputs: &'a [Arc<SstReader>]) -> Result<Self> {
         let mut m = Self {
             // Each input is walked once, front to back: hand its pages back as
             // the merge moves past them instead of mapping the whole file in.
@@ -375,7 +376,7 @@ impl<'a> KWayMerge<'a> {
         Ok(())
     }
 
-    fn next_entry(&mut self) -> Result<Option<(Bytes, Option<Bytes>)>> {
+    pub(super) fn next_entry(&mut self) -> Result<Option<(Bytes, Option<Bytes>)>> {
         while let Some(std::cmp::Reverse((key, i))) = self.heap.pop() {
             let value = self.heads[i].take();
             self.advance(i)?;
@@ -410,7 +411,7 @@ impl<'a> KWayMerge<'a> {
 /// prefixes of the current one, in practice one — instead of only the
 /// previous key, which would re-emit K's older versions as if new (and
 /// resurrect a deleted value once its tombstone is dropped).
-struct VersionGc {
+pub(super) struct VersionGc {
     min_snapshot: u64,
     bottommost: bool,
     open: Vec<OpenKey>,
@@ -423,7 +424,7 @@ struct OpenKey {
 }
 
 impl VersionGc {
-    fn new(min_snapshot: u64, bottommost: bool) -> Self {
+    pub(super) fn new(min_snapshot: u64, bottommost: bool) -> Self {
         Self {
             min_snapshot,
             bottommost,
@@ -433,7 +434,7 @@ impl VersionGc {
     }
 
     /// Whether to write `internal_key` (`is_tombstone`: its value is a delete).
-    fn keep(&mut self, internal_key: &[u8], is_tombstone: bool) -> bool {
+    pub(super) fn keep(&mut self, internal_key: &[u8], is_tombstone: bool) -> bool {
         if internal_key.len() < 8 {
             return false;
         }

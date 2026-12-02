@@ -8,6 +8,7 @@ mod concurrency;
 mod keys_and_snapshots;
 mod manifest;
 mod recovery;
+mod rollback;
 mod visibility;
 
 use bytes::Bytes;
@@ -44,4 +45,15 @@ fn del_k(tree: &LsmTree, k: &[u8]) {
     let mut txn = tree.begin_txn();
     tree.delete(&mut txn, k).unwrap();
     tree.commit(&mut txn).unwrap();
+}
+
+/// The `.sst` files in `dir/sst`, sorted.
+fn sst_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("sst"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+        .collect();
+    files.sort();
+    files
 }

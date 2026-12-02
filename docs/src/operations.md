@@ -152,11 +152,11 @@ A data directory is self-contained. After running, `/var/lib/rhypedb` contains:
 
 | Entry | What it is |
 | --- | --- |
-| `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which names the live ones. On open, any `*.sst` it does not name (one a compaction superseded) is deleted; a directory without a `MANIFEST` (written by an older version) takes every `*.sst` as live and gains one. |
+| `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which records the live ones and the ones a compaction superseded (see [SST manifest](#sst-manifest)). |
 | `wal.log` | Write-ahead log for durability between flushes. |
 | `schema.rhype` | The schema (written here by `restore`/`import`; the server otherwise reads `--schema`). |
 | `hnsw_<field>.bin` | Persisted HNSW vector index, one per indexed `Vector` field. Rebuilt from the raw vectors if missing or stale. |
-| `LOCK` | The single-writer advisory lock (see below). |
+| `LOCK` | The single-writer advisory lock (see below). It also carries the token that tells the SST manifest whether anything else has opened the directory since it was written. |
 
 ### One writer per data directory
 
@@ -169,6 +169,65 @@ data directory is locked: /var/lib/rhypedb/LOCK is locked (held by pid 1234 on h
 ```
 
 This is a same-host guard. It does **not** make it safe to point two machines at the same shared/network-mounted directory — never do that. (On a network filesystem the lock may not engage at all; in that case rhypedb still detects a second opener at the next write and halts loudly rather than corrupting data, but the supported model is one host, one local data directory.)
+
+### SST manifest
+
+`sst/MANIFEST` lists the live SSTs in read order and, as *obsolete*, every SST a
+flush or compaction superseded whose delete has not been seen to succeed (a
+compaction's inputs can outlive it on disk: a platform may refuse to delete a file
+a reader still has mapped, or the process may stop between the swap and the
+deletes). An obsolete SST is never loaded again: after a compaction that dropped
+a delete marker, loading it would bring the deleted rows back. It is deleted at
+the next opportunity, and at the next open.
+
+On open, rhypedb compares the token the manifest was written under with the one
+`LOCK` carries. Every open by a release with the manifest carries that token
+forward; any other opener (an older release, a restore) breaks it.
+
+- **No manifest** (a directory from a release before it): every `*.sst` is live,
+  as before, and a manifest is written. Existing data opens unchanged.
+- **Tokens match** (only this release has opened the directory since): exactly the
+  listed SSTs are loaded. An unlisted `*.sst` is this release's own unfinished
+  output (its rows are still in the WAL, or in the SSTs it was merging) and is
+  deleted. A listed SST that is missing was lost outside rhypedb, and open fails
+  rather than drop its rows (see below).
+- **Tokens differ** (something else may have changed the directory): every SST the
+  manifest does not list as obsolete is kept and loaded, including ones it has
+  never heard of, and a listed SST that is gone is assumed to have been compacted
+  away. An obsolete SST is still deleted, provided it is still the very file that
+  was listed (same length, tail bytes and modification time): an older release
+  may have reused its name for new data.
+
+Each decision other than a routine delete is logged to stderr, with lines
+starting `rhypedb: the SST manifest in …`.
+
+**Rolling back and forward.** You can roll back to a release from before the
+manifest and forward again, any number of times, without manual steps. The older
+release ignores `MANIFEST` and loads every `*.sst`; it never deletes the manifest.
+On the next open by a newer release the tokens differ, so everything the older
+release wrote is kept, everything it compacted away is accepted as gone, and SSTs
+the newer release had superseded are still deleted. One caveat belongs to the
+older release itself: an obsolete SST that was still on disk when you rolled back
+is live to it, exactly as after the same interruption of its own compaction.
+Obsolete SSTs are deleted as soon as possible, so one is left only when a delete
+was refused or the process stopped right after a compaction; the open-time log
+and `sst/MANIFEST` (`obsolete` lines) show any that remain.
+
+**Copying a data directory.** Copy it whole, with `LOCK`, preserving modification
+times (`cp -a`, `rsync -a`), or use [backups](backup-recovery.md).
+
+**Recovery.** Open fails, with a message naming the files, in two cases:
+
+- *The manifest is damaged* (its checksum or format is wrong). Restore from a
+  backup. Or, with the server stopped, move `sst/MANIFEST` aside: the next open
+  takes every `*.sst` as live, as releases before the manifest did. Any SST the
+  damaged manifest listed as obsolete would then be live again and could bring
+  deleted rows back, so prefer a backup if a compaction ran shortly before.
+- *A listed live SST is missing* while only this release has opened the
+  directory. Its rows are gone from this directory. Restore from a backup. Or, to
+  accept the loss, delete `LOCK` with the server stopped: the next open treats the
+  manifest as possibly stale, opens with the SSTs that are there (still deleting
+  the obsolete ones), and logs the missing file.
 
 ## Authentication
 

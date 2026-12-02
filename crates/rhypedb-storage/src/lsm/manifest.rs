@@ -1,5 +1,5 @@
-//! The SST manifest: the durable record of which SST files are live, and in
-//! what order.
+//! The SST manifest: the durable record of which SST files are live, in what
+//! order, and which were superseded.
 //!
 //! Without it, `open` took every `*.sst` in the directory as live. A
 //! compaction's inputs are superseded the moment its swap is published, but
@@ -10,32 +10,79 @@
 //! open, and after a bottommost merge that dropped a tombstone, the value the
 //! tombstone deleted was read again.
 //!
-//! So every change to the SST set is first written here, atomically (a
-//! `MANIFEST.tmp` written, fsynced and renamed over `MANIFEST`, then the
-//! directory fsynced), and only then published to readers. `open` loads
-//! exactly the files the manifest names, in its order, and deletes every other
-//! `*.sst`. A file the manifest no longer names is *obsolete*: it is deleted
-//! as soon as possible, and a refused delete is retried (after each later
-//! flush or compaction, and at the next open) — never silently dropped, and
-//! never able to make the file live again.
+//! So every change to the SST set is first written to `sst/MANIFEST`,
+//! atomically (see [`format`] for the file), and only then published to
+//! readers. The manifest lists the live SSTs in read order and, as
+//! *obsolete*, every SST superseded (or written but never published) whose
+//! delete has not been seen to succeed, each with a fingerprint of the file.
+//! A refused delete is retried after each later flush or compaction and at
+//! the next open; until it succeeds the file stays listed.
 //!
-//! The crash windows this closes:
+//! # What `open` does with each file
+//!
+//! Releases before the manifest ignore it, never delete it, and may run on
+//! the directory between two runs of this one (a rollback, then a roll
+//! forward). They flush and compact by directory listing and stamp a new
+//! token into `LOCK` at every open. So the manifest also records the
+//! *continuity token* (see `crate::lock`, layer 3) it was written under:
+//! each open of this version carries the token forward in `LOCK`, and an
+//! older release's open drops it. `open` compares the two:
+//!
+//! * **No manifest** (a directory from before it): every `*.sst` is live,
+//!   ordered by the highest version each holds, as before; a manifest is
+//!   written at once.
+//! * **Current** (the tokens match: only this version has opened the
+//!   directory since the manifest was written): the files listed live are
+//!   loaded in the listed order, and every one must be there — a missing one
+//!   was lost outside rhypedb, and `open` fails rather than drop its rows. A
+//!   file not mentioned at all is this version's own unpublished output (a
+//!   flush's, whose rows are still in the WAL, or a compaction's, whose
+//!   inputs are still listed live) and is deleted.
+//! * **Stale** (the tokens differ: an older release, a restore or a copy may
+//!   have changed the directory): a file the manifest does not mention may be
+//!   live data that release wrote, so it is kept and loaded, and a listed
+//!   file that is gone is taken as that release's compaction having removed
+//!   it. Files are then ordered by highest version, as that release would.
+//!
+//! A file listed obsolete is deleted, never loaded: that is the guarantee
+//! this module exists for. When current, its name settles it (this version
+//! never reuses a name). When stale, the file must also still match the
+//! fingerprint it was listed with: an older release numbers its next SST one
+//! past the highest on disk, so after deletes it can reuse a listed name, and
+//! a file that differs (in length, tail bytes or modification time) is kept
+//! and loaded. Telling a reused name apart by modification time assumes the
+//! older release wrote it at least one filesystem timestamp tick later, which
+//! a process restart always takes. A copy of a data directory should
+//! therefore keep `LOCK` and the files' modification times (`cp -a`,
+//! `rsync -a`): without `LOCK` the copy opens stale, and a superseded file
+//! whose modification time the copy changed would then be kept and loaded. Each decision except a routine delete is logged to stderr.
+//! `open` then writes a fresh manifest of the result (starting a new token
+//! chain when the old one was broken) before deleting anything.
+//!
+//! The crash windows:
 //! * a flush's SST written but not yet in the manifest: the WAL still holds
 //!   its rows (it is truncated only after the manifest names the SST), so
-//!   `open` deletes the orphan and replays the WAL;
+//!   `open` deletes the orphan (or, when stale, loads it: the same rows twice
+//!   is harmless) and replays the WAL;
 //! * a compaction's merged SST written but not yet in the manifest: the
-//!   inputs are still named, so `open` deletes the merged orphan;
-//! * the manifest written, inputs not yet unlinked: the inputs are not named,
-//!   so `open` deletes them.
+//!   inputs are still listed live, so `open` deletes the merged orphan (or
+//!   loads it beside them: redundant, never wrong);
+//! * the manifest written, inputs not yet unlinked: the inputs are listed
+//!   obsolete, so `open` deletes them, in either mode.
 //!
-//! **Compatibility.** A data directory written before the manifest existed
-//! has none: `open` then takes every `*.sst` as live, as it always did, and
-//! writes the manifest at once, so from then on the directory is protected.
-//! Production data opens unchanged. (An older binary ignores `MANIFEST` and
-//! falls back to the directory listing.)
+//! **Rolling back** to a release before the manifest: it loads every `*.sst`
+//! present, so a superseded input not yet deleted is live to it again, as
+//! after the same interruption of its own compaction. **Rolling forward**
+//! again: the manifest is stale, and `open` proceeds as above — keeping what
+//! the older release wrote, still deleting what this version superseded.
+//!
+//! **Recovery.** A damaged manifest fails `open`, and so does a missing live
+//! file in the current mode; each error says what to do, and the operations
+//! guide ("SST manifest") explains it.
 
-use std::collections::HashMap;
-use std::io::Write;
+mod format;
+mod recover;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -45,32 +92,27 @@ use crate::{Error, Result};
 
 use super::{Levels, LsmCore};
 
-/// The manifest's file name, inside the `sst/` directory (so the directory
-/// fsync that makes it durable also makes the SST renames durable).
-const MANIFEST: &str = "MANIFEST";
-const MANIFEST_TMP: &str = "MANIFEST.tmp";
-/// First line of the manifest: format name and version.
-const HEADER: &str = "rhypedb sst manifest 1";
-/// Prefix of the last line, followed by the CRC32 (8 lowercase hex digits)
-/// of every byte before that line.
-const CRC_PREFIX: &str = "crc32 ";
+pub(crate) use format::{Fingerprint, Manifest, write};
+pub(super) use recover::open_live_set;
 
 /// SST files the manifest no longer names, waiting to be deleted.
-#[derive(Default)]
 pub(super) struct ManifestState {
     /// Paths whose delete has not succeeded yet.
     obsolete: Vec<PathBuf>,
-    /// `false` after a manifest write failed: the manifest on disk may then
+    /// `true` after a manifest write failed: the manifest on disk may then
     /// be the old one or the new one, so a file named by either must not be
     /// deleted until a later write succeeds.
     unsettled: bool,
+    /// The continuity token every manifest this process writes carries.
+    stamp: u128,
 }
 
 impl ManifestState {
-    pub(super) fn with_obsolete(obsolete: Vec<PathBuf>) -> Self {
+    pub(super) fn new(obsolete: Vec<PathBuf>, stamp: u128) -> Self {
         Self {
             obsolete,
             unsettled: false,
+            stamp,
         }
     }
 
@@ -82,106 +124,15 @@ impl ManifestState {
     }
 }
 
-/// The live SSTs `open` found, oldest → newest, and what it learned on the way.
-pub(super) struct LiveSet {
-    pub(super) readers: Vec<Arc<SstReader>>,
-    /// Highest version in any live SST.
-    pub(super) max_version: u64,
-    /// Highest file id of ANY `*.sst` in the directory, live or not, so a new
-    /// SST never takes the name of a file still waiting to be deleted.
-    pub(super) max_sst_id: u64,
-    /// Superseded SSTs `open` could not delete.
-    pub(super) obsolete: Vec<PathBuf>,
-}
-
-/// Find the live SSTs in `sst_dir`, delete the superseded ones, and make sure
-/// a manifest records the live set.
-pub(super) fn open_live_set(sst_dir: &Path) -> Result<LiveSet> {
-    // Leftovers of a write that never finished: an `SstWriter` temp (its data
-    // is still in the WAL or in the compaction's inputs) or a manifest temp
-    // (the manifest it was replacing is still in place). Neither is ever read.
-    for entry in std::fs::read_dir(sst_dir)? {
-        let path = entry?.path();
-        let is_tmp = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".sst.tmp") || n == MANIFEST_TMP);
-        if is_tmp {
-            // Best effort: a temp is never read, and the next open retries.
-            let _ = remove_if_present(&path);
-        }
-    }
-
-    let mut on_disk: HashMap<String, PathBuf> = HashMap::new();
-    let mut max_sst_id = 0u64;
-    for entry in std::fs::read_dir(sst_dir)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(id) = sst_id(name) {
-            max_sst_id = max_sst_id.max(id);
-            on_disk.insert(name.to_string(), path);
-        }
-    }
-
-    let mut max_version = 0u64;
-    let readers = match read(sst_dir)? {
-        Some(names) => {
-            let mut readers = Vec::with_capacity(names.len());
-            for name in &names {
-                let path = on_disk.remove(name).ok_or_else(|| {
-                    Error::SstCorrupted(format!("the SST manifest names {name}, which is missing"))
-                })?;
-                let reader = SstReader::open(path)?;
-                max_version = max_version.max(reader.max_version()?);
-                readers.push(Arc::new(reader));
-            }
-            readers
-        }
-        None => {
-            // A directory from before the manifest: every SST is live. Order
-            // them oldest → newest by the highest version each holds (tie:
-            // file id). A file-id order is wrong after a compaction: the
-            // merged SST gets a high id but holds OLD data, so by id it would
-            // outrank SSTs flushed while the merge ran.
-            let mut found: Vec<(u64, u64, SstReader)> = Vec::with_capacity(on_disk.len());
-            for (name, path) in on_disk.drain() {
-                let id = sst_id(&name).unwrap_or(0);
-                let reader = SstReader::open(path)?;
-                let version = reader.max_version()?;
-                max_version = max_version.max(version);
-                found.push((version, id, reader));
-            }
-            found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let readers: Vec<Arc<SstReader>> =
-                found.into_iter().map(|(_, _, r)| Arc::new(r)).collect();
-            write(sst_dir, &names_of(&readers)?)?;
-            readers
-        }
-    };
-
-    // Whatever the manifest does not name is superseded (or an orphan whose
-    // rows are still in the WAL or in the named SSTs).
-    let mut obsolete: Vec<PathBuf> = on_disk.into_values().collect();
-    sweep(&mut obsolete);
-
-    Ok(LiveSet {
-        readers,
-        max_version,
-        max_sst_id,
-        obsolete,
-    })
-}
-
 impl LsmCore {
     /// Replace the SST set with `change(current)`: written to the manifest
     /// first, then published to readers. On success, `retire` (files the new
-    /// set no longer names) become obsolete; call
+    /// set no longer names) become obsolete — listed so in the manifest just
+    /// written, with their fingerprints; call
     /// [`sweep_obsolete`](Self::sweep_obsolete) to delete them. On failure
     /// nothing is published and `added` (the new file `change` would have
-    /// named) becomes obsolete, to be deleted once a later manifest write
-    /// succeeds.
+    /// named) becomes obsolete, to be listed and deleted once a later
+    /// manifest write succeeds.
     ///
     /// `change` may run twice (once to build the manifest, once to publish);
     /// both runs see the same SSTs, since the set only changes under the
@@ -198,7 +149,16 @@ impl LsmCore {
         }
         let mut state = self.manifest.lock();
         let next = change(&self.levels());
-        let written = names_of(&next.ssts).and_then(|names| write(&self.sst_dir(), &names));
+        let written = (|| {
+            let mut superseded = state.obsolete.clone();
+            superseded.extend(retire.iter().cloned());
+            let manifest = Manifest {
+                stamp: Some(state.stamp),
+                live: names_of(&next.ssts)?,
+                obsolete: fingerprints(&superseded)?,
+            };
+            write(&self.sst_dir(), &manifest)
+        })();
         if let Err(e) = written {
             state.unsettled = true;
             state.obsolete.extend(added.map(Path::to_path_buf));
@@ -237,105 +197,42 @@ impl LsmCore {
     }
 }
 
-/// Write `names` (oldest → newest) as the manifest in `sst_dir`, atomically
-/// and durably. On error the old manifest is still in place unless the
-/// rename itself happened (only the directory fsync failed).
-pub(super) fn write(sst_dir: &Path, names: &[String]) -> Result<()> {
-    let mut body = String::with_capacity(HEADER.len() + 1 + names.len() * 13);
-    body.push_str(HEADER);
-    body.push('\n');
-    for name in names {
-        body.push_str(name);
-        body.push('\n');
-    }
-    let crc = crc32fast::hash(body.as_bytes());
-    body.push_str(&format!("{CRC_PREFIX}{crc:08x}\n"));
-
-    let tmp = sst_dir.join(MANIFEST_TMP);
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, sst_dir.join(MANIFEST))
-    })();
-    if let Err(e) = written {
-        // The temp is never read; `open` removes it if this fails too.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    sync_dir(sst_dir)?;
-    Ok(())
+/// The SST file names of `ssts`, in order.
+pub(super) fn names_of(ssts: &[Arc<SstReader>]) -> Result<Vec<String>> {
+    ssts.iter().map(|sst| file_name(sst.path())).collect()
 }
 
-/// The manifest in `sst_dir`: the live SST names oldest → newest, or `None`
-/// when there is none (a directory from before the manifest).
-fn read(sst_dir: &Path) -> Result<Option<Vec<String>>> {
-    let text = match std::fs::read_to_string(sst_dir.join(MANIFEST)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    parse(&text).map(Some)
+/// `(name, fingerprint)` of each path that still exists, for the manifest's
+/// obsolete list. One already gone needs no listing.
+fn fingerprints(paths: &[PathBuf]) -> Result<Vec<(String, Fingerprint)>> {
+    let mut listed: Vec<(String, Fingerprint)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = file_name(path)?;
+        if listed.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        if let Some(fp) = Fingerprint::of(path)? {
+            listed.push((name, fp));
+        }
+    }
+    Ok(listed)
 }
 
-pub(super) fn parse(text: &str) -> Result<Vec<String>> {
-    let corrupt = |why: &str| Error::SstCorrupted(format!("SST manifest: {why}"));
-    let body_end = text
-        .trim_end_matches('\n')
-        .rfind('\n')
-        .map(|i| i + 1)
-        .ok_or_else(|| corrupt("too short"))?;
-    let (body, trailer) = text.split_at(body_end);
-    let stored = trailer
-        .trim_end_matches('\n')
-        .strip_prefix(CRC_PREFIX)
-        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .ok_or_else(|| corrupt("no checksum line"))?;
-    if crc32fast::hash(body.as_bytes()) != stored {
-        return Err(corrupt("checksum mismatch"));
-    }
-    let mut lines = body.lines();
-    if lines.next() != Some(HEADER) {
-        return Err(corrupt("unknown header"));
-    }
-    lines
-        .map(|name| {
-            sst_id(name)
-                .map(|_| name.to_string())
-                .ok_or_else(|| corrupt("a line is not an SST file name"))
-        })
-        .collect()
-}
-
-/// The id of an SST file name (`NNNNNNNN.sst`), or `None` for any other name.
-fn sst_id(name: &str) -> Option<u64> {
-    let stem = name.strip_suffix(".sst")?;
-    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    stem.parse().ok()
-}
-
-fn names_of(ssts: &[Arc<SstReader>]) -> Result<Vec<String>> {
-    ssts.iter()
-        .map(|sst| {
-            sst.path()
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-                .ok_or_else(|| Error::SstCorrupted("SST path has no file name".into()))
-        })
-        .collect()
+fn file_name(path: &Path) -> Result<String> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| Error::SstCorrupted(format!("SST path {} has no file name", path.display())))
 }
 
 /// Delete each path in `paths`, keeping the ones whose delete failed.
-pub(super) fn sweep(paths: &mut Vec<PathBuf>) {
+fn sweep(paths: &mut Vec<PathBuf>) {
     paths.retain(|path| {
         let deleted = remove_if_present(path).is_ok();
         if deleted {
             // CRASH BOUNDARY: some obsolete SSTs deleted, others not yet. The
-            // manifest no longer names any of them, so a reopen deletes the
-            // rest and never reads them.
+            // manifest lists every one of them as superseded, so a reopen
+            // deletes the rest and never reads them.
             crash_inject::hit(Site::CompactionMidUnlink);
         }
         !deleted
@@ -348,14 +245,4 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
-}
-
-/// Make a rename into `dir` durable. Windows cannot open a directory as a
-/// file to fsync it; NTFS journals the rename's metadata itself.
-fn sync_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
 }
