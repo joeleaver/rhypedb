@@ -54,7 +54,7 @@ fn object_id(result: QueryResult) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_client_tags_every_write_kind() {
-    let (addr, accept_task) = start_server(build_state_with(SDL)).await;
+    let (addr, accept_task) = start_server(build_state_for(SDL)).await;
 
     tokio::task::spawn_blocking(move || {
         let client = Client::connect(addr).unwrap();
@@ -155,7 +155,7 @@ async fn sync_client_tags_every_write_kind() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prepared_statements_take_an_origin_per_execute() {
-    let (addr, accept_task) = start_server(build_state_with(SDL)).await;
+    let (addr, accept_task) = start_server(build_state_for(SDL)).await;
 
     tokio::task::spawn_blocking(move || {
         let client = Client::connect(addr).unwrap();
@@ -185,7 +185,7 @@ async fn prepared_statements_take_an_origin_per_execute() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn async_client_tags_writes() {
-    let (addr, accept_task) = start_server(build_state_with(SDL)).await;
+    let (addr, accept_task) = start_server(build_state_for(SDL)).await;
     let client = AsyncClient::connect(addr).await.unwrap();
     let mut all = client.subscribe(SubscriptionFilter::for_type("User")).await.unwrap();
     let mut others = client
@@ -250,7 +250,7 @@ async fn async_client_tags_writes() {
 /// subscription connection refuses both new kinds like the plain ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_frames_are_validated_and_refused_on_subscription_connections() {
-    let (addr, accept_task) = start_server(build_state_with(SDL)).await;
+    let (addr, accept_task) = start_server(build_state_for(SDL)).await;
     let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
 
     // Truncated: an origin but no query length.
@@ -291,7 +291,7 @@ async fn raw_frames_are_validated_and_refused_on_subscription_connections() {
 /// origin is a 400 that runs nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_query_accepts_a_decimal_string_origin() {
-    let state = build_state_with(SDL);
+    let state = build_state_for(SDL);
     let (_sub, events) = state.db().subscriptions().subscribe(SubscriptionFilter::all());
     let app = axum::Router::new()
         .route("/query", axum::routing::post(handle_query))

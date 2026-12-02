@@ -376,21 +376,17 @@ async fn handle_query(
                 error: None,
             }),
         ),
-        Ok(QueryOutput::Single(obj)) => {
-            // Enqueue vectorization for created/updated objects.
-            if let Some(vectorizer) = &state.vectorizer {
-                enqueue_vectorize(vectorizer, &state.db(), &obj);
-            }
-            (
-                StatusCode::OK,
-                Json(QueryResponse {
-                    objects: None,
-                    object: Some(ObjectJson::from(obj)),
-                    ok: None,
-                    error: None,
-                }),
-            )
-        }
+        // `@vectorize` embedding jobs are enqueued by the engine on commit
+        // (`Database::attach_vectorizer`), for every write path and output shape.
+        Ok(QueryOutput::Single(obj)) => (
+            StatusCode::OK,
+            Json(QueryResponse {
+                objects: None,
+                object: Some(ObjectJson::from(obj)),
+                ok: None,
+                error: None,
+            }),
+        ),
         Ok(QueryOutput::Done) => (
             StatusCode::OK,
             Json(QueryResponse {
@@ -422,25 +418,6 @@ async fn handle_query(
                     error: Some(format!("{e}")),
                 }),
             )
-        }
-    }
-}
-
-fn enqueue_vectorize(vectorizer: &Vectorizer, db: &Database, obj: &Object) {
-    let schema = db.schema();
-    if let Some(type_def) = schema.get_type(&obj.type_name) {
-        for field in &type_def.fields {
-            if let Some(vec_def) = field.vectorize() {
-                let _ = vectorizer.enqueue(
-                    rhypedb_engine::vectorizer::VectorizeJob {
-                        type_name: obj.type_name.clone(),
-                        object_id: obj.id,
-                        source_field: vec_def.source_field.clone(),
-                        vector_field: field.name.clone(),
-                        model: vec_def.model.clone(),
-                    },
-                );
-            }
         }
     }
 }
@@ -1114,6 +1091,10 @@ pub async fn run() {
             }
         };
         let v = Arc::new(vectorizer);
+        // Every committed write that sets a `@vectorize` source field now
+        // enqueues its embedding job in the engine — HTTP or TCP, single,
+        // batch or multi-object. The attachment carries across schema reloads.
+        db.attach_vectorizer(Arc::clone(&v));
         if has_vectorize {
             v.start_worker(1);
         }
@@ -1778,7 +1759,7 @@ async fn handle_connection_stream<R, W>(
                     Err(e) => Err(format!("parse error: {e}")),
                 };
                 if let Err(e) =
-                    write_query_result(writer, &mut response_buf, frame.req_id, &state, response).await
+                    write_query_result(writer, &mut response_buf, frame.req_id, response).await
                 {
                     eprintln!("tcp write_frame error: {e}");
                     return;
@@ -1886,7 +1867,7 @@ async fn handle_connection_stream<R, W>(
                     )),
                 };
                 if let Err(e) =
-                    write_query_result(writer, &mut response_buf, frame.req_id, &state, response).await
+                    write_query_result(writer, &mut response_buf, frame.req_id, response).await
                 {
                     eprintln!("tcp execute write error: {e}");
                     return;
@@ -2191,7 +2172,6 @@ async fn write_query_result<W>(
     writer: &mut W,
     response_buf: &mut Vec<u8>,
     req_id: u32,
-    state: &AppState,
     result: Result<QueryOutput, String>,
 ) -> std::io::Result<()>
 where
@@ -2225,9 +2205,6 @@ where
             }
         }
         Ok(QueryOutput::Single(obj)) => {
-            if let Some(vectorizer) = &state.vectorizer {
-                enqueue_vectorize(vectorizer, &state.db(), &obj);
-            }
             protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_SINGLE, |buf| {
                 protocol::encode_object(&obj, buf)
             })

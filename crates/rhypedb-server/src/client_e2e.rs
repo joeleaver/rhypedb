@@ -35,6 +35,11 @@ mod cas;
 #[path = "client_e2e_origin.rs"]
 mod origin;
 
+// `@vectorize` writes over the wire (TCP create / create_batch / multi-object
+// update, and HTTP) are embedded; reuses this module's real-server harness.
+#[path = "client_e2e_vectorize.rs"]
+mod vectorize;
+
 /// The schema the fixture was generated from. Kept byte-identical to the SDL fed
 /// to `rhypedb-codegen` (asserted by `generated_fixture_is_in_sync`). `Thing`
 /// exercises DateTime/Bytes/Json round-trips; `Tag` is relation-only (its
@@ -67,12 +72,14 @@ type Tag {
 /// Build a real `AppState` (a fresh temp data dir) including a vectorizer for the
 /// `Doc.embedding` field, so the BYO-vector ingest path is live.
 fn build_state() -> Arc<AppState> {
-    build_state_with(E2E_SDL)
+    build_state_for(E2E_SDL)
 }
 
-/// [`build_state`] over an arbitrary schema (with a vectorizer for any of its
-/// vector fields).
-fn build_state_with(sdl: &str) -> Arc<AppState> {
+/// [`build_state`] over an arbitrary schema. The vectorizer is attached to the
+/// database exactly as server startup attaches it, so committed `@vectorize`
+/// writes enqueue their embedding jobs (the worker is not started: a test
+/// drives it with `Vectorizer::process_pending`).
+fn build_state_for(sdl: &str) -> Arc<AppState> {
     let dir = tempfile::tempdir().unwrap();
     let schema = parse_schema(sdl).unwrap();
     let db = Database::open(schema.clone(), dir.path()).unwrap();
@@ -85,6 +92,7 @@ fn build_state_with(sdl: &str) -> Arc<AppState> {
         )
         .unwrap(),
     );
+    db.attach_vectorizer(Arc::clone(&vectorizer));
     let data_dir = dir.path().to_path_buf();
     // Leak the tempdir for the test-process lifetime (the server holds the data dir).
     std::mem::forget(dir);
