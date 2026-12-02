@@ -2656,7 +2656,9 @@ version = "0.2.1"
 dependencies = [
  "fastembed",
  "hf-hub",
+ "libloading",
  "ort",
+ "tempfile",
  "thiserror",
 ]
 
