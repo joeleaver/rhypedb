@@ -87,3 +87,6 @@ rhypedb-client = { workspace = true, features = ["async"] }
 rhypedb-codegen = { workspace = true }
 # test-support exposes the in-test JWT signer so the authz tests can mint tokens.
 rhypedb-authz = { workspace = true, features = ["test-support"] }
+# test-support lets the vectorize e2e tests drive the embedding worker with an
+# in-process embedder (`Vectorizer::set_embedder_loader`) instead of a model download.
+rhypedb-engine = { workspace = true, features = ["test-support"] }

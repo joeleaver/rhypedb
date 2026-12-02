@@ -102,7 +102,7 @@ fn update_denied_when_ownership_changes_after_the_check() {
             db.update("Post", p, strings(&[("ownerUid", "bob")]))
                 .unwrap();
         });
-        let r = update_one(&db, (&guard, Some(&gate)), "Post", p, &fields);
+        let r = update_one(&db, (&guard, Some(&gate)), None, "Post", p, &fields);
         assert!(is_denied(r), "{guard:?}");
         assert_eq!(title(&db, p), s("t"), "{guard:?}: nothing written");
         assert_eq!(field(&db, "Post", p, "ownerUid"), s("bob"));
@@ -124,7 +124,7 @@ fn delete_denied_when_ownership_changes_after_the_check() {
                 .unwrap();
         });
         assert!(
-            is_denied(delete_one(&db, (&guard, Some(&gate)), "Post", p)),
+            is_denied(delete_one(&db, (&guard, Some(&gate)), None, "Post", p)),
             "{guard:?}"
         );
         assert!(db.get("Post", p).is_ok(), "{guard:?}: not deleted");
@@ -191,7 +191,7 @@ fn a_retry_re_evaluates_and_applies_when_the_rule_still_allows() {
         db.update("Post", p, strings(&[("title", "theirs")]))
             .unwrap();
     });
-    let out = update_one(&db, (&WriteGuard::Point, Some(&gate)), "Post", p, &fields).unwrap();
+    let out = update_one(&db, (&WriteGuard::Point, Some(&gate)), None, "Post", p, &fields).unwrap();
     assert!(out.is_some());
     assert_eq!(title(&db, p), s("mine"));
 }
@@ -213,6 +213,7 @@ fn a_relation_membership_revoked_after_the_check_denies() {
         assert!(is_denied(update_one(
             &db,
             (&guard, Some(&gate)),
+            None,
             "Post",
             p,
             &fields
@@ -238,6 +239,7 @@ fn a_deny_list_member_added_after_the_check_denies() {
         assert!(is_denied(update_one(
             &db,
             (&guard, Some(&gate)),
+            None,
             "Post",
             p,
             &fields
@@ -262,7 +264,7 @@ fn a_linked_objects_field_changed_after_the_check_denies() {
             db.update("User", ed, strings(&[("uid", "someone-else")]))
                 .unwrap();
         });
-        assert!(is_denied(delete_one(&db, (&guard, Some(&gate)), "Post", p)));
+        assert!(is_denied(delete_one(&db, (&guard, Some(&gate)), None, "Post", p)));
         assert!(db.get("Post", p).is_ok(), "{guard:?}");
     }
 }
@@ -280,6 +282,7 @@ fn gated_point_writes_keep_their_missing_object_semantics() {
     let r = update_one(
         &db,
         (&WriteGuard::Point, Some(&gate)),
+        None,
         "Post",
         missing,
         &fields,
@@ -293,7 +296,7 @@ fn gated_point_writes_keep_their_missing_object_semantics() {
     // A set write skips it; a point unlink from a missing source stays a no-op.
     let set = WriteGuard::Recheck(Vec::new());
     assert!(
-        update_one(&db, (&set, Some(&gate)), "Post", missing, &fields)
+        update_one(&db, (&set, Some(&gate)), None, "Post", missing, &fields)
             .unwrap()
             .is_none()
     );

@@ -1,3 +1,4 @@
+pub(crate) mod auto_vectorize;
 pub(crate) mod catalog;
 pub mod database;
 pub mod error;
@@ -5,6 +6,8 @@ pub mod fulltext;
 pub mod logical;
 pub mod object;
 pub mod vectorizer;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 
 pub use catalog::{
     AppliedMigration, ErrorPolicy, FieldTypeChangePair, Migration, MigrationContext,

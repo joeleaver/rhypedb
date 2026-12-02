@@ -16,6 +16,7 @@ Every query begins with one of these:
 | Source | Meaning |
 | --- | --- |
 | `Type.get(id)` | Fetch one object by numeric id. |
+| `Type.get_many([id, ...])` | The objects of `Type` with these ids: missing ids are skipped, duplicates collapse, rows come back in ascending id order. |
 | `Type.filter(predicate)` | All objects of `Type` matching the predicate. |
 | `Type` | All objects of `Type`. |
 | `Type.create({ ... })` | Create one object; returns it (with its assigned `id`). |
@@ -23,11 +24,21 @@ Every query begins with one of these:
 
 ```
 User.get(42)
+User.get_many([42, 7, 19])
 User.filter(.age >= 18)
 User
 User.create({ name: "Alice", email: "alice@example.com", age: 30 })
 User.create_batch([{ name: "Bob" }, { name: "Carol" }])
 ```
+
+`get_many` is a set source: it chains like `Type.filter(...)`. A `.filter`, a traversal, `.limit` / `.offset`, a `.similar` or `.matches` (which ranks only the listed objects, so `k` is the true top-k within them), and the writes `.update` / `.delete` / `.link` / `.unlink` (with [guarded-write](#guarded-writes-compare-and-set) semantics: an id deleted after the read is skipped, not an error) all apply to the objects it found:
+
+```
+User.get_many([3, 9, 12]).filter(.active == true).update({ seen: true })
+Post.get_many([4, 8, 15, 16, 23, 42]).similar(.embedding, "rust", k: 3)
+```
+
+The order the ids are written in, and any repeats, do not matter: `User.get_many([9, 3, 9])` returns user 3 then user 9. Under security rules every returned object must pass the `read` rule, exactly as for `get` (an unreadable one is dropped), and a write straight after the source is gated per object by that write's own rule, as `get(id).update(...)` is. Each listed id counts as one examined row against the query governor's row budget, so a list longer than that budget is refused; the request size bounds it too (16 MiB per TCP frame, the HTTP body limit for `POST /query`). Lists of many thousands of ids are fine.
 
 Object ids are assigned by the server. You reference other objects by embedding a `get` in a create:
 
@@ -188,7 +199,7 @@ The guarantee covers `.update`, `.delete`, `.link` and `.unlink`, and the predic
 
 `.limit` picks the objects before the re-check, not after it. In the queue-claim pattern `Job.filter(.status == "queued").limit(1).update({status: "taken"})`, a statement that loses the race returns no rows; it does not move on to the next queued job. Retry the statement to claim another.
 
-Writes without a filter behave as before: `T.get(id).update(...)` writes the object as it is now and fails if it does not exist; `T.update(...)` (every object) skips an object deleted since the scan.
+Writes without a filter behave as before: `T.get(id).update(...)` writes the object as it is now and fails if it does not exist; `T.update(...)` (every object) and `T.get_many([...]).update(...)` skip an object deleted since the read.
 
 The guarantee is **per object, not per statement**. A statement that writes several objects runs one transaction per object, so another reader can see some of them written and others not yet, and an error part-way (a unique-constraint violation, say) leaves the objects before it written. Use one object as the compare-and-set point when several must change together.
 

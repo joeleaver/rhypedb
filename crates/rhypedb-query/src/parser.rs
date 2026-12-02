@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::error::{QueryError, QueryResult};
 
+mod id_list;
 mod link;
 
 /// Parse a query string into a Query AST.
@@ -11,6 +12,7 @@ mod link;
 /// ```text
 /// query     = source ("." step)*
 /// source    = IDENT ".get(" INT ")"
+///           | IDENT ".get_many([" (ID ("," ID)* [","])? "])"
 ///           | IDENT ".filter(" predicate ")"
 ///           | IDENT ".create(" object ")"
 ///           | IDENT
@@ -599,6 +601,13 @@ impl<'a> Parser<'a> {
                 let id = self.parse_int()? as u64;
                 self.expect_char(')')?;
                 Ok(Source::Get { type_name, id })
+            }
+            "get_many" => {
+                // Type.get_many([id, ...])
+                self.expect_char('(')?;
+                let ids = self.parse_id_list()?;
+                self.expect_char(')')?;
+                Ok(Source::GetMany { type_name, ids })
             }
             "filter" => {
                 self.expect_char('(')?;

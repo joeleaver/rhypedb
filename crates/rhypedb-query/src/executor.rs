@@ -11,6 +11,7 @@ use crate::ast::*;
 use crate::error::{QueryError, QueryResult};
 use crate::governor::Governor;
 
+mod id_set;
 mod mutate;
 mod relation_field;
 use mutate::WriteGuard;
@@ -115,6 +116,13 @@ pub struct ExecContext<'a> {
     /// executor takes its exact pre-P4 path (no gate, no principal check), so every rules-off
     /// deployment is byte-unchanged. `Some` ⇒ create/write/read are gated (P0-DBA-1).
     pub rules: Option<std::sync::Arc<rhypedb_authz::RulesProgram>>,
+    /// The write origin to stamp on every change event this query's writes produce — the
+    /// `origin` the engine's `*_with_origin` verbs take: creates (`create`, `create_batch`),
+    /// `.update()` and `.delete()` (with every cascaded delete). `.link()`/`.unlink()` emit no
+    /// change event, so there is nothing for it to tag; a read-only query ignores it. `None`
+    /// (the default) is an untagged write. It is an opaque loop-breaker tag chosen by the
+    /// caller, never an identity: it plays no part in authorization.
+    pub origin: Option<u64>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -131,6 +139,7 @@ impl<'a> ExecContext<'a> {
             governor: Governor::disabled(),
             principal: rhypedb_authz::Principal::anonymous(),
             rules: None,
+            origin: None,
         }
     }
 }
@@ -167,11 +176,15 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
     // a long-running pipeline fails closed between stages (each step's inner loops
     // also charge rows, which re-checks the deadline in bulk).
     let mut depth = 0usize;
-    // A point source (`get(id)`, a create) inspects no data, so a write step straight after it
-    // gates the named object itself — delete/update need not imply read, as in Firestore.
+    // A point source (`get(id)`, `get_many([ids])`, a create) inspects no data, so a write step
+    // straight after it gates the named objects themselves — delete/update need not imply read,
+    // as in Firestore.
     let point_source = matches!(
         query.source,
-        Source::Get { .. } | Source::Create { .. } | Source::CreateBatch { .. }
+        Source::Get { .. }
+            | Source::GetMany { .. }
+            | Source::Create { .. }
+            | Source::CreateBatch { .. }
     );
     // Whether `result` may hold rows not yet checked against the read rule: the source's rows,
     // and whatever a traversal or a mutation brings in. `filter`/`limit`/`offset` only drop
@@ -330,6 +343,8 @@ fn execute_source(
             Ok(QueryOutput::Objects(vec![obj]))
         }
 
+        Source::GetMany { type_name, ids } => id_set::get_many(ctx, type_name, ids),
+
         Source::Filter {
             type_name,
             predicate,
@@ -399,7 +414,7 @@ fn execute_source(
             }
             // P4 create authz: gate the incoming fields before the write (no-op when rules off).
             crate::authz::gate_create(ctx, type_name, &field_map)?;
-            let obj = db.create(type_name, field_map)?;
+            let obj = db.create_with_origin(type_name, field_map, ctx.origin)?;
             Ok(QueryOutput::Single(obj))
         }
 
@@ -424,7 +439,7 @@ fn execute_source(
             for fm in &field_maps {
                 crate::authz::gate_create(ctx, type_name, fm)?;
             }
-            let objects = db.create_batch(type_name, field_maps)?;
+            let objects = db.create_batch_with_origin(type_name, field_maps, ctx.origin)?;
             Ok(QueryOutput::Objects(objects))
         }
 
@@ -789,7 +804,7 @@ fn execute_step(
             let mut updated = Vec::with_capacity(ids.len());
             for id in &ids {
                 ctx.governor.check_deadline()?;
-                if let Some(obj) = mutate::update_one(db, (guard, gate.as_ref()), &type_name, *id, &field_map)? {
+                if let Some(obj) = mutate::update_one(db, (guard, gate.as_ref()), ctx.origin, &type_name, *id, &field_map)? {
                     updated.push(obj);
                 }
             }
@@ -812,7 +827,7 @@ fn execute_step(
                 crate::authz::WriteGate::prepare(ctx, rhypedb_authz::Op::Delete, &type_name, &ids, None)?;
             for id in ids {
                 ctx.governor.check_deadline()?;
-                mutate::delete_one(db, (guard, gate.as_ref()), &type_name, id)?;
+                mutate::delete_one(db, (guard, gate.as_ref()), ctx.origin, &type_name, id)?;
             }
             Ok(QueryOutput::Done)
         }
@@ -1303,6 +1318,7 @@ fn ids_from_output(
 fn source_type_name(source: &Source) -> Option<String> {
     match source {
         Source::Get { type_name, .. }
+        | Source::GetMany { type_name, .. }
         | Source::Filter { type_name, .. }
         | Source::Create { type_name, .. }
         | Source::CreateBatch { type_name, .. }

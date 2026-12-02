@@ -186,6 +186,40 @@ test(
       } finally {
         sub.close();
       }
+
+      // --- write origins: a tagged write carries its origin to subscribers; an
+      // excludingOrigin subscriber skips it and sees only the untagged sentinel ---
+      const ORIGIN = 9_007_199_254_740_993n; // 2^53 + 1
+      const everyone = await client.subscribe(SubscriptionFilter.forType("User"));
+      const others = await client.subscribe(SubscriptionFilter.forType("User").excludingOrigin(ORIGIN));
+      try {
+        const dan = await client.createWithOrigin(
+          Query.raw<User>('User.create({ name: "Dan", age: 50, active: true })'),
+          ORIGIN,
+        );
+        const upd = await client.prepare(Query.raw<User>(`User.get(${dan.id}).update({ age: 51 })`));
+        await client.executePreparedWithOrigin(upd, ORIGIN);
+        await client.executeWithOrigin(Query.raw<User>(`User.get(${dan.id}).delete()`), ORIGIN);
+        const eve = await client.create(Query.raw<User>('User.create({ name: "Eve" })'));
+
+        for (const kind of ["create", "update", "delete"]) {
+          const n = (await everyone.next()).value as Notification;
+          assert.ok(n.type === "change");
+          assert.equal(n.change.kind, kind);
+          assert.equal(n.change.id, dan.id);
+          assert.equal(n.change.origin, ORIGIN, "origin survives the wire losslessly");
+        }
+        const plain = (await everyone.next()).value as Notification;
+        assert.ok(plain.type === "change");
+        assert.equal(plain.change.id, eve.id);
+        assert.equal(plain.change.origin, undefined, "an untagged write has no origin");
+        const first = (await others.next()).value as Notification;
+        assert.ok(first.type === "change");
+        assert.equal(first.change.id, eve.id, "the excluding subscriber skipped every tagged event");
+      } finally {
+        everyone.close();
+        others.close();
+      }
     } catch (e) {
       throw new Error(`${(e as Error).message}\n--- server log ---\n${serverLog}`);
     } finally {

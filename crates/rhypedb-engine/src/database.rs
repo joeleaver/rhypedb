@@ -627,6 +627,9 @@ pub struct DatabaseCore {
     /// in its plan and re-resolves here at create and at resume; a missing
     /// or version-changed name parks the plan `AwaitingConverter`.
     converters: Arc<parking_lot::RwLock<HashMap<String, (u32, crate::catalog::RegisteredConverter)>>>,
+    /// The vectorizer committed writes enqueue `@vectorize` embedding jobs on
+    /// (see [`crate::auto_vectorize`]). `Arc` so a rebuilt handle shares it.
+    pub(crate) vectorizer: crate::auto_vectorize::VectorizerSlot,
     /// Per-`(type_id, field_name)` double-write hooks for in-flight chunked
     /// field-type migrations (shadow-field card 2). While a field is migrating,
     /// every write to it ALSO stamps a converted `<field>__shadow` sibling so
@@ -799,6 +802,9 @@ pub(crate) struct CarryState {
     /// SAME registry Arc the OLD handle holds, so converters registered
     /// before a `_consuming` verb stay resolvable on the new handle.
     pub converters: Arc<parking_lot::RwLock<HashMap<String, (u32, crate::catalog::RegisteredConverter)>>>,
+    /// SAME attached-vectorizer slot the OLD handle holds, so writes through
+    /// the new handle keep enqueueing embedding jobs.
+    pub vectorizer: crate::auto_vectorize::VectorizerSlot,
 }
 
 /// Operator-tunable knobs that don't depend on schema. Pass to
@@ -1663,6 +1669,10 @@ impl Database {
                 Some(c) => Arc::clone(&c.converters),
                 None => Arc::new(parking_lot::RwLock::new(HashMap::new())),
             },
+            vectorizer: match &carry {
+                Some(c) => Arc::clone(&c.vectorizer),
+                None => Arc::new(arc_swap::ArcSwapOption::empty()),
+            },
             opts: options.clone(),
             migrated: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1803,6 +1813,7 @@ impl Database {
             migration_lock: Arc::clone(&self.migration_lock),
             maintenance_lock: Arc::clone(&self.maintenance_lock),
             converters: Arc::clone(&self.converters),
+            vectorizer: Arc::clone(&self.vectorizer),
         };
         // Poison the OLD handle BEFORE rebuilding. If `rebuild_with_arc_storage`
         // succeeds, the OLD handle is already marked migrated so any
@@ -1881,6 +1892,7 @@ impl Database {
             migration_lock: Arc::clone(&self.migration_lock),
             maintenance_lock: Arc::clone(&self.maintenance_lock),
             converters: Arc::clone(&self.converters),
+            vectorizer: Arc::clone(&self.vectorizer),
         };
         // NON-poisoning: self.migrated stays false (see doc comment).
         Self::rebuild_with_arc_storage(
@@ -4084,6 +4096,7 @@ impl DatabaseCore {
             }
         })?;
         self.apply_fulltext_delta(&ft_delta);
+        self.enqueue_vectorize(self.vectorize_jobs(type_name, [(object_id, &scalar_fields)]));
 
         self.subscriptions
             .publish_with(version, ChangeKind::Create, type_name, object_id, origin, || {
@@ -4423,6 +4436,9 @@ impl DatabaseCore {
             }
         };
         self.apply_fulltext_delta(&ft_delta);
+        self.enqueue_vectorize(
+            self.vectorize_jobs(type_name, object_ids.iter().copied().zip(&scalar_rows)),
+        );
 
         // Build the returned Objects + publish events after commit.
         // Events report only the scalar fields (relation values went into
@@ -6118,6 +6134,10 @@ impl DatabaseCore {
                 Vec::new()
             };
 
+        // `updates` is consumed by the merge below; the embedding jobs depend
+        // on which fields THIS update names, so stage them first and enqueue
+        // only once the commit has landed.
+        let vectorize = self.vectorize_jobs(type_name, [(object_id, &updates)]);
         let any_update = !updates.is_empty();
         for (k, v) in updates {
             fields.insert(k, v);
@@ -6169,6 +6189,7 @@ impl DatabaseCore {
             }
         })?;
         self.apply_fulltext_delta(&ft_delta);
+        self.enqueue_vectorize(vectorize);
 
         // Enqueue cover refresh for this target. Every other rev_edge that
         // embedded this object as `<name>__cover` (under a different source)

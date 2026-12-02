@@ -247,3 +247,12 @@ test("a ranked (Scored) reply materializes rows in rank order with score", async
   client.close();
   server.close();
 });
+
+test("Query.getMany composes the id-set source", () => {
+  assert.equal(Query.getMany<User>("User", [3n, 1, 18446744073709551615n]).text, "User.get_many([3, 1, 18446744073709551615])");
+  assert.equal(Query.getMany<User>("User", []).text, "User.get_many([])");
+  assert.equal(
+    Query.getMany<User>("User", new Set([2n, 4n])).filter(".age > 1").limit(1).text,
+    "User.get_many([2, 4]).filter(.age > 1).limit(1)",
+  );
+});

@@ -21,6 +21,11 @@ export const Req = {
   Execute: 0x05,
   Subscribe: 0x06,
   Unsubscribe: 0x07,
+  Auth: 0x08,
+  /** `Query` whose writes are tagged with a write origin (see `origin.ts`). */
+  QueryWithOrigin: 0x09,
+  /** `Execute` whose writes are tagged with a write origin (see `origin.ts`). */
+  ExecuteWithOrigin: 0x0a,
 } as const;
 
 /** Response opcodes. */
