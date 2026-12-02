@@ -30,6 +30,11 @@ use generated::{Doc, Thing, User};
 #[path = "client_e2e_cas.rs"]
 mod cas;
 
+// Network write origins (`*_with_origin` verbs, `QueryWithOrigin` /
+// `ExecuteWithOrigin` frames, HTTP `origin`); reuses this module's harness.
+#[path = "client_e2e_origin.rs"]
+mod origin;
+
 /// The schema the fixture was generated from. Kept byte-identical to the SDL fed
 /// to `rhypedb-codegen` (asserted by `generated_fixture_is_in_sync`). `Thing`
 /// exercises DateTime/Bytes/Json round-trips; `Tag` is relation-only (its
@@ -62,8 +67,14 @@ type Tag {
 /// Build a real `AppState` (a fresh temp data dir) including a vectorizer for the
 /// `Doc.embedding` field, so the BYO-vector ingest path is live.
 fn build_state() -> Arc<AppState> {
+    build_state_with(E2E_SDL)
+}
+
+/// [`build_state`] over an arbitrary schema (with a vectorizer for any of its
+/// vector fields).
+fn build_state_with(sdl: &str) -> Arc<AppState> {
     let dir = tempfile::tempdir().unwrap();
-    let schema = parse_schema(E2E_SDL).unwrap();
+    let schema = parse_schema(sdl).unwrap();
     let db = Database::open(schema.clone(), dir.path()).unwrap();
     let vectorizer = Arc::new(
         Vectorizer::new(
@@ -330,7 +341,7 @@ fn run_client_flow(addr: SocketAddr) {
 /// intact, losslessly past 2^53. The unit tests cover the halves in isolation
 /// (wire `from_change_event`, client decode of a hand-crafted frame); this joins
 /// them against a real engine event. Writes are stamped via the ENGINE handle
-/// because the network verbs cannot tag origin (inbound origin is out of scope).
+/// here; `client_e2e_origin.rs` covers origins sent by network clients.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_origin_reaches_network_subscriber() {
     let state = build_state();
