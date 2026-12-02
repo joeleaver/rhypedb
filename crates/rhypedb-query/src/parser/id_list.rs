@@ -38,25 +38,6 @@ impl Parser<'_> {
         }
     }
 
-    /// One object id: an unsigned decimal in the full `u64` range. A sign, a
-    /// fraction or an out-of-range value is a parse error, never wrapped or
-    /// truncated into some other id.
-    fn parse_id(&mut self) -> QueryResult<u64> {
-        self.skip_ws();
-        let start = self.pos;
-        while matches!(self.peek(), Some(ch) if ch.is_ascii_digit()) {
-            self.advance();
-        }
-        if self.pos == start {
-            return Err(self.error("expected an object id (an unsigned integer)"));
-        }
-        if matches!(self.peek(), Some('.' | 'e' | 'E')) {
-            return Err(self.error("an object id must be a whole number"));
-        }
-        self.input[start..self.pos]
-            .parse()
-            .map_err(|_| self.error("object id does not fit in an unsigned 64-bit integer"))
-    }
 }
 
 #[cfg(test)]

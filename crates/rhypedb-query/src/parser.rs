@@ -11,7 +11,7 @@ mod predicate;
 /// Grammar (informal):
 /// ```text
 /// query     = source ("." step)*
-/// source    = IDENT ".get(" INT ")"
+/// source    = IDENT ".get(" ID ")"
 ///           | IDENT ".get_many([" (ID ("," ID)* [","])? "])"
 ///           | IDENT ".filter(" predicate ")"
 ///           | IDENT ".create(" object ")"
@@ -21,8 +21,8 @@ mod predicate;
 ///           | "matches(" field "," STRING "," "k:" INT ")"
 ///           | "update(" object ")"
 ///           | "delete()"
-///           | "link(" ["." FIELD ","] IDENT ".get(" INT ")" ["," object] ")"
-///           | "unlink(" ["." FIELD ","] IDENT ".get(" INT ")" ")"
+///           | "link(" ["." FIELD ","] IDENT ".get(" ID ")" ["," object] ")"
+///           | "unlink(" ["." FIELD ","] IDENT ".get(" ID ")" ")"
 ///           | "limit(" INT ")"
 ///           | "offset(" INT ")"
 ///           | IDENT                          (traverse)
@@ -30,6 +30,7 @@ mod predicate;
 ///           | "." FIELD_PATH ".contains(" STRING ")"
 /// object    = "{" (IDENT ":" literal ",")* "}"
 /// literal   = STRING | INT | FLOAT | "true" | "false" | "null"
+/// ID        = unsigned decimal in the u64 range (no sign, fraction or exponent)
 /// ```
 pub fn parse_query(input: &str) -> QueryResult<Query> {
     let mut p = Parser::new(input);
@@ -116,7 +117,7 @@ impl Parser<'_> {
         match method.as_str() {
             "get" => {
                 self.expect_char('(')?;
-                let id = self.parse_int()? as u64;
+                let id = self.parse_id()?;
                 self.expect_char(')')?;
                 Ok(Source::Get { type_name, id })
             }

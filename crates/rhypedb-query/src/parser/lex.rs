@@ -2,6 +2,7 @@
 //! strings, literals and object bodies.
 
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use super::Parser;
 use crate::ast::Literal;
@@ -71,36 +72,44 @@ impl<'a> Parser<'a> {
         Ok(self.input[start..self.pos].to_string())
     }
 
-    pub(super) fn parse_int(&mut self) -> QueryResult<i64> {
+    /// One object id (`Type.get(ID)`, a link target's `.get(ID)`, each entry
+    /// of `get_many([...])`): an unsigned decimal in the full `u64` range.
+    pub(super) fn parse_id(&mut self) -> QueryResult<u64> {
+        self.parse_unsigned("an object id")
+    }
+
+    /// A count (`limit` / `offset` / `k` / `ef` / `rerank`): an unsigned
+    /// decimal that fits a `usize`. A negative would otherwise wrap to a huge
+    /// `usize` (an unbounded limit, or a `k` that overflows the vectorizer's
+    /// candidate math).
+    pub(super) fn parse_count(&mut self) -> QueryResult<usize> {
+        self.parse_unsigned("a count")
+    }
+
+    /// An unsigned decimal integer of type `T`, the one parser behind every
+    /// id and count position. `what` names the position in errors. A sign, a
+    /// fraction, an exponent or an out-of-range value is a parse error, never
+    /// wrapped or truncated into some other number.
+    fn parse_unsigned<T: FromStr>(&mut self, what: &str) -> QueryResult<T> {
         self.skip_ws();
+        match self.peek() {
+            Some('-') => return Err(self.error(format!("{what} cannot be negative"))),
+            Some('+') => return Err(self.error(format!("{what} takes no sign"))),
+            _ => {}
+        }
         let start = self.pos;
-        if self.peek() == Some('-') {
+        while matches!(self.peek(), Some(ch) if ch.is_ascii_digit()) {
             self.advance();
         }
-        while let Some(ch) = self.peek() {
-            if ch.is_ascii_digit() {
-                self.advance();
-            } else {
-                break;
-            }
+        if self.pos == start {
+            return Err(self.error(format!("expected {what} (an unsigned integer)")));
         }
-        if self.pos == start || (self.pos == start + 1 && self.input.as_bytes()[start] == b'-') {
-            return Err(self.error("expected integer"));
+        if matches!(self.peek(), Some('.' | 'e' | 'E')) {
+            return Err(self.error(format!("{what} must be a whole number")));
         }
         self.input[start..self.pos]
             .parse()
-            .map_err(|_| self.error("invalid integer"))
-    }
-
-    /// Parse a non-negative count (`limit` / `offset` / `k`). Rejects negatives,
-    /// which would otherwise wrap to a huge `usize` (an unbounded limit, or a
-    /// `k` that overflows the vectorizer's candidate math).
-    pub(super) fn parse_count(&mut self) -> QueryResult<usize> {
-        let n = self.parse_int()?;
-        if n < 0 {
-            return Err(self.error("expected a non-negative integer"));
-        }
-        Ok(n as usize)
+            .map_err(|_| self.error(format!("{what} is too large")))
     }
 
     pub(super) fn parse_number(&mut self) -> QueryResult<Literal> {
