@@ -180,8 +180,10 @@ fn pinned_value<'q>(db: &Database, type_name: &str, conjunct: &'q Predicate) -> 
     if field_path.contains('.') {
         return None;
     }
+    // (`Json` never sits in an index; a `Bytes` field compares only with
+    // `null`, which validation enforces.)
     let scalar = field_scalar_type(db, type_name, field_path)?;
-    if matches!(scalar, ScalarType::Bytes | ScalarType::Json) {
+    if matches!(scalar, ScalarType::Json) {
         return None;
     }
     let value = literal_to_value(value, Some(scalar)).ok()?;

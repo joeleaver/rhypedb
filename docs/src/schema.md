@@ -132,6 +132,29 @@ year: i64 @indexed
 
 Each indexed field adds one index entry per object. For small objects that entry also holds a copy of the object, so an indexed query returns rows without a second lookup; see [Storage cost of indexes and relations](#storage-cost-of-indexes-and-relations).
 
+### Type-level `@index(field, ..., order [asc|desc])`
+
+On a **type**, declares an *ordered index*: the fields before the last are pinned by equality, and the last orders the rows within each group. It serves "the newest N messages in this place, then the next N" without reading the rest of the place:
+
+```schema
+type Message @index(place, created desc) {
+    place: String
+    created: DateTime
+    body: String
+}
+```
+
+```query
+Message.filter(.place == "lobby").order_by(.created, desc).limit(50)
+```
+
+A page through the index reads about `limit + 1` entries (the extra one tells whether another page exists) and fetches only the rows it returns, however many objects the group holds. See [Ordering and pages](queries.md#ordering-and-pages--order_by-after).
+
+- **Fields.** Any scalar but `Json`, each named once. Only the last field takes `asc` (the default) or `desc`. A type may declare several indexes, each with a different field list or direction; `@index(at)` with no equality fields orders the whole type.
+- **Which queries use it.** A query is served by an index when it is `Type` or `Type.filter(...)` (plus more `.filter` steps), every equality field of the index is pinned by a top-level `==` in the filter, and `.order_by` names the index's last field in its direction. Other conjuncts (`&&`), `||` branches and further filters are checked on each row the index yields. Any other ordered query is still answered, by sorting the rows its pipeline produces, with the same order and cursors. Ordering in the opposite direction from the index sorts too: declare the second direction as its own index if you need it.
+- **Order.** By the field's value: integers, floats (`-0.0` equals `0.0`; a `NaN` sorts by its sign, a positive one above every number and a negative one below), strings and bytes by their bytes, `false` before `true`. A missing or `null` value sorts first ascending and last descending. Ties are broken by id in the same direction, so the order is total and stable.
+- **Maintenance.** Every create, update and delete maintains every index of its type in its own transaction, so an index is never stale. Adding an index to a populated type (on a reopen or `POST /admin/reload`) builds it from the existing objects before the database accepts requests: the work is one pass over that type, once. Removing or changing a declaration sweeps the old entries the same way. Changing the type of a field an index uses is refused; drop the index first.
+
 ### `@fulltext` / `@fulltext(analyzer: "simple", positions: false)`
 
 On a `String` field, builds a **full-text inverted index** so the field can be searched by keyword with `Type.matches(.field, "terms", k: N)` (see [Queries → Full-text search](queries.md#full-text-search--matchesfield-query-k-n)). The index is maintained synchronously inside each object's transaction, like `@unique` and `@indexed`, so it is never stale and survives a crash exactly as the object does.
@@ -221,6 +244,8 @@ rhypedb keeps each object once, under its id. Two read-path caches can add copie
 
 - **`@indexed` fields.** Every indexed field writes one index entry per object (key: field value + id). If the object serializes to at most 1 KiB, the entry also carries a copy of it, so `filter` on that field returns rows straight from the index. A larger object's entry carries only the key; the query fetches the object by id, one point lookup per row. Results and their order are the same either way.
 - **To-one relations.** A link's reverse entry (what `@inverse` traversals walk) holds the ids of the linking object's *other* to-one targets, plus a copy of each such target that is at most 1 KiB, so a hop like `Movie.ratings.user` can return users without looking each one up. The linking object's own fields are never copied there, so a large type with many to-many links (a mail message with labels and recipients, say) costs a few dozen bytes per link.
+
+- **Type-level `@index(...)`.** One entry per object per declared index. The entry holds no copy of the object: its key is the index's field values plus the id, and its value is empty. A page fetches its rows by id.
 
 So a text-heavy type costs about its own size plus small per-index and per-link entries. Embedded users can move the threshold with `OpenOptions::cover_max_bytes` (`usize::MAX` copies everything, `0` nothing); the server uses the default. A new threshold applies to entries written from then on. Entries written by older versions (before 2026-11), or under an earlier threshold, keep their copies until rewritten. To bring a whole database up to the current rules at once, embedded users call `Database::rewrite_covers()` and then compact (`db.storage().compact()`). The pass runs in small batches alongside normal traffic and is safe to interrupt and rerun. On a 2.2 GB mail store it cut reverse-entry data from 333 MB to 136 MB.
 

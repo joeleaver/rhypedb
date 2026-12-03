@@ -31,6 +31,7 @@ query is not run. Omit it (or send `null`) for an untagged query.
 | Query kind | Body |
 | --- | --- |
 | Returns many objects | `{ "objects": [ <object>, ... ] }` |
+| Ordered page (`.order_by`) | `{ "objects": [ <object>, ... ], "next_cursor": "…" }`; `next_cursor` only when more rows follow |
 | Returns one object | `{ "object": <object> }` |
 | Mutation with no return (update/delete) | `{ "ok": true }` |
 
@@ -324,6 +325,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x8A` | Reranked | `[ count: u32 BE ]` then, per row, `[ score: f32 BE ][ rerank_score: f32 BE ]` + one encoded object — a ranked `.similar` result in which at least one row was scored by the cross-encoder; `rerank_score` is **NaN** on a row it did not score. Sent instead of `Scored` only in that case, so clients that predate it keep working wherever the cross-encoder is off |
 | `0x8B` | HeadVersion | `[ version: u64 BE ]` — reply to `HeadVersion` |
 | `0x8C` | Heartbeat | *(empty; `req_id` = 0; **server-pushed** on a subscription connection that asked for [heartbeats](#heartbeats--dead-connections))* |
+| `0x8D` | Page | `[ cursor_len: u32 BE ][ utf-8 cursor ]` then the `Objects` payload (`[ count: u32 BE ]` then encoded objects) — an [ordered page](queries.md#ordering-and-pages--order_by-after); `cursor_len` 0 means no row follows |
 
 `VectorBatch` (`0x03`) bulk-ingests caller-supplied `f32` vectors for one type's `Vector` field — the path used by `rhypedb-import` and the recommended way to load precomputed vectors at scale.
 

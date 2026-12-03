@@ -28,7 +28,7 @@ fn msg(db: &Database, place: Option<Option<&str>>, at: Option<i64>, n: u32) -> u
         f.insert("at".into(), Value::I64(at));
     }
     f.insert("n".into(), Value::U32(n));
-    f.insert("flag".into(), Value::Bool(n % 3 != 0));
+    f.insert("flag".into(), Value::Bool(!n.is_multiple_of(3)));
     db.create("Msg", f).unwrap().id
 }
 
