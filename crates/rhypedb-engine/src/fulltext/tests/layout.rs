@@ -38,11 +38,17 @@ fn layout_rows(db: &Database, field: &str, layout: FulltextLayout) -> (usize, us
     (postings.len(), docs, key_bytes)
 }
 
-/// Rewrite every build marker in the original format 1 (no layout byte), as
-/// a rhypedb from before GH #98 stored it. Only valid for fixed-layout ones.
-fn rewrite_markers_as_format_1(db: &Database) {
-    let mut txn = db.storage().begin_txn();
-    for ((type_id, field_id), m) in markers(db) {
+/// Check that every stored build marker is byte for byte what a rhypedb
+/// from before GH #98 wrote for it (format 1, plain analyzer definition):
+/// a fixed-layout store made by this build IS an old store.
+fn assert_markers_are_pre_98_bytes(db: &Database) {
+    let snap = db.storage().read_snapshot();
+    for (key, stored) in db
+        .storage()
+        .scan_prefix_at(snap, &KeyBuilder::catalog_fulltext_marker_prefix())
+        .unwrap()
+    {
+        let m = BuildMarker::decode(&stored).unwrap();
         assert_eq!(m.layout, FulltextLayout::Fixed);
         let mut v1 = vec![1u8, m.state as u8];
         v1.extend_from_slice(&m.generation.to_be_bytes());
@@ -51,16 +57,12 @@ fn rewrite_markers_as_format_1(db: &Database) {
         v1.push(m.stale_generations as u8);
         v1.extend_from_slice(&(m.analyzer.len() as u16).to_be_bytes());
         v1.extend_from_slice(m.analyzer.as_bytes());
-        assert_eq!(BuildMarker::decode(&v1), Some(m));
-        db.storage()
-            .put(&mut txn, &KeyBuilder::catalog_fulltext_marker(type_id, field_id), bytes::Bytes::from(v1))
-            .unwrap();
+        assert_eq!(stored.to_vec(), v1, "marker {key:?}");
     }
-    db.storage().commit(&mut txn).unwrap();
 }
 
 /// A store as a rhypedb from before GH #98 leaves it: both indexes in the
-/// fixed layout, format-1 markers. The writes cover create, update (to new
+/// fixed layout, and its markers. The writes cover create, update (to new
 /// text, to the empty string, to null), delete, and a NUL inside a term.
 fn legacy_store(dir: &TempDir) {
     fulltext_test_layout::with(FulltextLayout::Fixed, || {
@@ -93,7 +95,7 @@ fn legacy_store(dir: &TempDir) {
         for field in ["title", "body"] {
             assert_eq!(layout_rows(&db, field, FulltextLayout::Compact), (0, 0, 0));
         }
-        rewrite_markers_as_format_1(&db);
+        assert_markers_are_pre_98_bytes(&db);
     });
 }
 
@@ -202,7 +204,7 @@ fn a_migration_stopped_part_way_resumes_to_a_clean_build() {
     fulltext_test_layout::with(FulltextLayout::Fixed, || {
         let db = open(&dir);
         restore(&db);
-        rewrite_markers_as_format_1(&db);
+        assert_markers_are_pre_98_bytes(&db);
     });
 
     // Park the builder in its second chunk, drop the last handle, release.
@@ -282,12 +284,14 @@ fn a_migration_stopped_part_way_resumes_to_a_clean_build() {
     }
 }
 
-/// An older rhypedb that meets a compact-layout marker cannot decode it and
-/// rebuilds the index from scratch in its own layout, leaving the compact
-/// rows behind — rows that miss every write it then made. When this build
+/// A store whose compact-layout marker was lost while an older rhypedb owned
+/// it (that release reads a lost or malformed marker as "none": a rebuild
+/// from scratch at generation 0, in its own layout, with no sweep). The
+/// compact rows it leaves miss every write it then made. When this build
 /// reopens the store, it must not number its rebuild like those rows and
 /// take them as already indexed: the new generation goes past them, and
-/// they are swept.
+/// they are swept. (A marker that is NOT lost takes the older release's
+/// analyzer-change path instead; see `downgrade.rs`.)
 #[test]
 fn a_rebuild_never_inherits_compact_rows_it_did_not_write() {
     let dir = TempDir::new().unwrap();
@@ -295,9 +299,9 @@ fn a_rebuild_never_inherits_compact_rows_it_did_not_write() {
     let kept = note(&db, "alpha shared", "b", "k");
     let edited = note(&db, "beta shared", "b", "e");
     drop(db);
-    // What the older binary leaves: compact rows of generation 0 (stale for
-    // `edited`), a fresh fixed-layout index of generation 0, and a format-1
-    // marker for it.
+    // What the older binary leaves once the marker is lost: compact rows of
+    // generation 0 (stale for `edited`), a fresh fixed-layout index of
+    // generation 0, and its marker.
     fulltext_test_layout::with(FulltextLayout::Fixed, || {
         let db = open_no_build(&dir, SCHEMA);
         let mut txn = db.storage().begin_txn();
@@ -330,7 +334,7 @@ fn a_rebuild_never_inherits_compact_rows_it_did_not_write() {
         db.storage().put_batch(&mut txn, &puts).unwrap();
         db.storage().commit(&mut txn).unwrap();
         db.update("Note", edited, fields(&[("title", s("gamma"))])).unwrap();
-        rewrite_markers_as_format_1(&db);
+        assert_markers_are_pre_98_bytes(&db);
     });
 
     let db = open(&dir);

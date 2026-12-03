@@ -9,10 +9,12 @@
 //! * [`build`] — the background backfill, generation bumps and drops;
 //! * [`analyzers`] — `english` stemming and stop words, analyzer switches;
 //! * [`queries`] — prefix terms, scan budgets, deadlines, visibility;
-//! * [`layout`] — the compact key layout and the migration to it (GH #98).
+//! * [`layout`] — the compact key layout and the migration to it (GH #98);
+//! * [`downgrade`] — a downgrade to an older release part-way through it.
 
 mod analyzers;
 mod build;
+mod downgrade;
 mod layout;
 mod queries;
 mod writes;

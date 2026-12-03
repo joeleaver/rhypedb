@@ -103,7 +103,13 @@ pub(in crate::database) fn plan_fulltext_open(
                         None => any_index_rows(storage, snapshot, type_id, field_id)?,
                     };
                     let generation = if stale {
-                        next_generation(storage, snapshot, type_id, field_id, prior.map(|m| m.generation))?
+                        next_generation(
+                            storage,
+                            snapshot,
+                            (type_id, field_id),
+                            (type_name, &field.name),
+                            prior.map(|m| m.generation),
+                        )?
                     } else {
                         0
                     };
@@ -241,15 +247,20 @@ fn any_index_rows(storage: &LsmTree, snapshot: u64, type_id: u64, field_id: u64)
 /// Rows of the current layout above the marker's generation exist only
 /// when the marker was lost or rewritten behind this build's back — a
 /// torn-write wipe, or an older rhypedb that did not know the current
-/// layout and rebuilt the index in its own. Nothing kept those rows in step
-/// with later writes, so the new generation must not reuse their number: the
-/// backfill would take them as already indexed. Walking the distinct
-/// generations costs one bounded probe each (there are only ever a few).
+/// layout, lost the marker and rebuilt the index in its own. Nothing kept
+/// those rows in step with later writes, so the new generation must not
+/// reuse their number: the backfill would take them as already indexed.
+/// Walking the distinct generations costs one bounded probe each (there are
+/// only ever a few).
+///
+/// A generation at `u32::MAX` leaves no number to move to; reusing one could
+/// serve rows of an older index, so that is an error (it can only come from
+/// a corrupt marker or key: a generation is used per rebuild).
 fn next_generation(
     storage: &LsmTree,
     snapshot: u64,
-    type_id: u64,
-    field_id: u64,
+    (type_id, field_id): (u64, u64),
+    (type_name, field): (&str, &str),
     prior: Option<u32>,
 ) -> EngineResult<u32> {
     let layout = build_layout();
@@ -280,7 +291,16 @@ fn next_generation(
             }
         }
     }
-    Ok(highest.map_or(0, |h| h.wrapping_add(1)))
+    match highest {
+        None => Ok(0),
+        Some(h) => h.checked_add(1).ok_or_else(|| {
+            EngineError::FulltextIndexCorrupt {
+                type_name: type_name.to_string(),
+                field: field.to_string(),
+                detail: format!("generation {h} leaves no generation for a rebuild"),
+            }
+        }),
+    }
 }
 
 /// The key layout new generations are built in: [`FulltextLayout::CURRENT`].

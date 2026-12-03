@@ -6,7 +6,9 @@ This page covers running and operating a `rhypedb-server` in practice: configura
 
 Opening a database with a release that changes what an analyzer does rebuilds every `@fulltext` index in the background, into a fresh generation. `.matches` on a field reports it as still building until its rebuild finishes (`GET /status` shows the progress); everything else, including writes, is unaffected, and nothing is lost. The 0.1 release that added the per-value word cap (`simple/2`, `english/3`) is such a change, so plan for search on a large corpus to be briefly unavailable after that upgrade.
 
-The release that shortened full-text index keys (GH #98) rebuilds every `@fulltext` index once in the same way, on its first open of a database whose indexes an earlier release built. The new keys take roughly 25 bytes less per indexed word of each document, so the index takes about a third less space. Opening that database with an earlier release afterwards rebuilds the indexes again in the earlier form, and the newer release rebuilds them back on its next open. Results are the same throughout.
+The release that shortened full-text index keys (GH #98) rebuilds every `@fulltext` index once in the same way, on its first open of a database whose indexes an earlier release built. The new keys take roughly 25 bytes less per indexed word of each document, so the index takes about a third less space. Opening that database with an earlier release afterwards, even before the rebuild has finished, rebuilds the indexes again in the earlier form, and the newer release rebuilds them back on its next open, removing the rows the earlier release left. Results are the same throughout. One case leaves rows behind: if you remove a field's `@fulltext` directive while running the earlier release, that field's newer-form rows stay on disk (unused) until the directive is added back.
+
+A schema that uses `@indexed(cover: false)` can't be opened by a release older than that parameter: its schema parser rejects it. Remove the parameter, and open the database once with the newer release, before you downgrade.
 
 ## Starting the server
 
