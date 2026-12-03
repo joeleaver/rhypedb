@@ -371,3 +371,39 @@ fn a_missing_object_aborts_with_or_without_rules() {
     }
     assert_eq!(ids(&db, "Label"), vec![label], "nothing applied");
 }
+
+/// Unlinking from a present source reports whether the edge was there, with
+/// rules on or off: the unlink is always guarded (so a missing source aborts,
+/// above), and a guard that passes must not change what it does.
+#[test]
+fn an_unlink_reports_whether_the_edge_existed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let plain = ExecContext::new(&db, None);
+    let ann = ruled(&db, "ann");
+    for (mode, ctx) in [("rules off", &plain), ("rules on", &ann)] {
+        let out = run(
+            ctx,
+            &format!(
+                r#"transaction {{
+                    let $m = Message.create({{ subject: "s", ownerUid: "ann" }});
+                    let $l = Label.create({{ name: "{mode}" }});
+                    Message.get($m).link(Label.get($l));
+                }}"#
+            ),
+        )
+        .unwrap();
+        let (m, l) = (created_id(&out.results[0]), created_id(&out.results[1]));
+        let unlink = format!("Message.get({m}).unlink(Label.get({l}))");
+        let out = run(ctx, &format!("transaction {{ {unlink}; {unlink} }}")).unwrap();
+        assert!(
+            matches!(
+                out.results[..],
+                [TxnOpOutput::Unlinked { existed: true }, TxnOpOutput::Unlinked { existed: false }]
+            ),
+            "{mode}: {:?}",
+            out.results
+        );
+        assert!(ids(&db, &format!("Message.get({m}).labels")).is_empty(), "{mode}");
+    }
+}
