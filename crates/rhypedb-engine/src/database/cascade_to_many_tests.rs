@@ -204,3 +204,62 @@ fn a_remove_source_keeps_its_edges_to_the_surviving_targets() {
     want.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     assert_eq!(summary(&drain(&rx)), want);
 }
+
+#[test]
+fn a_child_of_two_deleted_parents_loses_every_edge_and_only_survivors_hear() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let root = create(&db, "Node");
+    // n1 and n2 both die with root; n3 survives.
+    let n1 = linked(&db, "Node", "parents", &[root]);
+    let n2 = linked(&db, "Node", "parents", &[root]);
+    let n3 = create(&db, "Node");
+    let child = linked(&db, "Node", "parents", &[n1, n2, n3]);
+    let (_s, rx) = db.subscriptions().subscribe(SubscriptionFilter::all());
+
+    db.delete("Node", root).unwrap();
+
+    for id in [root, n1, n2, child] {
+        assert!(gone(&db, "Node", id));
+        assert_eq!(ids(&db, "Node", id, "parents"), [0u64; 0]);
+        assert_eq!(ids(&db, "Node", id, "children"), [0u64; 0]);
+    }
+    assert_eq!(ids(&db, "Node", n3, "children"), [0u64; 0]);
+    // Edges with both ends deleted get no event, however many paths reach them.
+    let mut want: Vec<_> = [root, n1, n2, child]
+        .into_iter()
+        .map(|id| (ChangeKind::Delete, "Node".to_string(), id, None))
+        .collect();
+    want.push((ChangeKind::Update, "Node".to_string(), n3, Some(unlink("children", "Node", child))));
+    want.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(summary(&drain(&rx)), want);
+}
+
+#[test]
+fn a_write_txn_cascade_deletes_the_childs_other_edges_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (p1, p2, p3) = (create(&db, "Post"), create(&db, "Post"), create(&db, "Post"));
+    let c = linked(&db, "Comment", "posts", &[p1, p3]);
+    let (_s, rx) = db.subscriptions().subscribe(SubscriptionFilter::all());
+
+    let mut tx = db.write_txn();
+    // Linked in this commit, then removed by the cascade: no reader ever saw
+    // the edge, so p2 hears nothing. p3's edge was committed: it hears the
+    // Unlink.
+    tx.link("Comment", c, "posts", p2, None);
+    tx.delete("Post", p1);
+    tx.commit().unwrap();
+
+    assert!(gone(&db, "Comment", c));
+    assert_eq!(ids(&db, "Comment", c, "posts"), [0u64; 0]);
+    assert_eq!(ids(&db, "Post", p2, "comments"), [0u64; 0]);
+    assert_eq!(ids(&db, "Post", p3, "comments"), [0u64; 0]);
+    let mut want = vec![
+        (ChangeKind::Delete, "Comment".to_string(), c, None),
+        (ChangeKind::Delete, "Post".to_string(), p1, None),
+        (ChangeKind::Update, "Post".to_string(), p3, Some(unlink("comments", "Comment", c))),
+    ];
+    want.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(summary(&drain(&rx)), want);
+}

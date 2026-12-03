@@ -529,7 +529,7 @@ impl DatabaseCore {
         //   1) Cover-extract: pull every forward 1:1 peer target id out
         //      of the parent-supplied cover blob via
         //      `find_u64_field_in_raw`. Skip parent's rel_id (handled
-        //      above). Mark covered.
+        //      below). Mark covered.
         //   2) Fallback `scan_prefix_raw` for relations not covered
         //      (many-relations always; forward 1:1 with no peer at the
         //      cover-write time).
