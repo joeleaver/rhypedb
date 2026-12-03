@@ -14,6 +14,13 @@ import { decodeHeadVersionPayload } from "./head.ts";
 import { type Query, type Row } from "./query.ts";
 import { type Origin, executeRequest, queryRequest } from "./origin.ts";
 import { isValidHeartbeatRequest } from "./subscribe-wire.ts";
+import {
+  type Transaction,
+  type TransactionResult,
+  decodeTransactionResult,
+  isLegacyTransactionRejection,
+  transactionRequest,
+} from "./txn.ts";
 import { AsyncSubscription, type SubscriptionConnectOptions, type SubscriptionFilter } from "./subscription.ts";
 import {
   FrameParser,
@@ -97,7 +104,18 @@ export type QueryResult =
   /** A ranked list (`.matches` / `.similar`): rows in rank order, each with its score. */
   | { kind: "scored"; rows: ScoredObject[] }
   | { kind: "single"; object: DecodedObject }
+  /** A `transaction { ... }` block: its commit version and per-operation results. */
+  | { kind: "transaction"; result: TransactionResult }
   | { kind: "done" };
+
+/** Options for [`AsyncClient#transaction`]. */
+export interface TransactionOptions {
+  /**
+   * A write origin stamped on every change event the transaction produces
+   * (see the write-origin methods). `null`/`undefined` = untagged.
+   */
+  origin?: Origin;
+}
 
 interface Pending {
   resolve: (frame: Frame) => void;
@@ -331,6 +349,31 @@ export class AsyncClient {
     return AsyncSubscription.open(this.#peerHost, this.#peerPort, this.#subOpts, filter);
   }
 
+  /**
+   * Commit `tx` atomically: every operation or none, at one commit version,
+   * with one change event per changed object (see `txn.ts`). If any
+   * operation fails (a unique field taken, an object missing, a guard that
+   * does not hold, a rules denial) nothing is applied and this rejects with
+   * a `server` error. Rejects before any I/O with `transaction_too_large`
+   * past the frame cap, and with `transactions_unsupported` when the server
+   * predates transactions.
+   */
+  async transaction(tx: Transaction, opts: TransactionOptions = {}): Promise<TransactionResult> {
+    const frame = await this.#roundTrip(Req.Transaction, transactionRequest(tx, opts.origin));
+    if (frame.kind === Resp.Transaction) return decode(() => decodeTransactionResult(frame.payload, tx));
+    if (frame.kind === Resp.Error) {
+      const err = serverError(frame.payload);
+      if (isLegacyTransactionRejection(err.message)) {
+        throw new RhypedbError(
+          "transactions_unsupported",
+          `the server predates write transactions (it answered: ${err.message})`,
+        );
+      }
+      throw err;
+    }
+    throw unexpected(frame.kind);
+  }
+
   // --- write origins ------------------------------------------------------
   //
   // Each `*WithOrigin` method is its untagged namesake with a write origin: an
@@ -463,6 +506,8 @@ function decodeQueryFrame(frame: Frame): QueryResult {
       return { kind: "scored", rows: decode(() => decodeRerankedPayload(frame.payload)) };
     case Resp.Single:
       return { kind: "single", object: decode(() => decodeSinglePayload(frame.payload)) };
+    case Resp.Transaction:
+      return { kind: "transaction", result: decode(() => decodeTransactionResult(frame.payload)) };
     case Resp.Done:
       return { kind: "done" };
     case Resp.Error:
@@ -488,7 +533,10 @@ function objectToRow<T>(obj: DecodedObject, score?: number, rerankScore?: number
   return row;
 }
 
-/** `objects` → rows; `scored` → rows with `score`; `single` → one row; `done` → empty. */
+/**
+ * `objects` → rows; `scored` → rows with `score`; `single` → one row;
+ * `transaction` → the objects its creates and updates return; `done` → empty.
+ */
 function flattenRows<T>(result: QueryResult): Row<T>[] {
   switch (result.kind) {
     case "objects":
@@ -497,6 +545,8 @@ function flattenRows<T>(result: QueryResult): Row<T>[] {
       return result.rows.map((r) => objectToRow<T>(r.object, r.score, r.rerankScore));
     case "single":
       return [objectToRow<T>(result.object)];
+    case "transaction":
+      return result.result.objects().map((o) => objectToRow<T>(o));
     case "done":
       return [];
   }
