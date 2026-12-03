@@ -1,7 +1,7 @@
 //! Crash-recovery fuzz harness for the vectorize queue + HNSW rebuild (Inc 4 +
 //! Inc 5 of the crash-fuzz epic, Overboard cmqshgpnx).
 //!
-//! Mirrors the storage harness (`rhypedb-storage/tests/crash_fuzz.rs`): a seeded,
+//! Mirrors the storage harness (`rhypedb-storage/tests/crash_fuzz/`): a seeded,
 //! deterministic workload is driven under [`crash_inject::catch_crash`] with one
 //! of the four `Vectorize*` sites armed to fire after N hits, then the data dir
 //! is faithfully torn down and cold-reopened, and a shadow-model oracle asserts
