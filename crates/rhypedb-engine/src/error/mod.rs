@@ -145,6 +145,27 @@ pub enum EngineError {
     #[error("full-text search on '{type_name}.{field}' exceeded its time budget")]
     FulltextDeadlineExceeded { type_name: String, field: String },
 
+    /// An ordered page was asked of an index the type does not declare
+    /// (`Database::ordered_page`). Declare it with a type-level `@index(...)`,
+    /// or sort with `Database::order_objects`.
+    #[error("type '{type_name}' declares no {wanted} for this ordered read")]
+    NoOrderedIndex { type_name: String, wanted: String },
+
+    /// A page cursor that is not one this server issued, or that belongs to
+    /// another ordering (type, field or direction). A client mistake.
+    #[error("invalid page cursor: {0}")]
+    InvalidPageCursor(String),
+
+    /// `order_by` named a field with no total order (`Json`, a relation or a
+    /// vector).
+    #[error("cannot order by '{type_name}.{field}': only scalar fields other than Json have an order")]
+    NotOrderable { type_name: String, field: String },
+
+    /// An ordered index disagrees with the objects it indexes: on-disk
+    /// corruption, or a bug.
+    #[error("ordered index corrupt for '{type_name}': {detail}")]
+    OrderedIndexCorrupt { type_name: String, detail: String },
+
     /// A posting row could not be decoded — on-disk corruption of the index.
     #[error("full-text index corrupt for '{type_name}.{field}': {detail}")]
     FulltextIndexCorrupt {

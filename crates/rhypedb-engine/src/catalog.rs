@@ -2735,6 +2735,17 @@ fn validate_field_type_change(
             },
         ));
     }
+    // An ordered index's entries encode the field's value in its current
+    // kind; the migration rewrites objects but not those entries.
+    if type_def.indexes.iter().any(|index| index.fields().any(|f| f == field_name)) {
+        return Err(EngineError::Catalog(
+            CatalogError::FieldTypeChangeDirectiveUnsupported {
+                qualified: qual,
+                directive: "@index",
+                planned_phase: "follow-on",
+            },
+        ));
+    }
     if field_entry.type_change_history.len() + 1 > MAX_TYPE_CHANGE_HISTORY {
         return Err(EngineError::Catalog(
             CatalogError::FieldTypeChangeHistoryCapExceeded {
