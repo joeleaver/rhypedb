@@ -59,6 +59,19 @@ pub fn parse_statement(input: &str) -> QueryResult<Statement> {
     Ok(statement)
 }
 
+/// Parse a predicate on its own, as `.filter(...)` takes it (`.rev == 3 && .open == true`).
+/// The wire form of a transaction writes an operation's guard this way.
+pub fn parse_predicate(input: &str) -> QueryResult<Predicate> {
+    let mut p = Parser::new(input);
+    p.skip_ws();
+    let predicate = p.parse_predicate()?;
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(p.error("unexpected trailing input"));
+    }
+    Ok(predicate)
+}
+
 struct Parser<'a> {
     input: &'a str,
     pos: usize,

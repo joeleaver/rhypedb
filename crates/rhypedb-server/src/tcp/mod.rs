@@ -50,7 +50,7 @@ pub(crate) async fn handle_connection_stream<R, W>(
     // Per-connection prepared statements (Postgres-style session scope): a parsed
     // query pinned by id for this connection, freed when it closes. Lock-free —
     // this task owns the map.
-    let mut prepared: HashMap<u64, Arc<rhypedb_query::ast::Query>> = HashMap::new();
+    let mut prepared: HashMap<u64, Arc<rhypedb_query::ast::Statement>> = HashMap::new();
     let mut prepared_bytes: usize = 0;
     let mut next_stmt_id: u64 = 1;
 
@@ -181,6 +181,7 @@ pub(crate) async fn handle_connection_stream<R, W>(
                     | protocol::REQ_EXECUTE_WITH_ORIGIN
                     | protocol::REQ_VECTOR_BATCH
                     | protocol::REQ_HEAD_VERSION
+                    | protocol::REQ_TRANSACTION
             )
         {
             let msg = "this connection has active subscriptions; open a separate \
@@ -290,6 +291,24 @@ pub(crate) async fn handle_connection_stream<R, W>(
                         .await
                         .map_err(|e| format!("{e}")),
                     Err(e) => Err(format!("parse error: {e}")),
+                };
+                if let Err(e) =
+                    write_query_result(writer, &mut response_buf, frame.req_id, response).await
+                {
+                    eprintln!("tcp write_frame error: {e}");
+                    return;
+                }
+            }
+            protocol::REQ_TRANSACTION => {
+                // An op list run as a `transaction { ... }` statement: same executor, same reply.
+                let response = match protocol::decode_transaction_request(&frame.payload) {
+                    Ok((ops, origin)) => match crate::txn::transaction_from_wire(ops) {
+                        Ok(statement) => run_query(&state, Arc::new(statement), principal.clone(), origin)
+                            .await
+                            .map_err(|e| format!("{e}")),
+                        Err(e) => Err(format!("{e}")),
+                    },
+                    Err(e) => Err(format!("decode: {e}")),
                 };
                 if let Err(e) =
                     write_query_result(writer, &mut response_buf, frame.req_id, response).await

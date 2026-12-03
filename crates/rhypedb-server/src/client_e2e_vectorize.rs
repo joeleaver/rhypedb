@@ -173,10 +173,7 @@ async fn http_create_batch_is_embedded() {
     let (status, Json(resp)) = handle_query(
         State(Arc::clone(&h.state)),
         axum::http::HeaderMap::new(),
-        Json(QueryRequest {
-            query: r#"Note.create_batch([{ body: "one" }, { body: "two" }])"#.into(),
-            origin: None,
-        }),
+        Json(QueryRequest::text(r#"Note.create_batch([{ body: "one" }, { body: "two" }])"#)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{:?}", resp.error);
@@ -196,7 +193,7 @@ async fn http_single_create_is_enqueued_exactly_once() {
     let (status, Json(resp)) = handle_query(
         State(Arc::clone(&h.state)),
         axum::http::HeaderMap::new(),
-        Json(QueryRequest { query: r#"Note.create({ body: "solo" })"#.into(), origin: None }),
+        Json(QueryRequest::text(r#"Note.create({ body: "solo" })"#)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{:?}", resp.error);

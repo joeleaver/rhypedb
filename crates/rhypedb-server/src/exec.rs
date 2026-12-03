@@ -18,7 +18,7 @@ use crate::state::AppState;
 /// blocking thread, and `query_slots` bounds how many run at once.
 pub(crate) async fn run_query(
     state: &Arc<AppState>,
-    query: Arc<rhypedb_query::ast::Query>,
+    query: Arc<rhypedb_query::ast::Statement>,
     principal: rhypedb_authz::Principal,
     origin: Option<u64>,
 ) -> Result<QueryOutput, RunQueryError> {
@@ -78,11 +78,11 @@ pub(crate) fn execute_query(
     execute_parsed(state, &query, principal, None).map_err(|e| format!("{e}"))
 }
 
-/// Execute an already-parsed query (the shared tail of `execute_query` and the
+/// Execute an already-parsed statement (the shared tail of `execute_query` and the
 /// binary protocol's prepared-statement `Execute` path).
 fn execute_parsed(
     state: &AppState,
-    query: &rhypedb_query::ast::Query,
+    query: &rhypedb_query::ast::Statement,
     principal: &rhypedb_authz::Principal,
     origin: Option<u64>,
 ) -> Result<QueryOutput, rhypedb_query::QueryError> {
@@ -99,5 +99,5 @@ fn execute_parsed(
         rules: state.rules.clone(),
         origin,
     };
-    rhypedb_query::executor::execute(&ctx, query)
+    rhypedb_query::executor::execute_statement(&ctx, query)
 }

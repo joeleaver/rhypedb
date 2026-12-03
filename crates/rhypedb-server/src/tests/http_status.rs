@@ -10,7 +10,7 @@ async fn status_of(state: &Arc<AppState>, query: &str) -> (StatusCode, String) {
     let (status, Json(resp)) = handle_query(
         State(Arc::clone(state)),
         axum::http::HeaderMap::new(),
-        Json(QueryRequest { query: query.into(), origin: None }),
+        Json(QueryRequest::text(query)),
     )
     .await;
     (status, resp.error.unwrap_or_default())
