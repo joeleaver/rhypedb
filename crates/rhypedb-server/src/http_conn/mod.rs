@@ -22,7 +22,11 @@
 //!    a socket open, or to make the server read without limit.
 //!
 //! Connections without the flag shut down at once, as before: an idle
-//! keep-alive connection closed by a graceful shutdown never lingers.
+//! keep-alive connection closed by a graceful shutdown never lingers. A
+//! connection that is lingering when a graceful shutdown starts delays it by at
+//! most [`LINGER_TIMEOUT`]. A connection hyper ends with an error (an IO or
+//! parse failure) is dropped without a shutdown, so it does not linger; there
+//! is no response to save then.
 //!
 //! [`serve_http`] wires both in; every HTTP listener the server runs must be
 //! served through it.
@@ -76,6 +80,9 @@ pub(crate) type HttpServe = Serve<
 
 /// Serve `app` on `listener` the way `axum::serve` does, plus the lingering
 /// close for responses sent before the request body was read.
+///
+/// Add every layer to `app` before passing it in: a response produced by a
+/// layer wrapped around the result would bypass [`close_if_body_unread`].
 pub(crate) fn serve_http(listener: TcpListener, app: Router) -> HttpServe {
     serve_lingering(LingeringListener::new(listener), app)
 }
