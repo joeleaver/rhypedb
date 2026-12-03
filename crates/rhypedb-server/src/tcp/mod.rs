@@ -6,17 +6,14 @@ mod reply;
 pub(crate) mod subscriptions;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::exec::run_query;
 use crate::state::AppState;
 use crate::{head, protocol};
 use reply::write_query_result;
-use subscriptions::{
-    write_event_push, write_sublagged, ConnEventSink, ConnSubscriptions, ServerPush, SubEntry,
-    EVENT_CHANNEL_CAP, MAX_SUBSCRIPTIONS_PER_CONN, MAX_SUBSCRIPTIONS_TOTAL,
-};
+use subscriptions::{write_event_push, write_heartbeat, write_sublagged, ConnSubscriptions};
 
 pub(crate) async fn handle_tcp_connection(
     socket: tokio::net::TcpStream,
@@ -57,20 +54,12 @@ pub(crate) async fn handle_connection_stream<R, W>(
     let mut prepared_bytes: usize = 0;
     let mut next_stmt_id: u64 = 1;
 
-    // Subscription state. The hub `Arc` is captured ONCE here: it is preserved
-    // across a hot-reload, so subscriptions keep delivering post-reload commits.
-    // `event_tx` is the producer side handed (cloned) to each subscription's
-    // bounded sink; we retain the original so `event_rx.recv()` never observes a
-    // closed channel for the connection's lifetime. `lag_signal` lets a sink wake
-    // the writer to emit a `SubLagged` even when no further event arrives.
-    let hub = state.db().subscriptions_arc();
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ServerPush>(EVENT_CHANNEL_CAP);
-    let lag_signal = Arc::new(tokio::sync::Notify::new());
-    let mut conn_subs = ConnSubscriptions {
-        hub: Arc::clone(&hub),
-        network_subs: Arc::clone(&state.network_subs),
-        subs: HashMap::new(),
-    };
+    // Subscription state (hub, sinks' channel, lag wake-up, heartbeat): see
+    // `ConnSubscriptions`. Its `Drop` unregisters every subscription on any exit.
+    let (mut conn_subs, mut event_rx) = ConnSubscriptions::new(&state);
+    // A separate handle, so the `select!` can wait on it while the heartbeat arm
+    // holds `conn_subs` mutably.
+    let lag_signal = Arc::clone(&conn_subs.lag_signal);
     // Once a connection issues a SUBSCRIBE it becomes a "subscription connection"
     // (sticky): the server may PUSH frames at any time, so the simple synchronous
     // request/response arms (query/prepare/execute/vector-batch) are refused to
@@ -86,8 +75,9 @@ pub(crate) async fn handle_connection_stream<R, W>(
         // interleave — only one branch's write runs to completion at a time):
         //   • an inbound client frame,
         //   • a server-pushed change event for one of this connection's subs,
-        //   • a lag wake-up (a sub overflowed and must emit `SubLagged`).
-        // The push/lag arms `continue`, which CANCELS the in-flight inbound read;
+        //   • a lag wake-up (a sub overflowed and must emit `SubLagged`),
+        //   • a heartbeat due (a subscriber asked for them; see `Heartbeat`).
+        // The push/lag/heartbeat arms `continue`, which CANCELS the in-flight inbound read;
         // `frame_reader` makes that safe by retaining partial bytes across the
         // cancellation. Shutdown is checked at this boundary only: an in-flight
         // request runs to its write before the next loop, so a graceful stop never
@@ -143,6 +133,13 @@ pub(crate) async fn handle_connection_stream<R, W>(
                             return;
                         }
                     }
+                }
+                continue;
+            }
+            _ = conn_subs.heartbeat_due() => {
+                if let Err(e) = write_heartbeat(writer, &mut response_buf).await {
+                    eprintln!("tcp heartbeat write error: {e}");
+                    return;
                 }
                 continue;
             }
@@ -463,140 +460,19 @@ pub(crate) async fn handle_connection_stream<R, W>(
                 }
             }
             protocol::REQ_SUBSCRIBE => {
-                // The subscribe frame's req_id is the subscription HANDLE: it tags
-                // every pushed Event/SubLagged for this stream and is the target of
-                // a later Unsubscribe.
-                let handle = frame.req_id;
-                let outcome: Result<(), String> = (|| {
-                    let filter = protocol::decode_subscribe_filter(&frame.payload)
-                        .map_err(|e| format!("decode: {e}"))?;
-                    // P4 subscribe authz: gate the `subscribe` op for the target type (P0-DBA-5).
-                    // A wildcard (no type) subscription can't be authorized under rules → deny. The
-                    // per-event READ filter (at dequeue) still gates every delivered event.
-                    if let Some(rules) = &state.rules {
-                        let allowed = match filter.type_name.as_deref() {
-                            Some(t) => rules
-                                .evaluate(
-                                    rhypedb_authz::Op::Subscribe,
-                                    t,
-                                    &principal,
-                                    &rhypedb_authz::EmptyResource,
-                                )
-                                .is_allow(),
-                            None => false,
-                        };
-                        if !allowed {
-                            return Err("subscribe denied by security rules".to_string());
-                        }
+                match conn_subs
+                    .handle_subscribe(writer, &mut response_buf, &state, &principal, &frame)
+                    .await
+                {
+                    Ok(registered) => subscription_mode |= registered,
+                    Err(e) => {
+                        eprintln!("tcp subscribe write error: {e}");
+                        return;
                     }
-                    if conn_subs.subs.len() >= MAX_SUBSCRIPTIONS_PER_CONN {
-                        return Err(format!(
-                            "too many subscriptions on this connection (max {MAX_SUBSCRIPTIONS_PER_CONN})"
-                        ));
-                    }
-                    if conn_subs.subs.contains_key(&handle) {
-                        return Err(format!(
-                            "subscription handle {handle} already in use on this connection"
-                        ));
-                    }
-                    // Reserve a process-wide slot with a CAS loop so the counter
-                    // never exceeds the cap even transiently (a fetch_add-then-back-out
-                    // would let `/status` momentarily report a value above the
-                    // documented ceiling). Race-safe across connections.
-                    let mut cur = state.network_subs.load(Ordering::Acquire);
-                    loop {
-                        if cur >= MAX_SUBSCRIPTIONS_TOTAL {
-                            return Err(format!(
-                                "server subscription limit reached (max {MAX_SUBSCRIPTIONS_TOTAL})"
-                            ));
-                        }
-                        match state.network_subs.compare_exchange_weak(
-                            cur,
-                            cur + 1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => break,
-                            Err(actual) => cur = actual,
-                        }
-                    }
-                    let lagged = Arc::new(AtomicBool::new(false));
-                    let sink = ConnEventSink {
-                        tx: event_tx.clone(),
-                        req_id: handle,
-                        lagged: Arc::clone(&lagged),
-                        lag_signal: Arc::clone(&lag_signal),
-                        events_dropped: Arc::clone(&state.events_dropped),
-                    };
-                    let sub_id = hub.subscribe_sink(filter, Box::new(sink));
-                    conn_subs.subs.insert(handle, SubEntry { sub_id, lagged });
-                    Ok(())
-                })();
-
-                let write_result = match outcome {
-                    Ok(()) => {
-                        subscription_mode = true;
-                        protocol::write_frame_buffered(
-                            writer,
-                            &mut response_buf,
-                            handle,
-                            protocol::RESP_SUBSCRIBED,
-                            |_| {},
-                        )
-                        .await
-                    }
-                    Err(msg) => {
-                        protocol::write_frame_buffered(
-                            writer,
-                            &mut response_buf,
-                            handle,
-                            protocol::RESP_ERROR,
-                            |buf| protocol::encode_error_payload_into(&msg, buf),
-                        )
-                        .await
-                    }
-                };
-                if let Err(e) = write_result {
-                    eprintln!("tcp subscribe write error: {e}");
-                    return;
                 }
             }
             protocol::REQ_UNSUBSCRIBE => {
-                let write_result = match protocol::decode_unsubscribe_payload(&frame.payload) {
-                    Ok(target) if conn_subs.remove(target) => {
-                        protocol::write_frame_buffered(
-                            writer,
-                            &mut response_buf,
-                            frame.req_id,
-                            protocol::RESP_DONE,
-                            |_| {},
-                        )
-                        .await
-                    }
-                    Ok(target) => {
-                        let msg = format!("no active subscription with handle {target}");
-                        protocol::write_frame_buffered(
-                            writer,
-                            &mut response_buf,
-                            frame.req_id,
-                            protocol::RESP_ERROR,
-                            |buf| protocol::encode_error_payload_into(&msg, buf),
-                        )
-                        .await
-                    }
-                    Err(e) => {
-                        let msg = format!("decode: {e}");
-                        protocol::write_frame_buffered(
-                            writer,
-                            &mut response_buf,
-                            frame.req_id,
-                            protocol::RESP_ERROR,
-                            |buf| protocol::encode_error_payload_into(&msg, buf),
-                        )
-                        .await
-                    }
-                };
-                if let Err(e) = write_result {
+                if let Err(e) = conn_subs.handle_unsubscribe(writer, &mut response_buf, &frame).await {
                     eprintln!("tcp unsubscribe write error: {e}");
                     return;
                 }

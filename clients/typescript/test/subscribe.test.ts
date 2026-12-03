@@ -1,81 +1,17 @@
-//! Subscription tests against a wire-faithful mock. `AsyncClient.subscribe`
-//! opens a SECOND, dedicated connection (separate from the query connection), so
-//! each mock here accepts two connections: the idle query connection first, then
-//! the subscription connection it drives.
-//!
-//! The real server guarantees RESP_SUBSCRIBED precedes any event, so the mock
-//! acks first and only then pushes events (via `afterAck`).
+//! Subscription tests against a wire-faithful mock (see `support/sub-server.ts`:
+//! the mock accepts the idle query connection, then drives the subscription
+//! connection). Heartbeats are covered in `heartbeat.test.ts`.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, type Server, type Socket } from "node:net";
+import { createServer } from "node:net";
 
 import { AsyncClient } from "../src/client.ts";
 import { SubscriptionFilter, type Notification } from "../src/subscription.ts";
 import { RhypedbError } from "../src/errors.ts";
-import {
-  EVENT_FORMAT_TAG,
-  FrameParser,
-  Req,
-  Resp,
-  encodeFrame,
-  type Frame,
-} from "../src/wire.ts";
-
-function eventPayload(kind: string, typeName: string, id: bigint, version: bigint, withFields = true): Buffer {
-  const we: Record<string, unknown> = {
-    v: EVENT_FORMAT_TAG,
-    kind,
-    type: typeName,
-    id: id.toString(),
-    version: version.toString(),
-  };
-  if (withFields) we.fields = { name: "Ada" };
-  return Buffer.from(JSON.stringify(we), "utf8");
-}
-
-/** Spawn a mock accepting the (idle) query conn, then the subscription conn. */
-function spawnSubServer(script: (sub: Socket) => void): Promise<{ port: number; server: Server }> {
-  let nthConn = 0;
-  const server = createServer((sock) => {
-    nthConn += 1;
-    sock.on("error", () => {});
-    if (nthConn === 1) {
-      sock.on("data", () => {}); // the client's request/response connection — idle here
-      return;
-    }
-    script(sock);
-  });
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
-      const a = server.address();
-      if (a === null || typeof a === "string") throw new Error("no port");
-      resolve({ port: a.port, server });
-    });
-  });
-}
-
-/** Ack the SUBSCRIBE, run `afterAck` (push events), route later frames to `onFrame`. */
-function ackSubscribe(
-  sub: Socket,
-  opts: { afterAck?: () => void; onFrame?: (f: Frame) => void } = {},
-): void {
-  const parser = new FrameParser();
-  let acked = false;
-  sub.on("data", (chunk: Buffer) => {
-    parser.push(chunk);
-    for (let f = parser.next(); f !== null; f = parser.next()) {
-      if (!acked) {
-        acked = true;
-        assert.equal(f.kind, Req.Subscribe);
-        sub.write(encodeFrame(f.reqId, Resp.Subscribed, Buffer.alloc(0)));
-        opts.afterAck?.();
-      } else {
-        opts.onFrame?.(f);
-      }
-    }
-  });
-}
+import { EVENT_FORMAT_TAG } from "../src/subscribe-wire.ts";
+import { FrameParser, Req, Resp, encodeFrame } from "../src/wire.ts";
+import { ackSubscribe, eventPayload, spawnSubServer } from "./support/sub-server.ts";
 
 test("iterates create/lagged/delete then ends on close", async () => {
   const { port, server } = await spawnSubServer((sub) => {

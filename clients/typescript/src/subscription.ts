@@ -12,28 +12,44 @@
 //! [`lagged`](Notification) notification means the server's bounded buffer
 //! overflowed (or it is shutting down) and ≥1 event was dropped — reconcile by
 //! re-querying with the [`AsyncClient`].
+//!
+//! Liveness: by default each subscription asks the server for heartbeats (see
+//! `ClientOptions.subscriptionHeartbeatMs`). Once the server grants an
+//! interval, a subscription that receives no bytes for three intervals ends
+//! with a `heartbeat_timeout` error, so a half-open connection (a NAT or
+//! firewall dropped the flow, or the server vanished without a FIN or RST) is
+//! detected instead of looking like a quiet feed forever. Heartbeat frames are
+//! never surfaced to the iterator.
 
 import { type Socket } from "node:net";
+import { performance } from "node:perf_hooks";
 
-import { dialSocket } from "./dial.ts";
+import { type DialOptions, dialSocket } from "./dial.ts";
 import { RhypedbError } from "./errors.ts";
 import {
   EVENT_FORMAT_TAG,
-  FrameParser,
-  Req,
-  Resp,
-  encodeFrame,
+  HEARTBEAT_MISSES,
   encodeSubscribeFilter,
   encodeUnsubscribePayload,
   decodeEventPayload,
-  decodeErrorPayload,
+  decodeSubscribedPayload,
+  isLegacyHeartbeatRejection,
   type ChangeKind,
-  type Frame,
   type WireEdge,
   type WireEvent,
-} from "./wire.ts";
+} from "./subscribe-wire.ts";
+import { FrameParser, Req, Resp, encodeFrame, decodeErrorPayload, type Frame } from "./wire.ts";
 
-export type { ChangeKind } from "./wire.ts";
+export type { ChangeKind } from "./subscribe-wire.ts";
+
+/** How a subscription connection is dialed and negotiated (resolved client options). */
+export interface SubscriptionConnectOptions extends DialOptions {
+  /** The heartbeat interval to ask the server for, in ms; `undefined` = none. */
+  heartbeatMs: number | undefined;
+}
+
+/** The longest delay `setTimeout` honours (2^31-1 ms); longer ones fire at once. */
+const MAX_TIMER_DELAY_MS = 0x7fff_ffff;
 
 /** A filter selecting which change events a subscription receives. */
 export class SubscriptionFilter {
@@ -206,8 +222,9 @@ interface Waiter {
  * `AsyncIterableIterator` of [`Notification`]s. Iterate with `for await`, or call
  * [`next`](AsyncSubscription#next) directly.
  *
- * A socket/framing error or an unexpected frame ends the stream, surfaced once as
- * a rejected `next()` then `{ done: true }`. A malformed *event payload* rejects
+ * A socket/framing error, an unexpected frame, or (with heartbeats) three
+ * heartbeat intervals of silence (`heartbeat_timeout`) ends the stream, surfaced
+ * once as a rejected `next()` then `{ done: true }`. A malformed *event payload* rejects
  * that one `next()` with a `decode` error but leaves the subscription live (the
  * framing is intact) — call `next()` again to continue. Breaking a `for await`
  * loop calls [`return`](AsyncSubscription#return), which closes the connection
@@ -231,9 +248,20 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
   #ackReject!: (e: unknown) => void;
   readonly #ackReady: Promise<void>;
   #unsub: { resolve: () => void; reject: (e: unknown) => void } | null = null;
+  readonly #filter: SubscriptionFilter;
+  /** The heartbeat interval asked for and not yet answered; cleared on an old server's rejection. */
+  #heartbeatRequested: number | undefined;
+  /** The interval the server granted in its ack, or `undefined` if it sends no heartbeats. */
+  #heartbeatGranted: number | undefined;
+  /** The liveness deadline timer, armed once the server grants an interval. */
+  #deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  /** `performance.now()` at the last received chunk. */
+  #lastReceivedAt = 0;
 
-  private constructor(socket: Socket, filter: SubscriptionFilter) {
+  private constructor(socket: Socket, filter: SubscriptionFilter, heartbeatMs: number | undefined) {
     this.#socket = socket;
+    this.#filter = filter;
+    this.#heartbeatRequested = heartbeatMs;
     this.#excludeOrigin = filter.excludeOrigin;
     this.#ackReady = new Promise<void>((resolve, reject) => {
       this.#ackResolve = resolve;
@@ -242,23 +270,30 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
     socket.on("data", (chunk: Buffer) => this.#onData(chunk));
     socket.on("error", (e: Error) => this.#terminate(new RhypedbError("io", e.message)));
     socket.on("close", () => this.#terminate(new RhypedbError("io", "subscription connection closed")));
-    // The SUBSCRIBE frame's req_id is the subscription handle.
-    socket.write(encodeFrame(this.#handle, Req.Subscribe, encodeSubscribeFilter(filter)), (err) => {
-      if (err) this.#terminate(new RhypedbError("io", err.message));
-    });
+    this.#sendSubscribe();
   }
 
   /** Dial a fresh connection and run the SUBSCRIBE handshake (crate-internal). */
   static async open(
     host: string,
     port: number,
-    connectTimeoutMs: number | undefined,
+    opts: SubscriptionConnectOptions,
     filter: SubscriptionFilter,
   ): Promise<AsyncSubscription> {
-    const socket = await dialSocket(host, port, connectTimeoutMs);
-    const sub = new AsyncSubscription(socket, filter);
+    const socket = await dialSocket(host, port, opts);
+    const sub = new AsyncSubscription(socket, filter, opts.heartbeatMs);
     await sub.#ackReady; // rejects on RESP_ERROR / unexpected / socket error
     return sub;
+  }
+
+  /**
+   * The heartbeat interval the server granted, in milliseconds, or `undefined`
+   * when this subscription runs without heartbeats (none asked for, or a server
+   * that predates them). With an interval, three intervals of silence end the
+   * subscription with a `heartbeat_timeout` error.
+   */
+  get heartbeatIntervalMs(): number | undefined {
+    return this.#heartbeatGranted;
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<Notification> {
@@ -314,6 +349,7 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
     if (this.#terminated) return;
     this.#terminated = true;
     this.#ended = true;
+    this.#clearDeadline();
     this.#fatal = null; // intentional close — don't surface a stale error
     if (this.#unsub) {
       this.#unsub.reject(new RhypedbError("closed", "subscription closed"));
@@ -333,7 +369,21 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
 
   // --- internals ----------------------------------------------------------
 
+  /** Send SUBSCRIBE (its req_id is the subscription handle), with the heartbeat request if one is pending. */
+  #sendSubscribe(): void {
+    const payload = encodeSubscribeFilter({
+      typeName: this.#filter.typeName,
+      objectId: this.#filter.objectId,
+      kinds: this.#filter.kinds,
+      heartbeatMs: this.#heartbeatRequested,
+    });
+    this.#socket.write(encodeFrame(this.#handle, Req.Subscribe, payload), (err) => {
+      if (err) this.#terminate(new RhypedbError("io", err.message));
+    });
+  }
+
   #onData(chunk: Buffer): void {
+    this.#lastReceivedAt = performance.now(); // any received byte proves the connection alive
     this.#parser.push(chunk);
     try {
       for (let frame = this.#parser.next(); frame !== null; frame = this.#parser.next()) {
@@ -348,12 +398,34 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
 
   #classify(frame: Frame): void {
     if (this.#terminated) return; // torn down — ignore any trailing frames in the batch
+    // A connection-level liveness push: it has done its job by arriving (see
+    // #onData). Never surfaced, whatever state the subscription is in.
+    if (frame.kind === Resp.Heartbeat) return;
     if (this.#awaitingAck) {
       this.#awaitingAck = false;
       if (frame.kind === Resp.Subscribed) {
+        let granted: number | undefined;
+        try {
+          granted = decodeSubscribedPayload(frame.payload);
+        } catch (e) {
+          this.#ackReject(new RhypedbError("decode", (e as Error).message));
+          this.#endClean();
+          return;
+        }
+        this.#heartbeatRequested = undefined;
+        this.#heartbeatGranted = granted;
+        if (granted !== undefined) this.#armDeadline();
         this.#ackResolve();
       } else if (frame.kind === Resp.Error) {
         const e = serverErrorFrom(frame.payload);
+        if (this.#heartbeatRequested !== undefined && isLegacyHeartbeatRejection(e.message)) {
+          // A server that predates heartbeats rejected the flag and registered
+          // nothing: subscribe again, plainly, on the same connection.
+          this.#heartbeatRequested = undefined;
+          this.#awaitingAck = true;
+          this.#sendSubscribe();
+          return;
+        }
         this.#ackReject(e);
         this.#endClean();
       } else {
@@ -420,10 +492,52 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
     }
   }
 
+  /**
+   * Arm the liveness deadline: [`HEARTBEAT_MISSES`] granted intervals with no
+   * bytes received end the subscription with `heartbeat_timeout`. Rather than
+   * re-arming a timer per chunk, #onData stamps the arrival time and the timer
+   * re-checks it when it fires. Each wait is capped at `setTimeout`'s maximum,
+   * so an (out-of-spec) huge grant still waits its full deadline. The timer is
+   * unref'd: the socket, not the deadline, is what keeps the process alive.
+   */
+  #armDeadline(): void {
+    const deadlineMs = HEARTBEAT_MISSES * this.#heartbeatGranted!;
+    this.#lastReceivedAt = performance.now();
+    const check = (): void => {
+      this.#deadlineTimer = null;
+      if (this.#terminated) return;
+      const silentMs = performance.now() - this.#lastReceivedAt;
+      if (silentMs >= deadlineMs) {
+        this.#terminate(
+          new RhypedbError(
+            "heartbeat_timeout",
+            `no data from the server for ${Math.round(silentMs)} ms ` +
+              `(${HEARTBEAT_MISSES} heartbeat intervals of ${this.#heartbeatGranted} ms): connection presumed dead`,
+          ),
+        );
+        return;
+      }
+      schedule(deadlineMs - silentMs);
+    };
+    const schedule = (delayMs: number): void => {
+      this.#deadlineTimer = setTimeout(check, Math.min(Math.ceil(delayMs), MAX_TIMER_DELAY_MS));
+      this.#deadlineTimer.unref();
+    };
+    schedule(deadlineMs);
+  }
+
+  #clearDeadline(): void {
+    if (this.#deadlineTimer !== null) {
+      clearTimeout(this.#deadlineTimer);
+      this.#deadlineTimer = null;
+    }
+  }
+
   /** A socket/framing failure: tear down, surface the error once, fail any waiters. */
   #terminate(err: RhypedbError): void {
     if (this.#terminated || this.#ended) return;
     this.#terminated = true;
+    this.#clearDeadline();
     if (this.#unsub) {
       this.#unsub.reject(err);
       this.#unsub = null;
@@ -445,6 +559,7 @@ export class AsyncSubscription implements AsyncIterableIterator<Notification> {
   #endClean(): void {
     this.#ended = true;
     this.#terminated = true;
+    this.#clearDeadline();
     try {
       this.#socket.destroy();
     } catch {

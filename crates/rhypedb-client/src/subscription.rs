@@ -13,15 +13,68 @@
 //! cascade-deleted edge-only row omits them). A [`Notification::Lagged`] means the
 //! server's bounded buffer overflowed (or it is shutting down) and ≥1 event was
 //! dropped — reconcile by re-querying current state with the [`Client`](crate::Client).
+//!
+//! A quiet subscription and a dead one look the same on the wire unless the
+//! server heartbeats. So a subscription asks for heartbeats (see
+//! [`ClientConfig::subscription_heartbeat`](crate::ClientConfig::subscription_heartbeat)),
+//! and when the server grants them, hearing nothing for
+//! [`HEARTBEAT_MISSES`](protocol::HEARTBEAT_MISSES) intervals ends the
+//! subscription with [`Error::HeartbeatTimeout`].
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rhypedb_wire::protocol::{self, sync as wire_sync, WireEvent};
 use rhypedb_subscribe::{ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 
+use crate::config::{self, ClientConfig};
 use crate::{server_error, Error, Result};
+
+/// The subscribe frame's `req_id`, which becomes the subscription HANDLE. One
+/// subscription per connection, so a fixed handle of 1 is sufficient.
+pub(crate) const HANDLE: u32 = 1;
+
+/// What a reply to a `SUBSCRIBE` means.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Ack {
+    /// Subscribed; with the granted heartbeat interval, if the server heartbeats.
+    Subscribed(Option<Duration>),
+    /// The server predates heartbeats and refused the heartbeat flag; nothing
+    /// was registered. Resend the subscribe without asking for heartbeats.
+    RetryWithoutHeartbeat,
+}
+
+/// Classify the reply to a `SUBSCRIBE` that did (`asked_heartbeat`) or did not
+/// ask for heartbeats. Shared by the sync and async handshakes.
+pub(crate) fn classify_ack(frame: &protocol::Frame, asked_heartbeat: bool) -> Result<Ack> {
+    match frame.kind {
+        protocol::RESP_SUBSCRIBED => {
+            let granted = protocol::decode_subscribed_payload(&frame.payload)
+                .map_err(|e| Error::Deserialize(e.to_string()))?;
+            Ok(Ack::Subscribed(
+                granted.map(|ms| Duration::from_millis(u64::from(ms))),
+            ))
+        }
+        // An old server replies ERROR to an unknown SUBSCRIBE kind ⇒
+        // "subscriptions unsupported"; cap/validation failures land here too.
+        // One that knows subscriptions but not heartbeats rejects the flag.
+        protocol::RESP_ERROR => match server_error(&frame.payload) {
+            Error::Server(msg) if asked_heartbeat && protocol::is_legacy_heartbeat_rejection(&msg) => {
+                Ok(Ack::RetryWithoutHeartbeat)
+            }
+            e => Err(e),
+        },
+        other => Err(Error::UnexpectedResponse(other)),
+    }
+}
+
+/// How long a subscription granted `heartbeat` may hear nothing before it
+/// declares the connection dead.
+pub(crate) fn silence_deadline(heartbeat: Duration) -> Duration {
+    heartbeat * protocol::HEARTBEAT_MISSES
+}
 
 /// One message delivered over a [`Subscription`].
 #[derive(Debug, Clone, PartialEq)]
@@ -160,9 +213,18 @@ fn edge_from_wire(e: protocol::WireEdge) -> Result<Option<EdgeChange>> {
 /// open until it too is dropped. For deterministic teardown while a stopper
 /// exists, call [`SubscriptionStopper::stop`] (it actively shuts the connection
 /// down) or [`unsubscribe`](Self::unsubscribe).
+///
+/// With a granted heartbeat (see [`heartbeat_interval`](Self::heartbeat_interval)),
+/// a connection that stays silent for
+/// [`HEARTBEAT_MISSES`](protocol::HEARTBEAT_MISSES) intervals ends the
+/// subscription with [`Error::HeartbeatTimeout`]: the connection is presumed
+/// dead, so resubscribe and reconcile.
 #[derive(Debug)]
 pub struct Subscription {
     stream: TcpStream,
+    /// The granted heartbeat interval, or `None` when the server does not
+    /// heartbeat (none asked for, or a server that predates heartbeats).
+    heartbeat: Option<Duration>,
     /// The subscription handle (the `SUBSCRIBE` frame's `req_id`); the server
     /// tags every pushed frame with it and it is the `UNSUBSCRIBE` target.
     handle: u32,
@@ -181,62 +243,70 @@ impl Subscription {
     /// live subscription. (Crate-internal; reached via
     /// [`Client::subscribe`](crate::Client::subscribe).)
     ///
-    /// `connect_timeout` bounds establishing the connection (like
-    /// [`Client::connect`](crate::Client::connect)). The configured `read_timeout`
-    /// is deliberately NOT applied: a subscription blocks waiting for sparse
-    /// server pushes, so a finite per-read deadline would tear it down between
-    /// events. Cancel a blocked read with a [`SubscriptionStopper`] instead.
+    /// The connection uses `config`'s `connect_timeout`, `keepalive` and
+    /// `write_timeout`. Its `read_timeout` bounds only the handshake: afterwards
+    /// a read waits for sparse server pushes, bounded by the heartbeat deadline
+    /// when the server heartbeats and otherwise not at all (cancel a blocked read
+    /// with a [`SubscriptionStopper`]).
     pub(crate) fn open(
         addr: SocketAddr,
-        connect_timeout: Option<Duration>,
-        write_timeout: Option<Duration>,
+        config: &ClientConfig,
         filter: &SubscriptionFilter,
     ) -> Result<Self> {
-        let mut stream = match connect_timeout {
-            Some(t) => TcpStream::connect_timeout(&addr, t).map_err(Error::Connect)?,
-            None => TcpStream::connect(addr).map_err(Error::Connect)?,
-        };
-        stream.set_nodelay(true).map_err(Error::Connect)?;
-        // The write timeout guards the SUBSCRIBE/UNSUBSCRIBE sends; the READ side
-        // stays blocking with no timeout — a subscription waits for events, and a
-        // blocked read is cancelled via a SubscriptionStopper, not a deadline.
+        let mut stream = config::dial(addr, config)?;
         stream
-            .set_write_timeout(write_timeout)
+            .set_write_timeout(config.write_timeout)
             .map_err(Error::Connect)?;
-
-        // The subscribe frame's req_id is the subscription HANDLE. One
-        // subscription per connection, so a fixed handle of 1 is sufficient.
-        const HANDLE: u32 = 1;
-        let payload = protocol::encode_subscribe_filter(filter);
-        wire_sync::write_frame(&mut stream, HANDLE, protocol::REQ_SUBSCRIBE, &payload)
+        stream
+            .set_read_timeout(config.read_timeout)
+            .map_err(Error::Connect)?;
+        let heartbeat = handshake(&mut stream, filter, config.heartbeat_request_ms())?;
+        // From here on a read is bounded only by the heartbeat deadline. The
+        // socket timeout fires when NO bytes arrive for that long, which is the
+        // liveness signal we want (any traffic proves the peer alive).
+        stream
+            .set_read_timeout(heartbeat.map(silence_deadline))
             .map_err(Error::Io)?;
+        Ok(Subscription {
+            stream,
+            heartbeat,
+            handle: HANDLE,
+            exclude_origin: filter.exclude_origin,
+            ended: false,
+        })
+    }
 
-        // The ack is guaranteed to precede any event: the server registers the
-        // sink and writes RESP_SUBSCRIBED within one inbound-frame handler, before
-        // it ever drains the event channel.
-        let frame = wire_sync::read_frame(&mut stream).map_err(Error::Io)?;
-        match frame.kind {
-            protocol::RESP_SUBSCRIBED => Ok(Subscription {
-                stream,
-                handle: HANDLE,
-                exclude_origin: filter.exclude_origin,
-                ended: false,
-            }),
-            // An old server replies ERROR to an unknown SUBSCRIBE kind ⇒
-            // "subscriptions unsupported"; cap/validation failures land here too.
-            protocol::RESP_ERROR => Err(server_error(&frame.payload)),
-            other => Err(Error::UnexpectedResponse(other)),
+    /// The heartbeat interval the server granted, or `None` when it does not
+    /// heartbeat this subscription (none was asked for, or the server predates
+    /// heartbeats, in which case a half-open connection is not detected unless
+    /// [`ClientConfig::keepalive`] catches it).
+    pub fn heartbeat_interval(&self) -> Option<Duration> {
+        self.heartbeat
+    }
+
+    /// Map a read error: with heartbeats, a socket read timeout means the
+    /// connection went silent past the deadline.
+    fn read_error(&self, e: io::Error) -> Error {
+        match self.heartbeat {
+            Some(hb) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Error::HeartbeatTimeout(silence_deadline(hb))
+            }
+            _ => Error::Io(e),
         }
     }
 
     /// Block until the next [`Notification`] arrives.
     ///
-    /// This blocks **indefinitely** waiting for a server push (no read deadline —
-    /// see [`open`](Self::open)); to interrupt a blocked call from another thread,
-    /// use a [`SubscriptionStopper`]. Returns [`Error::Io`] on end-of-stream or a
-    /// socket error (and latches the subscription ended); a malformed event
-    /// payload also returns an error but leaves the subscription live (framing
-    /// intact). After the subscription has ended, returns [`Error::Closed`].
+    /// This blocks until a server push arrives. With a granted heartbeat it fails
+    /// with [`Error::HeartbeatTimeout`] once the connection has been silent for
+    /// [`HEARTBEAT_MISSES`](protocol::HEARTBEAT_MISSES) intervals; without one it
+    /// can block **indefinitely**. To interrupt a blocked call from another
+    /// thread, use a [`SubscriptionStopper`]. Returns [`Error::Io`] on
+    /// end-of-stream or a socket error (and latches the subscription ended, as a
+    /// heartbeat timeout does); a malformed event payload also returns an error
+    /// but leaves the subscription live (framing intact). After the subscription
+    /// has ended, returns [`Error::Closed`]. Heartbeat frames are consumed here
+    /// and never surface as notifications.
     ///
     /// If the filter set [`excluding_origin`](SubscriptionFilter::excluding_origin),
     /// events whose `origin` matches are dropped here (the server still sends them)
@@ -250,10 +320,11 @@ impl Subscription {
                 Ok(f) => f,
                 Err(e) => {
                     self.ended = true;
-                    return Err(Error::Io(e));
+                    return Err(self.read_error(e));
                 }
             };
             match frame.kind {
+                protocol::RESP_HEARTBEAT => continue,
                 protocol::RESP_EVENT => {
                     // Payload-decode failure (framing intact) → surface but stay live.
                     let wire = protocol::decode_event_payload(&frame.payload).map_err(Error::Io)?;
@@ -299,8 +370,9 @@ impl Subscription {
     /// the explicit ack.)
     ///
     /// Like [`next_event`](Self::next_event), the drain reads block until the
-    /// server responds or closes the connection; on a hung server it blocks until
-    /// a [`SubscriptionStopper`] (obtained beforehand) closes the socket.
+    /// server responds or closes the connection, bounded by the heartbeat
+    /// deadline when there is one; on a hung server without heartbeats it blocks
+    /// until a [`SubscriptionStopper`] (obtained beforehand) closes the socket.
     pub fn unsubscribe(mut self) -> Result<()> {
         wire_sync::write_frame(
             &mut self.stream,
@@ -312,13 +384,40 @@ impl Subscription {
         // Events queued before the server processed the UNSUBSCRIBE arrive ahead
         // of the DONE ack — discard them until the ack (or an error).
         loop {
-            let frame = wire_sync::read_frame(&mut self.stream).map_err(Error::Io)?;
+            let frame = wire_sync::read_frame(&mut self.stream).map_err(|e| self.read_error(e))?;
             match frame.kind {
                 protocol::RESP_DONE => return Ok(()),
-                protocol::RESP_EVENT | protocol::RESP_SUBLAGGED => continue,
+                protocol::RESP_EVENT | protocol::RESP_SUBLAGGED | protocol::RESP_HEARTBEAT => continue,
                 protocol::RESP_ERROR => return Err(server_error(&frame.payload)),
                 other => return Err(Error::UnexpectedResponse(other)),
             }
+        }
+    }
+}
+
+/// Run the `SUBSCRIBE` handshake on a fresh blocking connection, asking for
+/// `heartbeat_ms` if set, and return the granted heartbeat. Against a server
+/// that predates heartbeats, resend the subscribe without the request (the
+/// rejected one registered nothing) and return `None`.
+///
+/// The ack is guaranteed to precede any event: the server registers the sink
+/// and writes `RESP_SUBSCRIBED` within one inbound-frame handler, before it
+/// ever drains the event channel.
+fn handshake(
+    stream: &mut TcpStream,
+    filter: &SubscriptionFilter,
+    heartbeat_ms: Option<u32>,
+) -> Result<Option<Duration>> {
+    let mut request = heartbeat_ms;
+    loop {
+        let payload = protocol::encode_subscribe_request(filter, request);
+        wire_sync::write_frame(stream, HANDLE, protocol::REQ_SUBSCRIBE, &payload)
+            .map_err(Error::Io)?;
+        let frame = wire_sync::read_frame(stream).map_err(Error::Io)?;
+        match classify_ack(&frame, request.is_some())? {
+            Ack::Subscribed(granted) => return Ok(granted),
+            // Only reachable while still asking, so this loops at most twice.
+            Ack::RetryWithoutHeartbeat => request = None,
         }
     }
 }

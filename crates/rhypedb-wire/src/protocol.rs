@@ -19,7 +19,7 @@
 //! | 0x03 | VectorBatch | see `decode_vector_batch_payload`        |
 //! | 0x04 | Prepare     | `[q_len: u32 BE][utf8 query]` (same as Query) |
 //! | 0x05 | Execute     | `[stmt_id: u64 BE]`                      |
-//! | 0x06 | Subscribe   | filter (see `decode_subscribe_filter`)   |
+//! | 0x06 | Subscribe   | filter (see `decode_subscribe_request`)  |
 //! | 0x07 | Unsubscribe | `[sub_req_id: u32 BE]`                    |
 //! | 0x08 | Auth        | raw UTF-8 JWT (the whole payload)        |
 //! | 0x09 | QueryWithOrigin   | `[origin: u64 BE]` + a Query payload |
@@ -49,12 +49,13 @@
 //! | 0x83 | Error     | `[msg_len: u32 BE][utf8 msg]`                      |
 //! | 0x84 | Pong      | empty                                              |
 //! | 0x85 | Prepared  | `[stmt_id: u64 BE]`                                |
-//! | 0x86 | Subscribed| empty (reply to Subscribe; ack by `req_id`)        |
+//! | 0x86 | Subscribed| empty, or `[granted_ms: u32 BE]` if a heartbeat was asked for |
 //! | 0x87 | Event     | UTF-8 JSON of a `WireEvent` (server-PUSHED)        |
 //! | 0x88 | SubLagged | empty (server-PUSHED; see Subscriptions)           |
 //! | 0x89 | Scored    | ranked list (see `RESP_SCORED`)                    |
 //! | 0x8A | Reranked  | ranked list with rerank scores (see `RESP_RERANKED`) |
 //! | 0x8B | HeadVersion | `[version: u64 BE]` (reply to HeadVersion)       |
+//! | 0x8C | Heartbeat | empty, `req_id = 0` (server-PUSHED; see the [`heartbeat`] module) |
 //!
 //! # Subscriptions (server-initiated pushes)
 //!
@@ -81,6 +82,12 @@
 //! overflowed and ≥1 event for `R` was dropped — the client must reconcile by
 //! re-querying. The server also pushes a best-effort `SubLagged(R)` to each live
 //! subscription on graceful shutdown, so a backend reconciles across a deploy.
+//!
+//! A subscriber may ask for **heartbeats** in its `Subscribe` (an opt-in flag
+//! old servers reject, so a client can fall back): the server then pushes a
+//! `Heartbeat` (0x8C, `req_id = 0`) every granted interval, and a client that
+//! hears nothing for [`HEARTBEAT_MISSES`] intervals knows the connection is
+//! dead rather than quiet. See the [`heartbeat`] module.
 //!
 //! `Event` payload is a format-tagged JSON `WireEvent` (`object_id`/`version` as
 //! decimal strings so 64-bit ids survive a JS `JSON.parse`). Its `fields` are
@@ -120,8 +127,15 @@ pub use objects::{
 };
 pub mod subscribe;
 pub use subscribe::{
-    decode_subscribe_filter, decode_unsubscribe_payload, encode_subscribe_filter,
-    encode_unsubscribe_payload,
+    decode_subscribe_filter, decode_subscribe_request, decode_unsubscribe_payload,
+    encode_subscribe_filter, encode_subscribe_request, encode_unsubscribe_payload,
+    SubscribeRequest,
+};
+pub mod heartbeat;
+pub use heartbeat::{
+    clamp_heartbeat_ms, decode_subscribed_payload, encode_subscribed_payload,
+    is_legacy_heartbeat_rejection, HEARTBEAT_MAX_MS, HEARTBEAT_MIN_MS, HEARTBEAT_MISSES,
+    RESP_HEARTBEAT,
 };
 pub mod vector_batch;
 pub use vector_batch::{decode_vector_batch_payload, encode_vector_batch_payload, VectorBatch};
@@ -263,6 +277,10 @@ pub struct FrameReader {
     buf: Vec<u8>,
     /// Parse cursor into `buf`; bytes before it are already-returned frames.
     start: usize,
+    /// Total bytes ever read from the peer. Lets a caller notice that bytes
+    /// arrived even when they did not complete a frame (a liveness deadline
+    /// should reset on any traffic, not only on whole frames).
+    received: u64,
 }
 
 #[cfg(feature = "tokio")]
@@ -271,7 +289,13 @@ impl FrameReader {
         Self {
             buf: Vec::with_capacity(8 * 1024),
             start: 0,
+            received: 0,
         }
+    }
+
+    /// Total bytes read from the peer so far, whole frames or not.
+    pub fn bytes_received(&self) -> u64 {
+        self.received
     }
 
     /// Try to parse one complete frame out of the already-buffered bytes, without
@@ -337,6 +361,7 @@ impl FrameReader {
             self.compact();
             // Cancel-safe append: a dropped future leaves `buf` untouched.
             let n = reader.read_buf(&mut self.buf).await?;
+            self.received += n as u64;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -381,6 +406,7 @@ impl FrameReader {
                         )));
                     }
                     self.buf.extend_from_slice(filled);
+                    self.received += filled.len() as u64;
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
