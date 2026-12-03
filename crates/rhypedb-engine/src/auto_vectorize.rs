@@ -37,13 +37,18 @@
 //! in [`IndexingStatus::awaiting_reopen`](crate::vectorizer::IndexingStatus::awaiting_reopen)
 //! and reporting each field once, and they stay `Pending` until a vectorizer
 //! built from the current schema opens. With no vectorizer attached at all, a
-//! write stages only the `Pending` state; the next vectorizer to open over the
-//! storage enqueues it.
+//! write stages only the `Pending` state and is counted in
+//! [`writes_awaiting_vectorizer`](crate::database::DatabaseCore::writes_awaiting_vectorizer);
+//! attaching a vectorizer enqueues every such state, and so does the next
+//! vectorizer to open over the storage.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+use parking_lot::lock_api::ArcRwLockReadGuard;
+use parking_lot::{RawRwLock, RwLock};
 use rhypedb_schema::{FieldType, Schema};
 
 use rhypedb_storage::key::KeyBuilder;
@@ -60,7 +65,31 @@ use crate::{EngineError, EngineResult};
 /// The attached-vectorizer slot. Shared (`Arc`) by every handle a schema
 /// reload or `_consuming` migration rebuilds from the original one, so a
 /// vectorizer attached once stays attached across handle swaps.
-pub(crate) type VectorizerSlot = Arc<ArcSwapOption<Vectorizer>>;
+pub(crate) type VectorizerSlot = Arc<AttachedVectorizer>;
+
+/// See [`VectorizerSlot`].
+pub(crate) struct AttachedVectorizer {
+    current: ArcSwapOption<Vectorizer>,
+    /// Held shared by every write that stages jobs, from BEFORE it reads
+    /// `current` until its transaction has committed or been abandoned, when
+    /// it found no vectorizer. Attaching stores the vectorizer and then takes
+    /// it exclusively, so once that returns every write that saw no vectorizer
+    /// has finished, and the attach sweep's snapshot sees all their states.
+    unattached_writes: Arc<RwLock<()>>,
+    /// Embedding jobs staged with no vectorizer attached, since this database
+    /// opened or since the last attach that enqueued them.
+    awaiting_vectorizer: AtomicU64,
+}
+
+impl AttachedVectorizer {
+    pub(crate) fn empty() -> Self {
+        Self {
+            current: ArcSwapOption::empty(),
+            unattached_writes: Arc::new(RwLock::new(())),
+            awaiting_vectorizer: AtomicU64::new(0),
+        }
+    }
+}
 
 /// One `@vectorize` field of a type: what a job for it carries.
 #[derive(Debug, Clone)]
@@ -153,8 +182,27 @@ impl Vectorizer {
 /// The `@vectorize` work a write staged in its transaction. Keep it until the
 /// transaction has committed or been abandoned: it holds the staged jobs' ids
 /// in flight, so no claim moves past them before they commit.
+///
+/// Call [`committed`](Self::committed) once the transaction has committed;
+/// dropping it instead means the transaction was abandoned.
+#[must_use]
+#[derive(Default)]
 pub(crate) struct StagedVectorize {
     _reservation: Option<JobReservation>,
+    /// Set when no vectorizer was attached: the slot to count the staged
+    /// jobs in once they commit, and the guard that holds an attach back
+    /// until then (see [`AttachedVectorizer::unattached_writes`]).
+    unattached: Option<(VectorizerSlot, u64, ArcRwLockReadGuard<RawRwLock, ()>)>,
+}
+
+impl StagedVectorize {
+    /// The transaction committed: release its job ids to the claim, and count
+    /// jobs staged with no vectorizer attached.
+    pub(crate) fn committed(self) {
+        if let Some((slot, jobs, _guard)) = &self.unattached {
+            slot.awaiting_vectorizer.fetch_add(*jobs, Ordering::AcqRel);
+        }
+    }
 }
 
 impl DatabaseCore {
@@ -167,8 +215,12 @@ impl DatabaseCore {
     /// while attached.
     ///
     /// A write committed while no vectorizer is attached still records that
-    /// its object owes a vector (a `Pending` state), which the next vectorizer
-    /// opened over this storage enqueues; attaching does not sweep for them.
+    /// its object owes a vector (a `Pending` state). Attaching enqueues every
+    /// such state on `vectorizer`, after waiting for any write still staging
+    /// one to finish; if that fails (a storage error, logged), the states stay
+    /// `Pending`, still counted in
+    /// [`writes_awaiting_vectorizer`](Self::writes_awaiting_vectorizer), and
+    /// the next vectorizer opened over this storage enqueues them.
     /// `restore_objects` (logical import) is deliberately not covered — an
     /// import either carries its vectors over or enqueues a re-embed itself.
     ///
@@ -181,29 +233,50 @@ impl DatabaseCore {
             vectorizer.uses_storage(self.storage()),
             "attach_vectorizer: the vectorizer must be built over this database's storage"
         );
-        self.vectorizer.store(Some(vectorizer));
+        let slot = &self.vectorizer;
+        slot.current.store(Some(Arc::clone(&vectorizer)));
+        // Wait out every write that read `current` before the store.
+        drop(slot.unattached_writes.write());
+        let staged = slot.awaiting_vectorizer.load(Ordering::Acquire);
+        match vectorizer.adopt_unassigned_jobs() {
+            Ok(()) => {
+                slot.awaiting_vectorizer.fetch_sub(staged, Ordering::AcqRel);
+            }
+            Err(e) => eprintln!(
+                "attach_vectorizer: could not enqueue the writes made with no \
+                 vectorizer attached ({e}); they stay pending until the next open"
+            ),
+        }
     }
 
     /// The vectorizer attached with [`attach_vectorizer`](Self::attach_vectorizer), if any.
     pub fn attached_vectorizer(&self) -> Option<Arc<Vectorizer>> {
-        self.vectorizer.load_full()
+        self.vectorizer.current.load_full()
+    }
+
+    /// How many embedding jobs writes have staged while no vectorizer was
+    /// attached, since this database opened, that no vectorizer has enqueued
+    /// yet. Their objects are durably `Pending`: attaching a vectorizer, or
+    /// the next open of one, enqueues them.
+    pub fn writes_awaiting_vectorizer(&self) -> u64 {
+        self.vectorizer.awaiting_vectorizer.load(Ordering::Acquire)
     }
 
     /// Stage, in `txn`, the embedding jobs a write of `(object_id, fields)`
     /// rows of one type owes: one per row and `@vectorize` field of the type
     /// whose source field the row names. With a vectorizer attached each job
     /// is queued; without one only the `Pending` state is written (stamped
-    /// [`UNASSIGNED_JOB`]). `None` when the write owes nothing — the common
-    /// case costs one scan of the type's fields. Keep the result until `txn`
-    /// has committed or been abandoned.
+    /// [`UNASSIGNED_JOB`]). The common case, a write that owes nothing, costs
+    /// one scan of the type's fields. Keep the result until `txn` has
+    /// committed (then call [`StagedVectorize::committed`]) or been abandoned.
     pub(crate) fn stage_vectorize<'a>(
         &self,
         txn: &mut Transaction,
         type_name: &str,
         rows: impl IntoIterator<Item = (u64, &'a FieldMap)>,
-    ) -> EngineResult<Option<StagedVectorize>> {
+    ) -> EngineResult<StagedVectorize> {
         let Some(templates) = self.vectorize_templates(type_name)? else {
-            return Ok(None);
+            return Ok(StagedVectorize::default());
         };
         let mut jobs = Vec::new();
         for (object_id, fields) in rows {
@@ -224,10 +297,15 @@ impl DatabaseCore {
             }
         }
         if jobs.is_empty() {
-            return Ok(None);
+            return Ok(StagedVectorize::default());
         }
-        let reservation = match self.vectorizer.load_full() {
-            Some(vectorizer) => Some(vectorizer.stage_jobs(txn, &jobs)?),
+        let slot = &self.vectorizer;
+        let unattached = slot.unattached_writes.read_arc();
+        let (reservation, unattached) = match slot.current.load_full() {
+            Some(vectorizer) => {
+                drop(unattached);
+                (Some(vectorizer.stage_jobs(txn, &jobs)?), None)
+            }
             None => {
                 let owed = state_value(VectorState::Pending, UNASSIGNED_JOB);
                 for staged in &jobs {
@@ -238,10 +316,13 @@ impl DatabaseCore {
                     );
                     self.storage().put_unchecked(txn, &key, owed.clone())?;
                 }
-                None
+                (None, Some((Arc::clone(slot), jobs.len() as u64, unattached)))
             }
         };
-        Ok(Some(StagedVectorize { _reservation: reservation }))
+        Ok(StagedVectorize {
+            _reservation: reservation,
+            unattached,
+        })
     }
 
     /// The `@vectorize` fields of `type_name` in this handle's schema, with

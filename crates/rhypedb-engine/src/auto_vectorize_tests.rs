@@ -117,6 +117,18 @@ impl Fixture {
         self.vz.get_state("Note", id, "embedding").unwrap()
     }
 
+    /// Whether the object has a stored vector state at all (`get_state`
+    /// reads a missing one as `Pending`).
+    fn has_state(&self, id: u64) -> bool {
+        let key = rhypedb_storage::key::KeyBuilder::vector_state(
+            self.db.type_ids()["Note"],
+            id,
+            self.db.field_ids()["Note.embedding"],
+        );
+        let storage = self.db.storage();
+        storage.get_at(storage.read_snapshot(), &key).unwrap().is_some()
+    }
+
     fn take_embedded(&self) -> Vec<String> {
         let mut v = std::mem::take(&mut *self.embedded.lock());
         v.sort();
@@ -229,15 +241,49 @@ fn a_write_with_no_vectorizer_attached_is_embedded_by_the_next_one() {
     assert_eq!(f.pending(), 0);
     assert!(f.db.attached_vectorizer().is_none());
     assert_eq!(f.state(early), VectorState::Pending, "owed, durably");
-
-    f.db.attach_vectorizer(Arc::clone(&f.vz));
-    f.db.create("Note", fields(&[("body", "late")])).unwrap();
-    assert_eq!(f.pending(), 1, "attaching does not sweep for earlier writes");
+    assert_eq!(f.db.writes_awaiting_vectorizer(), 1);
 
     let next = f.reopen_vectorizer(SDL);
-    assert_eq!(next.status().pending, 2, "the open-time reconcile queued it");
+    assert_eq!(next.status().pending, 1, "the open-time reconcile queued it");
     while next.process_pending().unwrap() > 0 {}
     assert_eq!(next.get_state("Note", early, "embedding").unwrap(), VectorState::Indexed);
+}
+
+/// Attaching a vectorizer enqueues the writes made while none was attached,
+/// and only those: a write that owed nothing, or one a job already covers,
+/// gets no second job.
+#[test]
+fn attaching_a_vectorizer_enqueues_the_writes_made_without_one() {
+    let f = Fixture::new(false);
+    let early = f.db.create("Note", fields(&[("body", "early")])).unwrap().id;
+    let batch: Vec<u64> = f
+        .db
+        .create_batch(
+            "Note",
+            vec![fields(&[("body", "one")]), fields(&[("tag", "no body")])],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(f.db.writes_awaiting_vectorizer(), 2);
+
+    f.db.attach_vectorizer(Arc::clone(&f.vz));
+    assert_eq!(f.db.writes_awaiting_vectorizer(), 0);
+    assert_eq!(f.pending(), 2, "one job per owed state");
+    f.db.create("Note", fields(&[("body", "late")])).unwrap();
+    assert_eq!(f.pending(), 3);
+    assert_eq!(f.db.writes_awaiting_vectorizer(), 0, "only unattached writes count");
+
+    // Attaching again finds nothing left to adopt.
+    f.db.attach_vectorizer(Arc::clone(&f.vz));
+    assert_eq!(f.pending(), 3);
+
+    while f.vz.process_pending().unwrap() > 0 {}
+    assert_eq!(f.state(early), VectorState::Indexed);
+    assert_eq!(f.state(batch[0]), VectorState::Indexed);
+    assert!(!f.has_state(batch[1]), "never owed, never marked");
+    assert_eq!(f.pending(), 0);
 }
 
 #[test]

@@ -28,6 +28,21 @@ impl Vectorizer {
     /// longer exists (or whose source field is no longer a string) is a true
     /// orphan the worker would only drop; it is cleaned up so the scan converges.
     pub(super) fn reconcile_pending_jobs(&self) -> EngineResult<()> {
+        self.enqueue_pending_states(Sweep::AtOpen)
+    }
+
+    /// Enqueue every `Pending` state written by a database write with no
+    /// vectorizer attached (stamped [`UNASSIGNED_JOB`]); called when this
+    /// vectorizer is attached. Safe while the worker runs and writes land: no
+    /// queue entry or claim ever holds such a state, each gets a job with a
+    /// fresh id (so the superseded rule orders it against any newer write),
+    /// and one whose object has no source text left is enqueued anyway, for
+    /// the worker to clear under that rule.
+    pub(crate) fn adopt_unassigned_jobs(&self) -> EngineResult<()> {
+        self.enqueue_pending_states(Sweep::Unassigned)
+    }
+
+    fn enqueue_pending_states(&self, sweep: Sweep) -> EngineResult<()> {
         struct Tmpl {
             type_name: String,
             source_field: String,
@@ -71,11 +86,15 @@ impl Vectorizer {
         // Objects already on the queue (legitimately pending, not orphaned), keyed
         // by (type_id, object_id, field_id). Skip these so a normal restart with a
         // pending backlog doesn't double-enqueue (and double-embed) every job.
+        // (An unassigned state never has a job of its own on the queue.)
         let mut queued: HashSet<(u64, u64, u64)> = HashSet::new();
-        for (_, value) in &self
-            .storage
-            .scan_prefix_at(snapshot, &KeyBuilder::queue_prefix())?
-        {
+        let queue = match sweep {
+            Sweep::AtOpen => self
+                .storage
+                .scan_prefix_at(snapshot, &KeyBuilder::queue_prefix())?,
+            Sweep::Unassigned => Vec::new(),
+        };
+        for (_, value) in &queue {
             if let Some(job) = VectorizeJob::deserialize(value) {
                 let field_key = format!("{}.{}", job.type_name, job.vector_field);
                 if let (Some(&tid), Some(&fid)) = (
@@ -114,13 +133,15 @@ impl Vectorizer {
                 let Some(tmpl) = templates.get(&(type_id, field_id)) else {
                     continue; // a Vector field without @vectorize — not auto-embedded
                 };
+                let unassigned = jobs::state_stamp(value) == UNASSIGNED_JOB;
+                if sweep == Sweep::Unassigned && !unassigned {
+                    continue;
+                }
                 // Still on the queue → the worker will handle it. Except a
                 // state no job was reserved for (written while no vectorizer
                 // was attached): it supersedes every queued job, so it needs
                 // a job of its own.
-                if queued.contains(&(type_id, object_id, field_id))
-                    && jobs::state_stamp(value) != UNASSIGNED_JOB
-                {
+                if queued.contains(&(type_id, object_id, field_id)) && !unassigned {
                     continue;
                 }
 
@@ -139,7 +160,9 @@ impl Vectorizer {
                     _ => false,
                 };
 
-                if has_source_text {
+                // Only the open-time sweep runs alone, so only it may delete:
+                // a live sweep leaves an orphan to the worker.
+                if has_source_text || sweep == Sweep::Unassigned {
                     to_enqueue.push(VectorizeJob {
                         type_name: tmpl.type_name.clone(),
                         object_id,
@@ -404,4 +427,14 @@ impl Vectorizer {
             }
         }
     }
+}
+
+/// Which `Pending` states [`Vectorizer::enqueue_pending_states`] enqueues.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// At open, before the worker starts: every `Pending` state with no job
+    /// on the queue, and orphans are deleted.
+    AtOpen,
+    /// While live: only the states no job was ever reserved for.
+    Unassigned,
 }

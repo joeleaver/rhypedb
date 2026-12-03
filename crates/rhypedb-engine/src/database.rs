@@ -1676,7 +1676,7 @@ impl Database {
             },
             vectorizer: match &carry {
                 Some(c) => Arc::clone(&c.vectorizer),
-                None => Arc::new(arc_swap::ArcSwapOption::empty()),
+                None => Arc::new(crate::auto_vectorize::AttachedVectorizer::empty()),
             },
             opts: options.clone(),
             migrated: std::sync::atomic::AtomicBool::new(false),
@@ -4090,7 +4090,7 @@ impl DatabaseCore {
         // (born-at-1). If the write doesn't land, undo it so a future create
         // reusing nothing — and any cover stamping — sees a consistent counter.
         // The object's embedding jobs commit with it (see `auto_vectorize`).
-        let _vectorize = self
+        let vectorize = self
             .stage_vectorize(&mut txn, type_name, [(object_id, &scalar_fields)])
             .inspect_err(|_| self.rollback_create_version(type_id, object_id))?;
         self.storage.put_batch(&mut txn, &puts).map_err(|e| {
@@ -4105,6 +4105,7 @@ impl DatabaseCore {
             }
         })?;
         self.apply_fulltext_delta(&ft_delta);
+        vectorize.committed();
 
         self.subscriptions
             .publish_with(version, ChangeKind::Create, type_name, object_id, origin, || {
@@ -4430,7 +4431,7 @@ impl DatabaseCore {
             }
         };
         // Every row's embedding jobs commit with the batch (see `auto_vectorize`).
-        let _vectorize = match self.stage_vectorize(
+        let vectorize = match self.stage_vectorize(
             &mut txn,
             type_name,
             object_ids.iter().copied().zip(&scalar_rows),
@@ -4456,6 +4457,7 @@ impl DatabaseCore {
             }
         };
         self.apply_fulltext_delta(&ft_delta);
+        vectorize.committed();
 
         // Build the returned Objects + publish events after commit.
         // Events report only the scalar fields (relation values went into
@@ -6154,7 +6156,7 @@ impl DatabaseCore {
         // `updates` is consumed by the merge below; the embedding jobs depend
         // on which fields THIS update names, so stage them first. They commit
         // with the update (see `auto_vectorize`).
-        let _vectorize = self.stage_vectorize(&mut txn, type_name, [(object_id, &updates)])?;
+        let vectorize = self.stage_vectorize(&mut txn, type_name, [(object_id, &updates)])?;
         let any_update = !updates.is_empty();
         for (k, v) in updates {
             fields.insert(k, v);
@@ -6206,6 +6208,7 @@ impl DatabaseCore {
             }
         })?;
         self.apply_fulltext_delta(&ft_delta);
+        vectorize.committed();
 
         // Enqueue cover refresh for this target. Every other rev_edge that
         // embedded this object as `<name>__cover` (under a different source)

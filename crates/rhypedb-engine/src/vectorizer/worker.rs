@@ -5,9 +5,11 @@ use super::*;
 
 impl Vectorizer {
     /// Process pending jobs using the shared embedder (for single-threaded use / tests).
-    /// Claim and embed one batch. Returns the number of objects indexed —
-    /// `Ok(0)` means the queue was empty. If the batch's model could not be
-    /// loaded and NOTHING was indexed, returns `Err(ModelUnavailable)` (the
+    /// Claim and embed one batch. Returns the number of jobs settled: objects
+    /// indexed, plus jobs dropped because a newer job for the same object
+    /// supersedes them (so a batch of only superseded jobs is not mistaken
+    /// for an empty queue) — `Ok(0)` means the queue was empty. If the
+    /// batch's model could not be loaded and NOTHING was indexed, returns `Err(ModelUnavailable)` (the
     /// jobs were re-enqueued, not lost) rather than an `Ok(0)` a host
     /// looping "until 0" could not tell apart from an empty queue — an
     /// embedded caller should back off (see `VectorizerConfig::model_retry_*`

@@ -44,7 +44,7 @@ crc32fast = "1"
 # onnx-download / onnx-dynamic features on rhypedb-embed (see that crate).
 fastembed = { version = "5.17", default-features = false }
 crossbeam-skiplist = "0.1"
-parking_lot = "0.12"
+parking_lot = { version = "0.12", features = ["arc_lock"] }
 # Compressed bitmap of live object ids (engine version counters).
 roaring = "0.10"
 boxcar = "0.2"
