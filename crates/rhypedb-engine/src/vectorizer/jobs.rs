@@ -44,8 +44,8 @@ use super::*;
 
 /// The job id stamped on a `Pending` state that no job has been reserved
 /// for yet: written by a write made while no vectorizer was attached. It
-/// supersedes every job, so only the open-time reconcile settles it, by
-/// enqueueing a job of its own.
+/// supersedes every job, so no job settles it: attaching a vectorizer, or the
+/// open-time reconcile, enqueues a job of its own for it.
 pub(crate) const UNASSIGNED_JOB: u64 = u64::MAX;
 
 /// The value of a vector-state key: the state byte, then the big-endian id of

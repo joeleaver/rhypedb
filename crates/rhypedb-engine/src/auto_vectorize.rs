@@ -240,7 +240,13 @@ impl DatabaseCore {
         let staged = slot.awaiting_vectorizer.load(Ordering::Acquire);
         match vectorizer.adopt_unassigned_jobs() {
             Ok(()) => {
-                slot.awaiting_vectorizer.fetch_sub(staged, Ordering::AcqRel);
+                // Saturating: two attaches racing may both have adopted the
+                // same writes.
+                let _ = slot.awaiting_vectorizer.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |n| Some(n.saturating_sub(staged)),
+                );
             }
             Err(e) => eprintln!(
                 "attach_vectorizer: could not enqueue the writes made with no \
@@ -300,13 +306,22 @@ impl DatabaseCore {
             return Ok(StagedVectorize::default());
         }
         let slot = &self.vectorizer;
-        let unattached = slot.unattached_writes.read_arc();
-        let (reservation, unattached) = match slot.current.load_full() {
-            Some(vectorizer) => {
-                drop(unattached);
-                (Some(vectorizer.stage_jobs(txn, &jobs)?), None)
-            }
+        // With no vectorizer seen, take the guard and look again: an attach
+        // that stored its vectorizer before the guard was taken is seen now,
+        // and one that stores it later waits for this write.
+        let (attached, guard) = match slot.current.load_full() {
+            Some(vectorizer) => (Some(vectorizer), None),
             None => {
+                let guard = slot.unattached_writes.read_arc();
+                match slot.current.load_full() {
+                    Some(vectorizer) => (Some(vectorizer), None),
+                    None => (None, Some(guard)),
+                }
+            }
+        };
+        let (reservation, unattached) = match (attached, guard) {
+            (Some(vectorizer), _) => (Some(vectorizer.stage_jobs(txn, &jobs)?), None),
+            (None, guard) => {
                 let owed = state_value(VectorState::Pending, UNASSIGNED_JOB);
                 for staged in &jobs {
                     let key = KeyBuilder::vector_state(
@@ -316,7 +331,8 @@ impl DatabaseCore {
                     );
                     self.storage().put_unchecked(txn, &key, owed.clone())?;
                 }
-                (None, Some((Arc::clone(slot), jobs.len() as u64, unattached)))
+                let unattached = guard.map(|g| (Arc::clone(slot), jobs.len() as u64, g));
+                (None, unattached)
             }
         };
         Ok(StagedVectorize {

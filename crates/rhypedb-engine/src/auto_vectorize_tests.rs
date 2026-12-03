@@ -286,6 +286,27 @@ fn attaching_a_vectorizer_enqueues_the_writes_made_without_one() {
     assert_eq!(f.pending(), 0);
 }
 
+/// A write that found no vectorizer, still uncommitted when one is attached:
+/// the attach waits for it, so its sweep sees the state and enqueues it.
+#[test]
+fn attaching_waits_for_a_write_staged_without_a_vectorizer() {
+    let f = Fixture::new(false);
+    let row = fields(&[("body", "in flight")]);
+    let mut txn = f.db.storage().begin_txn();
+    let staged = f.db.stage_vectorize(&mut txn, "Note", [(7, &row)]).unwrap();
+
+    let (db, vz) = (Arc::clone(&f.db), Arc::clone(&f.vz));
+    let attach = std::thread::spawn(move || db.attach_vectorizer(vz));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!attach.is_finished(), "attach waits for the staged write");
+
+    f.db.storage().commit(&mut txn).unwrap();
+    staged.committed();
+    attach.join().unwrap();
+    assert_eq!(f.pending(), 1, "the sweep saw the committed state");
+    assert_eq!(f.db.writes_awaiting_vectorizer(), 0);
+}
+
 #[test]
 #[should_panic(expected = "built over this database's storage")]
 fn attaching_a_vectorizer_over_other_storage_panics() {
