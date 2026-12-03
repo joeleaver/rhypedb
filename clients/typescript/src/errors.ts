@@ -19,7 +19,13 @@ export type ErrorCode =
   /** A vector batch's encoded payload exceeds the protocol frame cap. */
   | "batch_too_large"
   /** A prepared statement was used with a different client than prepared it. */
-  | "foreign_statement";
+  | "foreign_statement"
+  /**
+   * A subscription that negotiated heartbeats received nothing from the server
+   * for three heartbeat intervals: the connection is presumed dead (half-open).
+   * Terminal for that subscription; open a new one.
+   */
+  | "heartbeat_timeout";
 
 /** An error from the rhypedb client or server. Branch on [`code`](RhypedbError.code). */
 export class RhypedbError extends Error {

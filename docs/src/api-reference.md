@@ -305,12 +305,13 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x83` | Error | `[ msg_len: u32 BE ][ utf-8 message ]` |
 | `0x84` | Pong | *(empty)* |
 | `0x85` | Prepared | `[ stmt_id: u64 BE ]` |
-| `0x86` | Subscribed | *(empty; ack of a Subscribe, correlated by `req_id`)* |
+| `0x86` | Subscribed | ack of a Subscribe, correlated by `req_id`: *empty*, or `[ granted_ms: u32 BE ]` when the Subscribe asked for [heartbeats](#heartbeats--dead-connections) |
 | `0x87` | Event | UTF-8 JSON `WireEvent` (**server-pushed**) |
 | `0x88` | SubLagged | *(empty; **server-pushed** lag notice)* |
 | `0x89` | Scored | `[ count: u32 BE ]` then, per row, `[ score: f32 BE ]` + one encoded object — a **ranked** result (`.matches` / `.similar`) in rank order |
 | `0x8A` | Reranked | `[ count: u32 BE ]` then, per row, `[ score: f32 BE ][ rerank_score: f32 BE ]` + one encoded object — a ranked `.similar` result in which at least one row was scored by the cross-encoder; `rerank_score` is **NaN** on a row it did not score. Sent instead of `Scored` only in that case, so clients that predate it keep working wherever the cross-encoder is off |
 | `0x8B` | HeadVersion | `[ version: u64 BE ]` — reply to `HeadVersion` |
+| `0x8C` | Heartbeat | *(empty; `req_id` = 0; **server-pushed** on a subscription connection that asked for [heartbeats](#heartbeats--dead-connections))* |
 
 `VectorBatch` (`0x03`) bulk-ingests caller-supplied `f32` vectors for one type's `Vector` field — the path used by `rhypedb-import` and the recommended way to load precomputed vectors at scale.
 
@@ -442,15 +443,18 @@ are unaffected. (An old server replies `Error` to a `Subscribe` — treat that a
 #### Subscribe filter payload
 
 ```text
-[ flags: u8 ]            bit0 = has type, bit1 = has object id (other bits must be 0)
+[ flags: u8 ]            bit0 = has type, bit1 = has object id,
+                         bit2 = has heartbeat (other bits must be 0)
 [ if has type:   type_len: u16 BE, type utf-8 ]   (zero length is rejected)
 [ if has object: object_id: u64 BE ]
 [ kinds: u8 ]            bitmask bit0=create bit1=update bit2=delete; 0 = all kinds
+[ if has heartbeat: heartbeat_ms: u32 BE ]        (≥ 1; see Heartbeats below)
 ```
 
 Clearing the type flag matches all types; an all-zero `kinds` byte matches all
-kinds. The decoder is strict (reserved bits, an empty type name, truncation, and
-trailing bytes are all rejected) so a malformed filter fails loudly.
+kinds. The decoder is strict (reserved bits, an empty type name, a zero
+heartbeat interval, truncation, and trailing bytes are all rejected) so a
+malformed filter fails loudly.
 
 #### `WireEvent` (the `Event` JSON payload)
 
@@ -549,6 +553,65 @@ origin, to every end of the edge that is still there:
   field). An edge whose two ends were both deleted gets no edge event: the
   `delete` events cover it. For read rules, the deleted peer is judged on its
   fields as they were just before the delete.
+
+#### Heartbeats & dead connections
+
+A subscription is silent while nothing matches its filter, so on its own the
+wire cannot tell a quiet, healthy subscription from a **half-open** one (a NAT
+or firewall dropped the flow, or the server vanished without a FIN or RST). A
+subscriber can ask for heartbeats to tell them apart:
+
+1. The client sets the heartbeat flag in the subscribe filter and appends the
+   interval it wants, `heartbeat_ms`.
+2. The server clamps it to 100 ms..10 min. A connection heartbeats at the
+   smallest interval any of its subscriptions asked for, and the `Subscribed`
+   ack carries that interval as `[ granted_ms: u32 BE ]`.
+3. While the connection has a live subscription, the server pushes a
+   `Heartbeat` (`0x8C`, `req_id` 0, empty payload) every granted interval,
+   whatever other traffic flows. Heartbeats may also arrive between an
+   `Unsubscribe` and its `Done`.
+4. A client that receives **no bytes at all for 3 granted intervals** treats the
+   connection as dead: the subscription ends with an error, and the consumer
+   resubscribes and reconciles by re-querying (events may have been missed).
+
+It is opt-in, so old peers are unaffected. An old client never sets the flag:
+it gets the empty ack it expects and no `Heartbeat` frames. An old server's
+strict decoder rejects the unknown flag bit with an `Error` containing
+`reserved flag bits set`. That subscribe registered nothing, so the client
+resends a plain `Subscribe` on the same connection and runs without heartbeats.
+
+The official clients ask for a **30 s** heartbeat by default, so a dead
+subscription connection is reported after about 90 s:
+
+- **Rust** (`rhypedb-client`): `ClientConfig::subscription_heartbeat`
+  (`None` to opt out). `Subscription` / `AsyncSubscription` report the grant
+  with `heartbeat_interval()` (`None` against a server that predates
+  heartbeats), and a silent connection ends `next_event` with
+  `Error::HeartbeatTimeout`. The client's `read_timeout` bounds the subscribe
+  handshake, but not the event reads.
+- **TypeScript** (`@rhypedb/client`): the `subscriptionHeartbeatMs` option
+  (`null` to opt out). `AsyncSubscription#heartbeatIntervalMs` reports the
+  grant, and a silent connection rejects `next()` with a `heartbeat_timeout`
+  error.
+
+**TCP keepalive** is a second, OS-level net, and it also covers the query
+connection. It is off unless configured: in Rust, `ClientConfig::keepalive`
+(`TcpKeepalive { idle, interval, retries }`, applied to every client socket);
+in TypeScript, `keepAliveInitialDelayMs` (Node only exposes the idle time).
+
+```rust
+use std::time::Duration;
+use rhypedb_client::{Client, ClientConfig, TcpKeepalive};
+
+let config = ClientConfig {
+    subscription_heartbeat: Some(Duration::from_secs(10)),   // dead after ~30 s
+    keepalive: Some(TcpKeepalive::new(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3)),
+    ..ClientConfig::default()
+};
+let client = Client::connect_with("127.0.0.1:4201", &config)?;
+```
 
 #### Backpressure & lag
 

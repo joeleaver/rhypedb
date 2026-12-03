@@ -11,7 +11,7 @@ use rhypedb_subscribe::{ChangeKind, SubscriptionFilter};
 /// Spawn a connection handler bound to `state` over an in-memory duplex of
 /// `buf` bytes; returns the client end + a (kept-alive) shutdown sender + the
 /// handler join handle.
-fn spawn_conn(
+pub(super) fn spawn_conn(
     state: Arc<AppState>,
     buf: usize,
 ) -> (
@@ -45,7 +45,7 @@ async fn send_subscribe(
 }
 
 /// Create a `User` over `client` (a non-subscription connection) and return id.
-async fn create_user(client: &mut tokio::io::DuplexStream, req_id: u32, name: &str, age: u32) -> u64 {
+pub(super) async fn create_user(client: &mut tokio::io::DuplexStream, req_id: u32, name: &str, age: u32) -> u64 {
     let q = format!(r#"User.create({{ name: "{name}", age: {age} }})"#);
     let payload = protocol::encode_query_payload(&q);
     protocol::write_frame(client, req_id, protocol::REQ_QUERY, &payload)
@@ -57,7 +57,7 @@ async fn create_user(client: &mut tokio::io::DuplexStream, req_id: u32, name: &s
 }
 
 /// Read the next frame within `ms` (so a missing/absent push fails fast).
-async fn read_frame_timeout(
+pub(super) async fn read_frame_timeout(
     client: &mut tokio::io::DuplexStream,
     ms: u64,
 ) -> Option<protocol::Frame> {

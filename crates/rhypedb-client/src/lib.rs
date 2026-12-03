@@ -50,12 +50,18 @@ use serde::de::DeserializeOwned;
 
 #[cfg(feature = "async")]
 mod async_client;
+#[cfg(feature = "async")]
+mod async_subscription;
+mod config;
 mod head;
 mod origin;
 mod query;
 mod subscription;
 #[cfg(feature = "async")]
-pub use async_client::{AsyncClient, AsyncSubscription};
+pub use async_client::AsyncClient;
+#[cfg(feature = "async")]
+pub use async_subscription::AsyncSubscription;
+pub use config::{ClientConfig, TcpKeepalive, DEFAULT_SUBSCRIPTION_HEARTBEAT};
 pub use query::{Query, Row, Score};
 pub use subscription::{ChangeNotification, Notification, Subscription, SubscriptionStopper};
 // Re-export the filter model so callers can build subscriptions without naming
@@ -109,21 +115,18 @@ pub enum Error {
     /// client first. (This is caught client-side before any I/O.)
     #[error("prepared statement belongs to a different client; prepare it on this client first")]
     ForeignStatement,
+    /// A subscription heard nothing from the server — no event and no
+    /// heartbeat — for this long ([`HEARTBEAT_MISSES`](protocol::HEARTBEAT_MISSES)
+    /// granted heartbeat intervals). The connection is presumed dead (half-open:
+    /// a NAT or firewall dropped the flow, or the server vanished). The
+    /// subscription has ended: resubscribe, then reconcile by re-querying, since
+    /// events may have been missed.
+    #[error("subscription heard nothing from the server for {0:?} (missed heartbeats); the connection is presumed dead")]
+    HeartbeatTimeout(Duration),
 }
 
 /// Convenience alias.
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// Connection options. Defaults: TCP_NODELAY on, no timeouts.
-#[derive(Debug, Clone, Default)]
-pub struct ClientConfig {
-    /// Bound on the initial TCP connect. `None` = OS default.
-    pub connect_timeout: Option<Duration>,
-    /// Per-read socket timeout. `None` = block indefinitely.
-    pub read_timeout: Option<Duration>,
-    /// Per-write socket timeout. `None` = block indefinitely.
-    pub write_timeout: Option<Duration>,
-}
 
 /// The decoded result of a query, before typing.
 #[derive(Debug, Clone)]
@@ -254,11 +257,9 @@ pub struct Client {
     /// The resolved server address this client connected to, so
     /// [`subscribe`](Client::subscribe) can dial a fresh dedicated connection.
     peer_addr: SocketAddr,
-    /// Connect/write timeouts reused for subscription connections. (The
-    /// `read_timeout` is intentionally not reused — a subscription blocks waiting
-    /// for events; see [`subscribe`](Client::subscribe).)
-    connect_timeout: Option<Duration>,
-    write_timeout: Option<Duration>,
+    /// The options this client was built with, reused for its subscription
+    /// connections (see [`subscribe`](Client::subscribe)).
+    config: ClientConfig,
 }
 
 impl Client {
@@ -269,34 +270,7 @@ impl Client {
 
     /// Connect with explicit [`ClientConfig`] options.
     pub fn connect_with<A: ToSocketAddrs>(addr: A, config: &ClientConfig) -> Result<Self> {
-        let stream = match config.connect_timeout {
-            Some(timeout) => {
-                // connect_timeout needs a resolved SocketAddr; try each until one
-                // connects, mirroring TcpStream::connect's resolution.
-                let addrs = addr.to_socket_addrs().map_err(Error::Connect)?;
-                let mut last = None;
-                let mut connected = None;
-                for sa in addrs {
-                    match TcpStream::connect_timeout(&sa, timeout) {
-                        Ok(s) => {
-                            connected = Some(s);
-                            break;
-                        }
-                        Err(e) => last = Some(e),
-                    }
-                }
-                connected.ok_or_else(|| {
-                    Error::Connect(last.unwrap_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "no addresses to connect to",
-                        )
-                    }))
-                })?
-            }
-            None => TcpStream::connect(addr).map_err(Error::Connect)?,
-        };
-        stream.set_nodelay(true).map_err(Error::Connect)?;
+        let stream = config::dial(addr, config)?;
         stream
             .set_read_timeout(config.read_timeout)
             .map_err(Error::Connect)?;
@@ -312,8 +286,7 @@ impl Client {
             }),
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             peer_addr,
-            connect_timeout: config.connect_timeout,
-            write_timeout: config.write_timeout,
+            config: config.clone(),
         })
     }
 
@@ -436,12 +409,14 @@ impl Client {
     /// by re-querying with this client.
     ///
     /// The subscription connection is dialed to the address this client resolved
-    /// to at connect time and honors the configured `connect_timeout`. The
-    /// configured `read_timeout` is intentionally NOT applied — a subscription
-    /// blocks waiting for sparse events; cancel a blocked read with a
+    /// to at connect time and uses this client's [`ClientConfig`]: the
+    /// `connect_timeout`, the `keepalive`, the `write_timeout` for its sends, and
+    /// the `read_timeout` for the `SUBSCRIBE` handshake only. Event reads wait
+    /// for sparse pushes instead, bounded by the negotiated heartbeat (see
+    /// [`ClientConfig::subscription_heartbeat`]); cancel a blocked read with a
     /// [`SubscriptionStopper`](crate::SubscriptionStopper).
     pub fn subscribe(&self, filter: SubscriptionFilter) -> Result<Subscription> {
-        Subscription::open(self.peer_addr, self.connect_timeout, self.write_timeout, &filter)
+        Subscription::open(self.peer_addr, &self.config, &filter)
     }
 
     /// Round-trip a query, tagged with `origin` when there is one (a plain

@@ -6,6 +6,7 @@ mod http;
 mod introspection;
 mod serve;
 mod subscriptions;
+mod heartbeats;
 mod tcp;
 
 use std::collections::HashMap;
