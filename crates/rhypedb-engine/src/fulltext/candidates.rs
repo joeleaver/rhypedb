@@ -158,7 +158,10 @@ impl FulltextCandidates {
                         counted = true;
                         terms += 1;
                         if terms > super::MAX_PREFIX_EXPANSION {
-                            return Err(EngineError::FulltextQuery(prefix_cap_message(key, super::MAX_PREFIX_EXPANSION)));
+                            return Err(EngineError::FulltextPrefixTooBroad {
+                                term: key.to_string(),
+                                cap: super::MAX_PREFIX_EXPANSION,
+                            });
                         }
                     }
                     match merged.entry(*id) {
@@ -186,9 +189,4 @@ impl FulltextCandidates {
         }
         Ok(out)
     }
-}
-
-/// The "prefix expands too far" message for posting key `key` (`"cam*"`) and the `cap` hit.
-pub(crate) fn prefix_cap_message(key: &str, cap: usize) -> String {
-    format!("prefix term \"{key}\" matches more than {cap} indexed terms; use a longer prefix")
 }

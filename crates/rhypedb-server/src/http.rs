@@ -197,13 +197,9 @@ pub(crate) async fn handle_query(
             "QueryOutput::IdSet variants should be materialized to Objects before leaving execute()"
         ),
         Err(e) => {
-            // A governor limit is a client-caused "this query is too expensive" —
-            // surface it as 400 (don't imply a server fault, and signal "fix the
-            // query, don't blindly retry"). Every other error stays a 500.
-            let status = match e {
-                rhypedb_query::QueryError::ResourceLimitExceeded(_) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
+            // Client-caused errors are 4xx and only server faults are 5xx: see
+            // `error_status` for the classification.
+            let status = crate::error_status::classify_run(&e).query_status();
             (
                 status,
                 Json(QueryResponse {

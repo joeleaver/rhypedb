@@ -6,6 +6,7 @@
 mod admin;
 mod config;
 mod converters;
+mod error_status;
 mod exec;
 mod head;
 mod http;
