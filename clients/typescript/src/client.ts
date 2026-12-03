@@ -265,7 +265,10 @@ export class AsyncClient {
     return rows.length > 0 ? rows[0]! : null;
   }
 
-  /** Run a typed write that returns the affected object (`create`/`update`). */
+  /**
+   * Run a typed write that returns the affected object (`create`/`update`, or a
+   * `transaction { ... }` block whose creates and updates return exactly one).
+   */
   async create<T>(query: Query<T>): Promise<Row<T>> {
     return singleRow<T>(await this.query(query.text));
   }
@@ -560,6 +563,10 @@ function singleRow<T>(result: QueryResult): Row<T> {
   }
   if (result.kind === "scored" && result.rows.length === 1) {
     return objectToRow<T>(result.rows[0]!.object, result.rows[0]!.score, result.rows[0]!.rerankScore);
+  }
+  if (result.kind === "transaction") {
+    const objects = result.result.objects();
+    if (objects.length === 1) return objectToRow<T>(objects[0]!);
   }
   throw new RhypedbError("unexpected_shape", `expected a single object, got ${result.kind}`);
 }

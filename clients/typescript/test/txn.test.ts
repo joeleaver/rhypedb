@@ -334,3 +334,28 @@ test("a transaction { ... } query block's 0x8D reply decodes through the query p
     server.close();
   }
 });
+
+test("create (a write returning one object) takes a block that returns exactly one, and refuses one that returns several", async () => {
+  const one = encodeTransactionResult(BIG, [
+    { kind: "created", id: 41n, object: OBJ },
+    { kind: "created", id: 42n, object: null },
+    { kind: "linked" },
+  ]);
+  const { port, server } = await startScripted([
+    [Resp.Transaction, one],
+    [Resp.Transaction, sampleReply()],
+  ]);
+  const client = await AsyncClient.connect({ host: "127.0.0.1", port });
+  try {
+    const text = 'transaction { Message.create({ subject: "hi" }) }';
+    const row = await client.create(Query.raw<{ subject: string }>(text));
+    assert.deepEqual([row.id, row.data.subject], [41n, "hi"]);
+    await assert.rejects(
+      client.create(Query.raw<{ subject: string }>(text)),
+      (e) => code(e) === "unexpected_shape",
+    );
+  } finally {
+    client.close();
+    server.close();
+  }
+});

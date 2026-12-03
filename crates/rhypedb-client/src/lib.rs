@@ -218,6 +218,12 @@ impl QueryResult {
                 let (o, score) = v.remove(0);
                 Row::from_scored(&o, score)
             }
+            // A `transaction { ... }` block whose creates and updates return
+            // exactly one object, as `fetch` would list it.
+            QueryResult::Transaction(t) => match t.into_objects().as_slice() {
+                [o] => Row::from_object(o),
+                _ => Err(Error::UnexpectedShape("a transaction result")),
+            },
             other => Err(Error::UnexpectedShape(other.shape())),
         }
     }
@@ -346,8 +352,9 @@ impl Client {
         Ok(self.fetch(query)?.into_iter().next())
     }
 
-    /// Run a typed write that returns the affected object (`create` / `update`),
-    /// materializing it into `T`.
+    /// Run a typed write that returns the affected object (`create` / `update`,
+    /// or a `transaction { ... }` block whose creates and updates return exactly
+    /// one object), materializing it into `T`.
     pub fn create<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Row<T>> {
         self.query(query.as_str())?.into_typed_single()
     }
@@ -605,6 +612,30 @@ mod tests {
             Error::Server(_) => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_transaction_block_returning_one_object_is_single_shaped() {
+        let reply = |results| {
+            let mut payload = Vec::new();
+            protocol::encode_transaction_result_into(&protocol::TxnResult { version: 1, results }, &mut payload);
+            decode_query_frame(&frame(protocol::RESP_TRANSACTION, payload)).unwrap()
+        };
+        let one = reply(vec![
+            protocol::TxnOpResult::Created { id: 1, object: Some(obj(1)) },
+            protocol::TxnOpResult::Created { id: 2, object: None },
+            protocol::TxnOpResult::Linked,
+        ]);
+        let row = one.into_typed_single::<serde_json::Value>().unwrap();
+        assert_eq!((row.id, row.data["name"].as_str()), (1, Some("x")));
+        let two = reply(vec![
+            protocol::TxnOpResult::Created { id: 1, object: Some(obj(1)) },
+            protocol::TxnOpResult::Updated { id: 1, object: Some(obj(1)) },
+        ]);
+        assert!(matches!(
+            two.into_typed_single::<serde_json::Value>(),
+            Err(Error::UnexpectedShape(_))
+        ));
     }
 
     #[test]
