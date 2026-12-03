@@ -2,7 +2,9 @@
 //! record that it owes a vector.
 //!
 //! A [`Database`] with a vectorizer attached runs a write workload (creates,
-//! a batch create, source rewrites, an update that leaves the source alone)
+//! a batch create, source rewrites, an update that leaves the source alone,
+//! and a multi-object [`WriteTxn`](crate::database::WriteTxn) that creates,
+//! rewrites and deletes)
 //! with a storage WAL site armed to "kill the process" partway through one of
 //! its commits. The data dir is torn down the way a SIGKILL leaves it, then
 //! cold-reopened with a fresh database and vectorizer. Whatever prefix of the
@@ -37,8 +39,8 @@ type Note {
 }
 "#;
 
-/// Commits the workload makes (one per write call).
-const COMMITS: u64 = 9;
+/// Commits the workload makes (one per write call or transaction).
+const COMMITS: u64 = 10;
 
 /// The stub embedder's vector for `text`: distinct per text, never zero.
 fn vector_of(text: &str) -> Vec<f32> {
@@ -98,7 +100,8 @@ fn note(n: i64, body: Option<&str>) -> FieldMap {
     f
 }
 
-/// [`COMMITS`] writes, each its own transaction. The worker never runs.
+/// [`COMMITS`] commits: single writes, then one multi-object transaction. The
+/// worker never runs.
 fn workload(db: &Database) {
     let a = db.create("Note", note(1, Some("alpha"))).unwrap().id;
     let b = db.create("Note", note(2, Some("bravo"))).unwrap().id;
@@ -117,6 +120,18 @@ fn workload(db: &Database) {
     db.update("Note", batch[1], note(50, Some("echo rewritten"))).unwrap();
     db.update("Note", batch[2], note(60, Some("foxtrot rewritten"))).unwrap();
     db.update("Note", a, note(11, Some("alpha twice"))).unwrap();
+
+    // One transaction, one commit: a new object, a new object rewritten by a
+    // later step, an existing object's rewrite, and an object created and
+    // deleted (it owes nothing and must leave no trace).
+    let mut tx = db.write_txn();
+    tx.create("Note", note(7, Some("golf")));
+    let h = tx.create("Note", note(8, Some("hotel")));
+    tx.update("Note", h, note(80, Some("hotel rewritten")));
+    tx.update("Note", batch[0], note(40, Some("delta rewritten")));
+    let doomed = tx.create("Note", note(9, Some("doomed")));
+    tx.delete("Note", doomed);
+    tx.commit().unwrap();
 }
 
 /// SIGKILL-faithful teardown: forget un-flushed WAL bytes and drop both
@@ -158,10 +173,15 @@ fn assert_recovered(dir: &Path) -> usize {
     let snapshot = storage.read_snapshot();
     let mut survivors = 0;
     for id in 1..=16u64 {
-        let Ok(obj) = db.get("Note", id) else { continue };
-        survivors += 1;
         let state_key = KeyBuilder::vector_state(type_id, id, field_id);
         let vector_key = KeyBuilder::vector(type_id, id, field_id);
+        let Ok(obj) = db.get("Note", id) else {
+            // Never committed, or created and deleted in one transaction.
+            assert_eq!(storage.get_at(snapshot, &state_key).unwrap(), None, "object {id}");
+            assert_eq!(storage.get_at(snapshot, &vector_key).unwrap(), None, "object {id}");
+            continue;
+        };
+        survivors += 1;
         match obj.fields.get("body") {
             Some(Value::String(body)) => {
                 assert_eq!(
@@ -228,5 +248,5 @@ fn a_crash_after_the_writes_before_the_worker_loses_nothing() {
         workload(&db);
         tear_down(dir.path(), db, vz);
     }
-    assert_eq!(assert_recovered(dir.path()), 6);
+    assert_eq!(assert_recovered(dir.path()), 8);
 }

@@ -12,7 +12,7 @@ use crate::database::{Database, GuardView};
 use crate::object::{FieldMap, Value};
 use crate::vectorizer::{VectorState, Vectorizer};
 
-const SDL: &str = r#"
+pub(super) const SDL: &str = r#"
 type Note {
     tag: String
     title: String
@@ -43,16 +43,16 @@ impl Embedder for RecordingEmbedder {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _dir: tempfile::TempDir,
-    db: Arc<Database>,
-    vz: Arc<Vectorizer>,
-    embedded: Arc<Mutex<Vec<String>>>,
+    pub(super) db: Arc<Database>,
+    pub(super) vz: Arc<Vectorizer>,
+    pub(super) embedded: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fixture {
     /// A database with a vectorizer built over it; attached only if `attach`.
-    fn new(attach: bool) -> Self {
+    pub(super) fn new(attach: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let schema = parse_schema(SDL).unwrap();
         let db = Database::open(schema.clone(), dir.path()).unwrap();
@@ -78,7 +78,7 @@ impl Fixture {
 
     /// A fresh vectorizer over the same storage, as the next process would
     /// open, built from `sdl`.
-    fn reopen_vectorizer(&self, sdl: &str) -> Vectorizer {
+    pub(super) fn reopen_vectorizer(&self, sdl: &str) -> Vectorizer {
         Self::vectorizer_over(&self.db, sdl, &self.embedded)
     }
 
@@ -97,13 +97,13 @@ impl Fixture {
         vz
     }
 
-    fn pending(&self) -> usize {
+    pub(super) fn pending(&self) -> usize {
         self.vz.status().pending
     }
 
     /// Run the embedding worker until the queue is empty; returns how many
     /// objects it indexed.
-    fn drain(&self) -> usize {
+    pub(super) fn drain(&self) -> usize {
         let mut total = 0;
         loop {
             match self.vz.process_pending().unwrap() {
@@ -113,13 +113,13 @@ impl Fixture {
         }
     }
 
-    fn state(&self, id: u64) -> VectorState {
+    pub(super) fn state(&self, id: u64) -> VectorState {
         self.vz.get_state("Note", id, "embedding").unwrap()
     }
 
     /// Whether the object has a stored vector state at all (`get_state`
     /// reads a missing one as `Pending`).
-    fn has_state(&self, id: u64) -> bool {
+    pub(super) fn has_state(&self, id: u64) -> bool {
         let key = rhypedb_storage::key::KeyBuilder::vector_state(
             self.db.type_ids()["Note"],
             id,
@@ -129,14 +129,14 @@ impl Fixture {
         storage.get_at(storage.read_snapshot(), &key).unwrap().is_some()
     }
 
-    fn take_embedded(&self) -> Vec<String> {
+    pub(super) fn take_embedded(&self) -> Vec<String> {
         let mut v = std::mem::take(&mut *self.embedded.lock());
         v.sort();
         v
     }
 }
 
-fn fields(pairs: &[(&str, &str)]) -> FieldMap {
+pub(super) fn fields(pairs: &[(&str, &str)]) -> FieldMap {
     pairs
         .iter()
         .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
@@ -357,3 +357,6 @@ fn a_reloaded_handle_keeps_the_attachment() {
     assert_eq!(f.drain(), 1);
     assert_eq!(f.state(id), VectorState::Indexed);
 }
+
+#[path = "auto_vectorize_txn_tests.rs"]
+mod txn;
