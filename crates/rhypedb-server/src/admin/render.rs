@@ -13,22 +13,7 @@ use rhypedb_engine::{EngineError, ErrorPolicy, MigrationPhase, MigrationStatus};
 use rhypedb_schema::{FieldType, ScalarType};
 
 pub(super) fn err_response(e: EngineError) -> Response {
-    let code = match &e {
-        EngineError::MigrationPlanNotFound { .. } | EngineError::TypeNotFound(_) => {
-            StatusCode::NOT_FOUND
-        }
-        EngineError::MigrationCancelledCannotCutover { .. }
-        | EngineError::MigrationCannotCancelInCutover { .. }
-        | EngineError::MigrationCannotCancelSettled { .. }
-        | EngineError::MigrationAlreadyRunning { .. }
-        | EngineError::ReloadBlockedByActiveMigration { .. }
-        | EngineError::ExportWhileMigrating { .. }
-        | EngineError::MigrationCutoverHasErrors { .. } => StatusCode::CONFLICT,
-        EngineError::ConverterNotRegistered { .. }
-        | EngineError::MigrationResumeSchemaMismatch { .. }
-        | EngineError::MigrationFieldConverterUnresolved { .. } => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
+    let code = crate::error_status::classify_engine(&e).admin_status();
     (code, Json(json!({ "error": e.to_string() }))).into_response()
 }
 

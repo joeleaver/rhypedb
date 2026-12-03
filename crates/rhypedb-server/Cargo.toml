@@ -64,6 +64,7 @@ rhypedb-vector = { workspace = true }
 rhypedb-subscribe = { workspace = true }
 rhypedb-wire = { workspace = true, features = ["tokio"] }
 bytes = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 axum = { workspace = true }

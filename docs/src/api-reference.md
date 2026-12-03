@@ -49,7 +49,17 @@ A **ranked** query (`.matches`, `.similar`) returns `objects` in rank order, eac
 
 `id` is a JSON number (an unsigned 64-bit id). Treat it as opaque — ids above 2⁵³ can lose precision in clients that parse JSON numbers as doubles. See [Object identity](schema.md#object-identity).
 
-**Errors:** `400`/`500` with `{ "error": "message" }`.
+**Errors:** `{ "error": "message" }` with a status that says whose problem it is. Only `5xx` means the server is at fault; every mistake in the query is a `4xx`.
+
+| Status | Meaning | Examples |
+| --- | --- | --- |
+| `400` | The query is malformed, or names something the schema doesn't have. Fix the query. | A syntax error; an unknown type, field or function; a wrongly typed value; `.matches` on a field without `@fulltext`; malformed full-text query text. |
+| `400` | The query is valid but too expensive: a query governor limit, or a full-text prefix that [expands to more than 64 terms](queries.md#full-text-search--matchesfield-query-k-n). Narrow the query; retrying it unchanged fails again. | `query resource limit exceeded: …`; `prefix term "c*" matches more than 64 indexed terms; use a longer prefix`. |
+| `403` | A security rule denied a write. | `permission denied: …` |
+| `404` | An object addressed by id does not exist. | `object not found: User:9` |
+| `409` | The query is valid but the current data refuses it. Resolve that, or retry a write conflict. | A `@unique` violation; a delete denied by a reference; a write conflict with a concurrent transaction; a transaction guard that rejected its object. |
+| `503` | The server can't serve this right now. Retry later. | The embedding model is still loading; a `@fulltext` index is still being built; the server is shutting down. |
+| `500` | A fault on the server: storage, I/O, on-disk corruption, or a bug. | `storage error: …`; `full-text index corrupt …` |
 
 ```bash
 curl -s http://127.0.0.1:4200/query \
@@ -180,6 +190,8 @@ Relations and vector fields are documented per type but are not scalar columns. 
 ### Admin plane (gated by `RHYPEDB_ADMIN_TOKEN`)
 
 All routes below require `Authorization: Bearer <RHYPEDB_ADMIN_TOKEN>`. With the token unset they return `403`; with a wrong token, `401`. See [Running rhypedb](operations.md#authentication).
+
+Errors are `{ "error": "message" }` with the same statuses as [`POST /query`](#post-query), except that an unknown type or field named by the request is `404` (it is the resource the route acts on) rather than `400`. A request the current state refuses — a migration in the wrong phase for a pause, cancel or cutover, a reload or export while a migration runs — is `409`.
 
 | Method & path | Purpose |
 | --- | --- |
