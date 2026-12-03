@@ -132,6 +132,16 @@ year: i64 @indexed
 
 Each indexed field adds one index entry per object. For small objects that entry also holds a copy of the object, so an indexed query returns rows without a second lookup; see [Storage cost of indexes and relations](#storage-cost-of-indexes-and-relations).
 
+### `@indexed(cover: false)`
+
+The same index without the copies: each entry holds only the field's value and the object's id, and a query fetches each matching object by id.
+
+```schema,no-parse
+seen: Bool @indexed(cover: false)
+```
+
+Use it on a field whose index is large and that you rarely read in full, such as a `Bool` flag that half the objects share. With the default, three such flags on a mail store hold three extra copies of every small message. Queries return the same rows in the same order either way. Without the copies, a query that returns many rows makes one lookup per row, so it runs slower than one served from copies. `cover: true` is the default and the same as plain `@indexed`.
+
 ### Type-level `@index(field, ..., order [asc|desc])`
 
 On a **type**, declares an *ordered index*: the fields before the last are pinned by equality, and the last orders the rows within each group. It serves "the newest N messages in this place, then the next N" without reading the rest of the place:
@@ -242,12 +252,12 @@ Combine it with `@index(hnsw, ...)` on the same field to both auto-embed and ind
 
 rhypedb keeps each object once, under its id. Two read-path caches can add copies, and both are bounded by size:
 
-- **`@indexed` fields.** Every indexed field writes one index entry per object (key: field value + id). If the object serializes to at most 1 KiB, the entry also carries a copy of it, so `filter` on that field returns rows straight from the index. A larger object's entry carries only the key; the query fetches the object by id, one point lookup per row. Results and their order are the same either way.
+- **`@indexed` fields.** Every indexed field writes one index entry per object (key: field value + id). If the object serializes to at most 1 KiB, the entry also carries a copy of it, so `filter` on that field returns rows straight from the index. A larger object's entry carries only the key, as does every entry of an [`@indexed(cover: false)`](#indexedcover-false) field; the query fetches the object by id, one point lookup per row. Results and their order are the same either way.
 - **To-one relations.** A link's reverse entry (what `@inverse` traversals walk) holds the ids of the linking object's *other* to-one targets, plus a copy of each such target that is at most 1 KiB, so a hop like `Movie.ratings.user` can return users without looking each one up. The linking object's own fields are never copied there, so a large type with many to-many links (a mail message with labels and recipients, say) costs a few dozen bytes per link.
 
 - **Type-level `@index(...)`.** One entry per object per declared index. The entry holds no copy of the object: its key is the index's field values plus the id, and its value is empty. A page fetches its rows by id.
 
-So a text-heavy type costs about its own size plus small per-index and per-link entries. Embedded users can move the threshold with `OpenOptions::cover_max_bytes` (`usize::MAX` copies everything, `0` nothing); the server uses the default. A new threshold applies to entries written from then on. Entries written by older versions (before 2026-11), or under an earlier threshold, keep their copies until rewritten. To bring a whole database up to the current rules at once, embedded users call `Database::rewrite_covers()` and then compact (`db.storage().compact()`). The pass runs in small batches alongside normal traffic and is safe to interrupt and rerun. On a 2.2 GB mail store it cut reverse-entry data from 333 MB to 136 MB.
+So a text-heavy type costs about its own size plus small per-index and per-link entries. Embedded users can move the threshold with `OpenOptions::cover_max_bytes` (`usize::MAX` copies everything, `0` nothing); the server uses the default. A new threshold, or a field switched to or from `cover: false`, applies to entries written from then on. Entries written by older versions (before 2026-11), under an earlier threshold, or before the switch keep their old form until rewritten. To bring a whole database up to the current rules at once, embedded users call `Database::rewrite_covers()` and then compact (`db.storage().compact()`). The pass runs in small batches alongside normal traffic and is safe to interrupt and rerun. On a 2.2 GB mail store it cut reverse-entry data from 333 MB to 136 MB.
 
 Those stored target ids have to stay in step with the links themselves. Versions before 2026-11 let them drift: a reverse entry written before the object's other to-one link existed never learned about that link, and relinking or unlinking a to-one relation left the old id in the object's other reverse entries. A hop like `Movie.ratings.user` could then miss targets or return the old one. Current versions keep the ids in step on every link, unlink and delete. A database that an older version wrote with links in it starts out *distrusted*: `Database::cover_peers_sound()` returns `false`, and to-one hops read the links themselves instead of the stored ids. Results are correct, but those hops lose the shortcut. One `rewrite_covers()` run repairs the stored ids and records that the database can be trusted again; that record persists across restarts. New databases are trusted from the start.
 

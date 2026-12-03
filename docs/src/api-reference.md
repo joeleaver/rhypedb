@@ -24,7 +24,11 @@ Give either `query` (any statement, including a
 [`transaction { ... }`](queries.md#transactions--transaction---) block) or
 `transaction`, a [write transaction](#write-transactions) as a JSON op list;
 both, or neither, is a `400`. The request body is limited to 2 MiB (`413`
-beyond it).
+beyond it). A response sent before the server has read the whole request body,
+such as that `413`, carries `Connection: close`. The server keeps reading and
+discarding the rest of the body for up to 5 seconds or 8 MiB, so a client that
+writes its whole body before reading still gets the status; past those bounds
+the connection is reset.
 
 `origin` is optional: a [write origin](#write-origins) to stamp on the change
 events of every write the query performs. It is a **decimal string** (any

@@ -76,6 +76,8 @@ pub(crate) async fn serve(
     // shutdown watch so the whole server drains + flushes + exits (the platform
     // then restarts it) rather than silently running with a dead HTTP listener —
     // the old code `.unwrap()`'d here, crashing the process on the same error.
+    // `serve_http` is `axum::serve` plus the lingering close that lets a client
+    // read a response sent before its request body was read (GH #108).
     let http_task = {
         let mut rx = shutdown_tx.subscribe();
         let err_tx = shutdown_tx.clone();
@@ -83,7 +85,7 @@ pub(crate) async fn serve(
             let signalled = async move {
                 let _ = rx.wait_for(|flagged| *flagged).await;
             };
-            if let Err(e) = axum::serve(http_listener, app)
+            if let Err(e) = crate::http_conn::serve_http(http_listener, app)
                 .with_graceful_shutdown(signalled)
                 .await
             {

@@ -105,7 +105,15 @@ impl FieldDef {
     }
 
     pub fn is_indexed(&self) -> bool {
-        self.directives.iter().any(|d| matches!(d, Directive::Indexed))
+        self.indexed().is_some()
+    }
+
+    /// The field's `@indexed` configuration, if it carries the directive.
+    pub fn indexed(&self) -> Option<&IndexedDef> {
+        self.directives.iter().find_map(|d| match d {
+            Directive::Indexed(def) => Some(def),
+            _ => None,
+        })
     }
 
     pub fn on_delete(&self) -> Option<&OnDeletePolicy> {
@@ -197,10 +205,11 @@ pub struct VectorType {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Directive {
     Unique,
-    /// Non-unique secondary index on a scalar integer field. Enables
-    /// `Type.filter(.field op N)` to skip the full type scan in favor of an
-    /// `idx:` prefix scan that returns matching object IDs directly.
-    Indexed,
+    /// Non-unique secondary index on a scalar field: `@indexed` /
+    /// `@indexed(cover: false)`. Enables `Type.filter(.field op N)` to skip
+    /// the full type scan in favor of an `i:` prefix scan that returns the
+    /// matching objects directly.
+    Indexed(IndexedDef),
     OnDelete(OnDeletePolicy),
     Inverse(InverseDef),
     Index(IndexDef),
@@ -210,6 +219,27 @@ pub enum Directive {
     /// synchronously in the object's transaction; queried via
     /// `Type.matches(.field, "terms", k: N)`.
     Fulltext(FulltextDef),
+}
+
+/// Configuration carried by `@indexed`. The parameter is optional in the SDL
+/// and resolves to its default at parse time (`@indexed` ==
+/// `@indexed(cover: true)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedDef {
+    /// Store a copy of the object in each index entry (when the object is
+    /// no larger than the database's `cover_max_bytes`), so a filter on the
+    /// field builds its rows straight from the index. Default `true`.
+    /// `cover: false` stores bare entries and fetches each matching object
+    /// from its own row instead: smaller on disk, at the cost of one lookup
+    /// per hit. Worth it for a field whose index is large and rarely read
+    /// whole, such as a `Bool` flag that half the rows share.
+    pub cover: bool,
+}
+
+impl Default for IndexedDef {
+    fn default() -> Self {
+        Self { cover: true }
+    }
 }
 
 /// Configuration carried by `@fulltext`. Both parameters are optional in the

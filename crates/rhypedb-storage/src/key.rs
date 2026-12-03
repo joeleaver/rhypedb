@@ -31,7 +31,10 @@ pub enum KeyPrefix {
     /// (`F` format, `I` initialized, `M` metadata, `D` digest, `T` type,
     /// `E` field, `R` relation, `N` counter) and value-encoding format.
     Catalog = b'c',
-    /// Full-text posting: `f:<type_id>:<field_id>:<generation u32>:<encoded_term><object_id>`.
+    /// Full-text posting, layout 1 ([`FulltextLayout::Fixed`]):
+    /// `f:<type_id>:<field_id>:<generation u32>:<encoded_term><object_id>`.
+    /// Still read (and swept) for stores built before GH #98; new index
+    /// generations use [`KeyPrefix::FulltextPosting`].
     /// `encoded_term` is the engine's escape-encoded term bytes carrying its
     /// own `\x00\x00` terminator (same convention as the var-length
     /// `FieldIndex` layout), so a term-prefix scan never bleeds into a longer
@@ -40,11 +43,21 @@ pub enum KeyPrefix {
     /// index: an analyzer change bumps it so writers and the background
     /// rebuild never share keys with the previous build.
     Fulltext = b'f',
-    /// Full-text per-document row: `l:<type_id>:<field_id>:<generation u32>:<object_id>`
+    /// Full-text per-document row, layout 1 ([`FulltextLayout::Fixed`]):
+    /// `l:<type_id>:<field_id>:<generation u32>:<object_id>`
     /// → the document's token count. One row per indexed (object, field);
     /// drives the in-memory BM25 corpus stats rebuild at open and the
     /// backfill's "already indexed" skip.
     FulltextDoc = b'l',
+    /// Full-text posting, layout 2 ([`FulltextLayout::Compact`], GH #98):
+    /// `w:<type><field><generation><encoded_term><object_id>` with every
+    /// integer in the compact order-preserving encoding
+    /// ([`fulltext::put_ord_u64`]). Same order and value as
+    /// [`KeyPrefix::Fulltext`], about half the key bytes.
+    FulltextPosting = b'w',
+    /// Full-text per-document row, layout 2 ([`FulltextLayout::Compact`]):
+    /// `d:<type><field><generation><object_id>` → the document's token count.
+    FulltextDocument = b'd',
     /// To-one peer-change guard: `p:<type_id>:<object_id>`. Never holds a
     /// value — a transaction that changes one of an object's to-one links
     /// TOMBSTONES it, purely so two such transactions on the same object have
@@ -74,44 +87,6 @@ pub enum KeyPrefix {
 }
 
 pub const SEPARATOR: u8 = b':';
-
-/// Byte length of `<prefix>:<type_id>:<field_id>:<generation>:` — the common
-/// head of every full-text key.
-const FULLTEXT_PREFIX_LEN: usize = 1 + 1 + 8 + 1 + 8 + 1 + 4 + 1;
-
-fn put_fulltext_prefix(
-    buf: &mut BytesMut,
-    prefix: KeyPrefix,
-    type_id: u64,
-    field_id: u64,
-    generation: u32,
-) {
-    buf.put_u8(prefix as u8);
-    buf.put_u8(SEPARATOR);
-    buf.put_u64(type_id);
-    buf.put_u8(SEPARATOR);
-    buf.put_u64(field_id);
-    buf.put_u8(SEPARATOR);
-    buf.put_u32(generation);
-    buf.put_u8(SEPARATOR);
-}
-
-fn push_fulltext_prefix(
-    buf: &mut Vec<u8>,
-    prefix: KeyPrefix,
-    type_id: u64,
-    field_id: u64,
-    generation: u32,
-) {
-    buf.push(prefix as u8);
-    buf.push(SEPARATOR);
-    buf.extend_from_slice(&type_id.to_be_bytes());
-    buf.push(SEPARATOR);
-    buf.extend_from_slice(&field_id.to_be_bytes());
-    buf.push(SEPARATOR);
-    buf.extend_from_slice(&generation.to_be_bytes());
-    buf.push(SEPARATOR);
-}
 
 /// Debug guard for the BOUNDED scans (`scan_from_max` / `scan_prefix_max` on
 /// memtables and SSTs, and `LsmTree::scan_chunk_raw` built on them).
@@ -200,7 +175,10 @@ pub struct KeyBuilder;
 
 mod catalog;
 mod data;
+pub mod fulltext;
 mod index;
+
+pub use fulltext::{FulltextKeys, FulltextLayout};
 
 pub use index::ORDERED_INDEX_PREFIX_LEN;
 

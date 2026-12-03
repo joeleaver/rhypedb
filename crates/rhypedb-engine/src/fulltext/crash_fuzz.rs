@@ -7,7 +7,7 @@
 //!    `@fulltext` type is interrupted at each WAL durability boundary (the
 //!    storage injector's `Wal*` sites) after `k` hits, torn down like a
 //!    SIGKILL, cold-reopened, and checked with the *derived oracle*: for
-//!    every live object, the `f:`/`l:` rows of its current value are exactly
+//!    every live object, the posting/document rows of its current value are exactly
 //!    what tokenizing that value yields, there are no orphan rows, and the
 //!    corpus stats equal the sum over live objects. Because index rows ride
 //!    in the object's own transaction, whichever prefix of the workload
@@ -17,6 +17,10 @@
 //!    after the cold reopen the resumed build must produce a
 //!    clean-build-identical index (same rows, stats and scores as a database
 //!    that had the directive from the start).
+//! 3. **Layout migration (GH #98).** An index in the fixed key layout is
+//!    rebuilt in the compact one at open; the rebuild and the sweep of the
+//!    fixed rows are crashed at chunk and WAL boundaries, and the resumed
+//!    migration must again equal a clean build, with no fixed row left.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -24,7 +28,7 @@ use std::sync::Arc;
 
 use rhypedb_schema::parser::parse_schema;
 use rhypedb_storage::crash_inject::{self, Caught, Mode, Site};
-use rhypedb_storage::key::KeyBuilder;
+use rhypedb_storage::key::FulltextLayout;
 use tempfile::TempDir;
 
 use crate::database::{Database, OpenOptions};
@@ -97,13 +101,7 @@ fn derived_expectation(db: &Database) -> (usize, usize, u64) {
                     );
                     // The stored posting is the CURRENT value's posting (a
                     // stale one from an older value would carry other positions).
-                    let key = KeyBuilder::fulltext_posting(
-                        db.type_ids()["Note"],
-                        ff.field_id,
-                        ff.generation,
-                        &crate::fulltext::encode_term(term),
-                        obj.id,
-                    );
+                    let key = ff.keys.posting(&crate::fulltext::encode_term(term), obj.id);
                     let raw = db.storage().get_at(snap, &key).unwrap().expect("posting row present");
                     let p = crate::fulltext::posting::decode_posting(&raw).unwrap();
                     assert_eq!(&p.positions, positions, "object {} term {term:?}", obj.id);
@@ -119,21 +117,17 @@ fn derived_expectation(db: &Database) -> (usize, usize, u64) {
     (postings, docs, tokens)
 }
 
+/// `(posting rows, document rows)` of `Note.title`, in every key layout and
+/// generation: a stale or half-migrated row shows up as an extra one.
 fn raw_rows(db: &Database) -> (usize, usize) {
     let type_id = db.type_ids()["Note"];
     let field_id = db.field_ids()["Note.title"];
     let snap = db.storage().read_snapshot();
-    let f = db
-        .storage()
-        .scan_prefix_at(snap, &KeyBuilder::fulltext_field_all_generations_prefix(type_id, field_id))
-        .unwrap()
-        .len();
-    let l = db
-        .storage()
-        .scan_prefix_at(snap, &KeyBuilder::fulltext_doc_all_generations_prefix(type_id, field_id))
-        .unwrap()
-        .len();
-    (f, l)
+    let count = |prefix: &bytes::Bytes| db.storage().scan_prefix_at(snap, prefix).unwrap().len();
+    FulltextLayout::ALL.into_iter().fold((0, 0), |(f, l), layout| {
+        let [postings, docs] = layout.all_generations_prefixes(type_id, field_id);
+        (f + count(&postings), l + count(&docs))
+    })
 }
 
 fn stats(db: &Database) -> CorpusStats {
@@ -268,9 +262,7 @@ fn scored(db: &Database, q: &str) -> Vec<(u64, f32)> {
 }
 
 fn run_build_crash_case(site: Site, after_hits: u64) {
-    let rows: Vec<(u64, Option<String>)> = (1..=1100u64)
-        .map(|i| (i, if i % 9 == 0 { None } else { Some(text(i)) }))
-        .collect();
+    let rows = titled_rows();
     let dir = TempDir::new().unwrap();
     {
         let db = open(dir.path(), WITHOUT_INDEX);
@@ -346,6 +338,88 @@ fn fuzz_backfill_chunk_boundaries_resume_to_a_clean_build() {
     for site in [Site::FulltextBuildBeforeChunkCommit, Site::FulltextBuildAfterChunkCommit] {
         for after_hits in [1u64, 3] {
             run_build_crash_case(site, after_hits);
+        }
+    }
+}
+
+fn titled_rows() -> Vec<(u64, Option<String>)> {
+    (1..=1100u64)
+        .map(|i| (i, if i % 9 == 0 { None } else { Some(text(i)) }))
+        .collect()
+}
+
+/// A store indexed in the fixed layout (built by this binary pinned to it,
+/// which writes exactly the rows an older rhypedb wrote) is opened, so its
+/// index is rebuilt compact; the rebuild or the sweep is crashed at `site`
+/// after `after_hits` hits. The resumed migration must equal a clean build.
+fn run_migration_crash_case(site: Site, after_hits: u64, lands_in_sweep: bool) {
+    let rows = titled_rows();
+    let dir = TempDir::new().unwrap();
+    crate::database::fulltext_test_layout::with(FulltextLayout::Fixed, || {
+        let db = open(dir.path(), WITH_INDEX);
+        let batch: Vec<(u64, FieldMap)> = rows
+            .iter()
+            .map(|(id, t)| (*id, fields(t.as_deref(), *id as i64)))
+            .collect();
+        db.restore_objects("Note", batch, true).unwrap();
+        assert_eq!(db.fulltext_field("Note", "title").unwrap().keys.layout(), FulltextLayout::Fixed);
+        tear_down(db);
+    });
+    {
+        let db = open(dir.path(), WITH_INDEX);
+        let ff = db.fulltext_field("Note", "title").unwrap();
+        assert_eq!((ff.keys.layout(), ff.progress.state()), (FulltextLayout::Compact, BuildState::Building));
+        let outcome = crash_inject::catch_crash(|| {
+            crash_inject::arm(site, after_hits, Mode::Crash);
+            db.run_fulltext_tasks_inline();
+        });
+        crash_inject::disarm();
+        assert!(
+            matches!(outcome, Caught::Crashed(s) if s == site),
+            "{site:?} after {after_hits} must crash, got {outcome:?}"
+        );
+        tear_down(db);
+    }
+    let db = open(dir.path(), WITH_INDEX);
+    if lands_in_sweep {
+        // The crash hit after the rebuild finished, with fixed rows left.
+        let ff = db.fulltext_field("Note", "title").unwrap();
+        assert_eq!(ff.progress.state(), BuildState::Built, "{site:?} after {after_hits}");
+        let type_id = db.type_ids()["Note"];
+        let [fixed, _] = FulltextLayout::Fixed.all_generations_prefixes(type_id, ff.field_id);
+        let snap = db.storage().read_snapshot();
+        assert!(!db.storage().scan_prefix_at(snap, &fixed).unwrap().is_empty());
+    }
+    db.update("Note", 5, fields(Some("live edit during resume"), 5)).unwrap();
+    db.run_fulltext_tasks_inline();
+    let ff = db.fulltext_field("Note", "title").unwrap();
+    assert_eq!((ff.keys.layout(), ff.progress.state()), (FulltextLayout::Compact, BuildState::Built));
+
+    let mut expected = rows.clone();
+    expected[4].1 = Some("live edit during resume".into());
+    let (_cdir, clean) = clean_build(&expected);
+    // Counted over both layouts: no fixed row survived the sweep.
+    assert_eq!(raw_rows(&db), raw_rows(&clean), "{site:?} after {after_hits}");
+    assert_eq!(stats(&db), stats(&clean));
+    for q in ["invoice", "+draft +w3", "\"invoice 700\"", "resume", "w12 common", "inv*"] {
+        assert_eq!(scored(&db, q), scored(&clean, q), "{q}");
+    }
+    assert_index_matches_objects(&db);
+}
+
+#[test]
+fn fuzz_layout_migration_resumes_to_a_clean_compact_build() {
+    // Chunk boundaries of the rebuild (1100 objects: three chunks).
+    for site in [Site::FulltextBuildBeforeChunkCommit, Site::FulltextBuildAfterChunkCommit] {
+        for after_hits in [1u64, 3] {
+            run_migration_crash_case(site, after_hits, false);
+        }
+    }
+    // WAL boundaries: hits 1-3 are the rebuild's chunk commits, 4 and 5 the
+    // sweep's first delete chunks (2048 rows each, of ~6900 fixed rows).
+    for site in [Site::WalAfterWriteBeforeFlush, Site::WalAfterFsync] {
+        for (after_hits, lands_in_sweep) in [(2u64, false), (4, true), (5, true)] {
+            run_migration_crash_case(site, after_hits, lands_in_sweep);
         }
     }
 }

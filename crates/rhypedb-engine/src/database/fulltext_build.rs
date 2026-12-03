@@ -4,7 +4,7 @@
 //! Computed at every open / reload from the persisted build markers
 //! (`crate::fulltext::build`): a list of [`FulltextTask`]s — backfills for
 //! fields whose marker is `Building`, sweeps of stale generations after an
-//! analyzer/positions change, and full drops for markers whose field lost the
+//! analyzer, positions or key-layout change, and full drops for markers whose field lost the
 //! directive — run sequentially on one detached thread.
 //!
 //! ## Convergence with live writers
@@ -58,6 +58,8 @@ mod plan;
 mod run;
 
 pub(super) use plan::plan_fulltext_open;
+#[cfg(test)]
+pub(crate) use plan::test_layout;
 pub(super) use run::run_fulltext_tasks;
 
 /// Most objects visited per backfill chunk (one commit each).
@@ -82,15 +84,21 @@ pub(super) enum FulltextTask {
         type_id: u64,
         field: FulltextField,
     },
-    /// Delete every `f:`/`l:` row of `(type_id, field_id)` whose generation
-    /// is not `keep` (`None` = every row), then clear the marker's stale flag
-    /// (`keep = Some`) or delete the marker (`keep = None`).
+    /// Delete every posting and document row of `(type_id, field_id)`, in
+    /// every key layout, except those of the generation `keep` (`None` =
+    /// every row), then clear the marker's stale flag (`keep = Some`) or
+    /// delete the marker (`keep = None`).
     Drop {
         type_id: u64,
         field_id: u64,
-        keep: Option<u32>,
+        keep: Option<KeptGeneration>,
     },
 }
+
+/// The one generation a stale sweep keeps: the field's current rows, named
+/// by their key layout AND generation number (a row of another layout is
+/// stale whatever its number).
+pub(super) type KeptGeneration = (rhypedb_storage::key::FulltextLayout, u32);
 
 /// The builder's per-chunk test seam (see `FulltextBuilder::chunk_hook`).
 #[cfg(test)]
@@ -102,7 +110,7 @@ pub(crate) type ChunkHook = Box<dyn FnMut(u64) + Send>;
 pub(super) struct DropEntry {
     pub(super) type_id: u64,
     pub(super) field_id: u64,
-    pub(super) keep: Option<u32>,
+    pub(super) keep: Option<KeptGeneration>,
     pub(super) done: AtomicBool,
 }
 

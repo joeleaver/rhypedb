@@ -88,15 +88,7 @@ impl DatabaseCore {
                     if let Some(new_v) = &new_value_opt
                         && !matches!(new_v, Value::Null)
                     {
-                        self.insert_field_index(
-                            txn,
-                            type_id,
-                            ifd.field_id,
-                            ifd.kind,
-                            new_v,
-                            object_id,
-                            serialized.clone(),
-                        )?;
+                        self.insert_field_index(txn, type_id, ifd, new_v, object_id, serialized)?;
                     }
                 } else if any_update
                     && let Some(new_v) = &new_value_opt
@@ -104,15 +96,7 @@ impl DatabaseCore {
                 {
                     // Same key — `put` overwrites the value with the new
                     // covering payload.
-                    self.insert_field_index(
-                        txn,
-                        type_id,
-                        ifd.field_id,
-                        ifd.kind,
-                        new_v,
-                        object_id,
-                        serialized.clone(),
-                    )?;
+                    self.insert_field_index(txn, type_id, ifd, new_v, object_id, serialized)?;
                 }
             }
         }
@@ -287,9 +271,9 @@ impl DatabaseCore {
                     }
                 }
                 if let Some(indexed) = indexed {
-                    let payload = self.index_cover_payload(&blob);
                     let fields = deserialize_fields(&blob);
                     for ifd in indexed {
+                        let payload = self.index_cover_payload(ifd, &blob);
                         let Some(value) = fields.get(&ifd.name) else { continue };
                         if matches!(value, Value::Null) {
                             continue;
@@ -359,7 +343,7 @@ impl crate::catalog::FieldCoverMaintainer for DatabaseCore {
                 && let Some(key) =
                     build_field_index_key(type_id, ifd.field_id, ifd.kind, value, object_id)
             {
-                out.push((key, self.index_cover_payload(serialized)));
+                out.push((key, self.index_cover_payload(ifd, serialized)));
             }
         }
         out
@@ -403,7 +387,7 @@ impl crate::catalog::FieldCoverMaintainer for DatabaseCore {
                 && let Some(key) =
                     build_field_index_key(type_id, ifd.field_id, ifd.kind, value, object_id)
             {
-                out.push((key, self.index_cover_payload(serialized)));
+                out.push((key, self.index_cover_payload(ifd, serialized)));
             }
         }
         out
