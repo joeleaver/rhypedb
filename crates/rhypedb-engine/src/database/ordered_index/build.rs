@@ -116,7 +116,9 @@ impl DatabaseCore {
     /// plan is in flight. The plan's chunks and cutover rewrite objects
     /// without touching index entries, and the field's value changes kind,
     /// which changes its component. Indexes over the type's other fields are
-    /// unaffected: their components don't change.
+    /// unaffected: their components don't change. A dry-run plan rewrites
+    /// nothing, but it is refused too: the refusal lasts only until it
+    /// settles, and one rule for every unsettled plan is simpler to trust.
     fn refuse_indexes_over_migrating_fields(&self, snapshot: u64) -> EngineResult<()> {
         if self.ordered_indexes.is_empty() {
             return Ok(());
