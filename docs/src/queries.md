@@ -301,6 +301,22 @@ User.filter(.age > 18).offset(20).limit(10)
 
 Apply `offset` **before** `limit`. Writing `.limit(N).offset(M)` is rejected — that order silently drops rows and is treated as a mistake.
 
+### Ordering and pages — `.order_by`, `.after`
+
+```query
+Message.filter(.place == "lobby").order_by(.created, desc).limit(50)
+Message.filter(.place == "lobby").order_by(.created, desc).after("AQAAAAAA…").limit(50)
+User.order_by(.name)
+```
+
+`.order_by(.field)` sorts the rows ascending; `.order_by(.field, desc)` descending. The result is a **page**: the rows, plus a `next_cursor` when more rows follow (see the [API Reference](api-reference.md#post-query)). Pass that cursor to `.after("…")` to read the next page. The last page has no cursor.
+
+- **Where it goes.** `.order_by` comes after the filters, traversals and writes that build the set, and ends the pipeline: only `.after` (directly after it), then `.offset` and `.limit`, may follow. It cannot follow `.similar` or `.matches`, whose rows are ordered by score, and takes one field. The field must be a scalar other than `Json`.
+- **Order.** Nulls and missing values first ascending, last descending; ties by id in the same direction. The rules are in [the schema reference](schema.md#type-level-indexfield--order-ascdesc).
+- **Cursors** are opaque strings. A cursor names a position, not a row: rows written or deleted between pages are handled as you would expect. The next page starts right after where the cursor's row was, even if that row is gone; a row inserted before that position is not seen and one inserted after it is. A cursor from a different ordering (type, field or direction) is refused, as is a malformed one, with a `400`. A cursor carries its row's value of the ordering field, so ordering by a long string field gives a cursor about as long as that string; order by a short field (a time, a number) when cursors travel in URLs.
+- **Cost.** With a type-level [`@index`](schema.md#type-level-indexfield--order-ascdesc) that matches the query, a page reads about `offset + limit + 1` entries however large the set is. Without one, the query reads every row of its set, then sorts, as a filter without an index does. Prefer `.after` to a growing `.offset` for deep pages: an offset still reads the rows it skips.
+- **Security rules.** Every row is checked against the `read` rule before it counts, so a page holds `limit` readable rows when that many exist, and the cursor never points into rows the caller cannot read.
+
 ## Literals
 
 | Kind | Examples |

@@ -74,6 +74,10 @@ mod txn;
 #[path = "client_e2e_heartbeat.rs"]
 mod heartbeat;
 
+// Ordered pages (`order_by` / `after`, `fetch_page`) on both clients (GH #96).
+#[path = "client_e2e_page.rs"]
+mod page;
+
 /// The schema the fixture was generated from. Kept byte-identical to the SDL fed
 /// to `rhypedb-codegen` (asserted by `generated_fixture_is_in_sync`). `Thing`
 /// exercises DateTime/Bytes/Json round-trips; `Tag` is relation-only (its

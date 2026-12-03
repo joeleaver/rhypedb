@@ -62,6 +62,11 @@ export const Resp = {
    * operation (see `txn.ts`).
    */
   Transaction: 0x8d,
+  /**
+   * One page of an ordered query: `[cursor_len:u32][cursor utf8]` (length 0 =
+   * no next page) then an Objects payload (see `page.ts`).
+   */
+  Page: 0x8e,
 } as const;
 
 /** Value serialization tags (the `ValueTag` enum on the Rust side). */

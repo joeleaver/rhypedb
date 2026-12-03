@@ -277,6 +277,7 @@ impl DatabaseCore {
             // gone (e.g. a circular cascade chain). Continue silently.
             if let Some(data) = &obj_data {
                 let mut fields = deserialize_fields(data);
+                self.stage_ordered_index_delete(&meta.type_name, type_id, &fields, object_id, arena);
                 if meta.has_unique
                     && let Some(type_def) = self.schema.get_type(&meta.type_name)
                 {

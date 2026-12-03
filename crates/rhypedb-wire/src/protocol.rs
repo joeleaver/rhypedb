@@ -58,6 +58,7 @@
 //! | 0x8B | HeadVersion | `[version: u64 BE]` (reply to HeadVersion)       |
 //! | 0x8C | Heartbeat | empty, `req_id = 0` (server-PUSHED; see the [`heartbeat`] module) |
 //! | 0x8D | Transaction | `[version: u64 BE]` + per-op results (see the [`txn`] module) |
+//! | 0x8E | Page        | one page of an ordered query and its next cursor (see the [`page`] module) |
 //!
 //! # Subscriptions (server-initiated pushes)
 //!
@@ -152,6 +153,8 @@ pub use txn::{
     encode_transaction_result_into, is_legacy_transaction_rejection, TxnId, TxnOp, TxnOpResult,
     TxnResult, REQ_TRANSACTION, RESP_TRANSACTION,
 };
+pub mod page;
+pub use page::{decode_page_payload, encode_page_payload_into, RESP_PAGE};
 pub mod origin;
 pub use origin::{
     decode_execute_request, decode_execute_with_origin_payload, decode_query_request,

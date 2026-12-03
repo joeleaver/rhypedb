@@ -63,6 +63,31 @@ export class Query<T> {
     return new Query<T>(`${this.text}.limit(${n})`);
   }
 
+  /** Append `.offset(<n>)`: skip `n` rows. */
+  offset(n: bigint | number): Query<T> {
+    return new Query<T>(`${this.text}.offset(${n})`);
+  }
+
+  /**
+   * Append `.order_by(.<field>, asc|desc)`: order the rows by one scalar field
+   * (nulls first ascending, last descending; ties by id in the same
+   * direction). Only [`after`](Query#after), [`offset`](Query#offset) and
+   * [`limit`](Query#limit) may follow. Read it with `fetchPage` to get the
+   * next page's cursor.
+   */
+  orderBy(field: string, direction: "asc" | "desc" = "asc"): Query<T> {
+    return new Query<T>(`${this.text}.order_by(.${field}, ${direction})`);
+  }
+
+  /**
+   * Append `.after("<cursor>")`: start right after the last row of the page
+   * whose [`nextCursor`](Page) this is. Goes directly after
+   * [`orderBy`](Query#orderBy), with the same ordering.
+   */
+  after(cursor: string): Query<T> {
+    return new Query<T>(`${this.text}.after(${qlStringLiteral(cursor)})`);
+  }
+
   /**
    * Append `.matches(.<field>, "<text>", k: <k>)` — ranked full-text search
    * over a `@fulltext` field. `text` is escaped as a query-language string
@@ -99,6 +124,17 @@ export interface Row<T> {
    * (`[vectorizer] cross_encoder` on); such rows are ordered by it.
    */
   rerankScore?: number;
+}
+
+/** One page of an ordered query (`.order_by(...)`). */
+export interface Page<T> {
+  /** The page's rows, in order. */
+  rows: Row<T>[];
+  /**
+   * Pass to [`Query.after`](Query#after) to read the next page; `null` when no
+   * row follows this page.
+   */
+  nextCursor: string | null;
 }
 
 /** Escape `s` as a query-language string literal (`\"` and `\\`). */

@@ -31,7 +31,7 @@ use rhypedb_engine::EngineError;
 use rhypedb_engine::database::{Database, GuardView};
 use rhypedb_engine::object::{FieldMap, Object};
 
-use super::evaluate_predicate;
+use super::predicate::evaluate_predicate;
 use crate::ast::{Predicate, Source, Step};
 use crate::authz::WriteGate;
 use crate::error::QueryResult;
@@ -86,11 +86,15 @@ pub(super) fn write_guard<'q>(source: &'q Source, before: &'q [Step]) -> WriteGu
             Step::Update { .. } | Step::Delete | Step::Link { .. } | Step::Unlink { .. } => {
                 predicates.clear();
             }
-            // These narrow or rank the same objects; the filters still apply.
+            // These narrow, rank or order the same objects; the filters
+            // still apply. (The parser lets nothing but `.offset`/`.limit`
+            // follow `.order_by`, so no write ever sees an ordering step.)
             Step::Similar { .. }
             | Step::Matches { .. }
             | Step::Limit { .. }
-            | Step::Offset { .. } => {}
+            | Step::Offset { .. }
+            | Step::OrderBy { .. }
+            | Step::After { .. } => {}
         }
     }
     if set {

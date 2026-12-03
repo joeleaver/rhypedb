@@ -89,6 +89,11 @@ pub(crate) fn apply_read_filter(ctx: &ExecContext<'_>, result: QueryOutput) -> Q
                 QueryOutput::Done
             }
         }
+        // Every row of a page passed the read rule as the page was read
+        // (`executor::ordered`): rows are checked before they count toward
+        // the limit, so the cursor marks where the readable rows ended.
+        // Dropping rows here would shorten the page and skip them for good.
+        page @ QueryOutput::Page { .. } => page,
         other => other,
     }
 }
@@ -299,21 +304,28 @@ fn gate_write(
 /// Filter a terminal read result in place, dropping every object the principal may not read. No-op
 /// if rules are off.
 pub(crate) fn filter_read(ctx: &ExecContext<'_>, objs: &mut Vec<Object>) {
-    let Some(rules) = &ctx.rules else { return };
+    if ctx.rules.is_none() {
+        return;
+    }
     objs.retain_mut(|obj| {
         obj.ensure_fields_deserialized();
-        let type_name = obj.type_name.clone();
-        let res = EngineResource {
-            db: ctx.db,
-            governor: &ctx.governor,
-            type_name: &type_name,
-            object: Some(&*obj),
-            request: None,
-        };
-        rules
-            .evaluate(Op::Read, &type_name, &ctx.principal, &res)
-            .is_allow()
+        read_allowed(ctx, obj)
     });
+}
+
+/// Whether the principal may read `obj`, whose fields are deserialized. Always `true` when rules
+/// are off. One object at a time, for a reader that stops once it has enough readable rows (an
+/// ordered page).
+pub(crate) fn read_allowed(ctx: &ExecContext<'_>, obj: &Object) -> bool {
+    let Some(rules) = &ctx.rules else { return true };
+    let res = EngineResource {
+        db: ctx.db,
+        governor: &ctx.governor,
+        type_name: &obj.type_name,
+        object: Some(obj),
+        request: None,
+    };
+    rules.evaluate(Op::Read, &obj.type_name, &ctx.principal, &res).is_allow()
 }
 
 /// A [`ResourceAccessor`] over a change event's JSON field snapshot — no db, so relationship

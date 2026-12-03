@@ -74,6 +74,36 @@ impl<T> Query<T> {
         self
     }
 
+    /// Append `.offset(<n>)`: skip `n` rows.
+    #[must_use]
+    pub fn offset(mut self, n: u64) -> Self {
+        self.text.push_str(&format!(".offset({n})"));
+        self
+    }
+
+    /// Append `.order_by(.<field>, asc|desc)`: order the rows by one scalar
+    /// field. Only [`after`](Self::after), [`offset`](Self::offset) and
+    /// [`limit`](Self::limit) may follow. Fetch the result with
+    /// `fetch_page` to get the next page's cursor.
+    #[must_use]
+    pub fn order_by(mut self, field: &str, direction: Direction) -> Self {
+        let dir = match direction {
+            Direction::Asc => "asc",
+            Direction::Desc => "desc",
+        };
+        self.text.push_str(&format!(".order_by(.{field}, {dir})"));
+        self
+    }
+
+    /// Append `.after("<cursor>")`: start right after the last row of the
+    /// page whose [`Page::next_cursor`] this is. Goes directly after
+    /// [`order_by`](Self::order_by), with the same ordering.
+    #[must_use]
+    pub fn after(mut self, cursor: &str) -> Self {
+        self.text.push_str(&format!(".after({})", ql_string_literal(cursor)));
+        self
+    }
+
     /// Append `.matches(.<field>, "<text>", k: <k>)` — ranked full-text search
     /// over a `@fulltext` field. `text` is escaped as a query-language string
     /// literal; the rows come back with [`Row::score`] set (BM25).
@@ -117,6 +147,24 @@ impl<T> std::fmt::Display for Query<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
     }
+}
+
+/// The direction of [`Query::order_by`]. Nulls sort first ascending and last
+/// descending; ties break by id in the same direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Asc,
+    Desc,
+}
+
+/// One page of an ordered query (`.order_by(...)`).
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    /// The page's rows, in order.
+    pub rows: Vec<Row<T>>,
+    /// Pass to [`Query::after`] to read the next page; `None` when no row
+    /// follows this page.
+    pub next_cursor: Option<String>,
 }
 
 /// The score(s) of one row of a ranked result (`.matches` / `.similar`).
@@ -195,6 +243,19 @@ mod tests {
     fn query_builder_composes_expected_strings() {
         assert_eq!(Query::<User>::all("User").as_str(), "User");
         assert_eq!(Query::<User>::get("User", 7).as_str(), "User.get(7)");
+        assert_eq!(
+            Query::<User>::filter_on("User", ".team == 3")
+                .order_by("age", Direction::Desc)
+                .after("a\"b")
+                .offset(1)
+                .limit(20)
+                .as_str(),
+            r#"User.filter(.team == 3).order_by(.age, desc).after("a\"b").offset(1).limit(20)"#
+        );
+        assert_eq!(
+            Query::<User>::all("User").order_by("age", Direction::Asc).as_str(),
+            "User.order_by(.age, asc)"
+        );
         assert_eq!(
             Query::<User>::get_many("User", &[3, 1, u64::MAX]).as_str(),
             "User.get_many([3, 1, 18446744073709551615])"

@@ -35,6 +35,42 @@ impl Schema {
 pub struct TypeDef {
     pub name: String,
     pub fields: Vec<FieldDef>,
+    /// Ordered indexes declared on the type with `@index(...)` before its
+    /// `{`, in declaration order. See [`OrderedIndexDef`].
+    pub indexes: Vec<OrderedIndexDef>,
+}
+
+/// A type-level ordered (composite) index: `@index(place, created desc)`.
+///
+/// The index keys every object of the type by the values of `eq_fields`
+/// (in order), then by `order_field`, then by object id. A query that pins
+/// every `eq_fields` value with `==` and orders by `order_field` in the
+/// declared direction reads its rows straight off the index, page by page,
+/// without touching the other matches. `eq_fields` may be empty: the index
+/// then orders the whole type.
+///
+/// Only the order field carries a direction: the equality fields are pinned
+/// to one value each, so their order inside the key never shows. Ties on the
+/// order field are broken by object id in the same direction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrderedIndexDef {
+    /// Fields an index lookup pins with equality, outermost first.
+    pub eq_fields: Vec<String>,
+    /// The field the index orders by within one set of equality values.
+    pub order_field: String,
+    /// `true` for `desc`: largest value (and, on ties, largest id) first.
+    pub descending: bool,
+}
+
+impl OrderedIndexDef {
+    /// Every field the index keys on: the equality fields, then the order
+    /// field.
+    pub fn fields(&self) -> impl Iterator<Item = &str> {
+        self.eq_fields
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(self.order_field.as_str()))
+    }
 }
 
 impl TypeDef {

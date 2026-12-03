@@ -208,9 +208,18 @@ impl DatabaseCore {
         // context stages them into the transaction when it commits.
         let vectorize = self.vectorize_jobs(type_name, [(object_id, &updates)])?;
         let any_update = !updates.is_empty();
+        let old_ordered_keys = self.ordered_index_keys(type_name, type_id, &fields, object_id);
         for (k, v) in updates {
             fields.insert(k, v);
         }
+        self.stage_ordered_index_update(
+            &mut cx.txn,
+            type_name,
+            type_id,
+            &fields,
+            object_id,
+            &old_ordered_keys,
+        )?;
 
         // Card 2: double-write the shadow over the MERGED field set into the
         // SERIALIZED blob. Apply to a clone so the hook adds no shadow to

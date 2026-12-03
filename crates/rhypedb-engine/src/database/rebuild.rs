@@ -265,7 +265,9 @@ impl Database {
                 CascadeMeta {
                     type_name: name.clone(),
                     has_unique: types_with_unique.contains(name),
-                    has_indexed: type_def.fields.iter().any(|f| f.is_indexed()),
+                    // Ordered indexes need the deleted object's fields too.
+                    has_indexed: type_def.fields.iter().any(|f| f.is_indexed())
+                        || !type_def.indexes.is_empty(),
                     has_scalar: type_def
                         .fields
                         .iter()
@@ -383,12 +385,15 @@ impl Database {
         // would otherwise hide a real durability issue.
         storage.flush()?;
 
+        let ordered_indexes = super::ordered_index::resolve_ordered_indexes(&schema, &field_ids)?;
+
         let core = Arc::new(DatabaseCore {
             schema,
             storage,
             type_ids,
             rel_ids,
             field_ids,
+            ordered_indexes,
             tombstoned_type_ids,
             tombstoned_field_ids,
             tombstoned_rel_ids,
@@ -470,6 +475,10 @@ impl Database {
         // every exit from here on — including an error in auto-resume below —
         // drops a handle whose `Drop` stops and joins whatever was started.
         let db = Arc::new(Database { core });
+
+        // Build newly declared ordered indexes and sweep dropped ones before
+        // any worker starts or any caller can write (see `ordered_index`).
+        db.core.reconcile_ordered_indexes()?;
 
         // Spawn the cover-refresh worker. It holds a `Weak<DatabaseCore>`, never
         // a handle, so it neither extends the caller's handle's lifetime nor
@@ -595,7 +604,10 @@ impl Database {
     ///   OLD schema's `@fulltext` tables. If the reload changed a field's
     ///   analyzer/positions (a new index generation), such a stale write
     ///   indexes at the old generation and stays invisible to the new one until
-    ///   the object is written again through the new handle. The server never
+    ///   the object is written again through the new handle. Ordered
+    ///   (`@index(...)`) indexes the reload added are likewise not maintained
+    ///   by an old handle's writes, and a page read that meets the resulting
+    ///   stale entry reports `OrderedIndexCorrupt`. The server never
     ///   does this (it drains and swaps under `reload_lock`); embedded callers
     ///   must drop the old handle after a reload.
     pub fn reload_handle(self: &Arc<Self>, post_schema: Schema) -> EngineResult<Arc<Self>> {

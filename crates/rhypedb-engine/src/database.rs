@@ -61,6 +61,7 @@ mod migration_resume;
 mod migration_status;
 mod migration_types;
 mod open;
+mod ordered_index;
 mod read_get;
 mod read_scan;
 mod rebuild;
@@ -152,6 +153,7 @@ pub use cover_rewrite::CoverRewriteStats;
 pub use export::BackupManifest;
 pub use guard_view::GuardView;
 pub use guarded::ObjectGuard;
+pub use ordered_index::{OrderedPage, OrderedPageRequest, PageCursor};
 pub use link_peers::LinkPeersTop;
 pub use migration_types::{
     MigrationEvent, MigrationFilter, MigrationHandle, MigrationPlanSpec, MigrationProgress,
@@ -306,6 +308,9 @@ pub struct DatabaseCore {
     /// stats. The write paths maintain the `f:`/`l:` rows from this table;
     /// `fulltext_search` reads it. See `crate::fulltext`.
     fulltext_fields: HashMap<String, Vec<FulltextField>>,
+    /// type_name → its type-level `@index(...)` ordered indexes, resolved to
+    /// stable ids. Maintained by the write paths; see `ordered_index`.
+    ordered_indexes: ordered_index::OrderedIndexes,
     /// `(type_id, field_id)` → the same `Arc<FulltextStats>` the entry in
     /// `fulltext_fields` holds, for O(1) post-commit delta application
     /// (deletes cascade across types, so they need the id-keyed lookup).

@@ -87,6 +87,13 @@ impl TombstoneArena {
         self.ranges.push(r);
     }
 
+    /// An ordered-index entry's key (`x:`), built whole by its index.
+    pub(super) fn push_ordered_index_entry(&mut self, key: &[u8]) {
+        let start = self.buf.len() as u32;
+        self.buf.extend_from_slice(key);
+        self.ranges.push((start, self.buf.len() as u32));
+    }
+
     pub(super) fn push_fulltext_posting(
         &mut self,
         type_id: u64,

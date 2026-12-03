@@ -335,6 +335,9 @@ impl DatabaseCore {
             }
         }
 
+        // Ordered (`@index(...)`) entries, one per declared index.
+        self.stage_ordered_index_create(type_name, type_id, &scalar_fields, object_id, puts);
+
         // Full-text index rows — one posting per distinct term + the `l:`
         // doc row — staged into the same `puts` so they commit with the
         // object (an aborted txn leaves none). A Null / absent value is

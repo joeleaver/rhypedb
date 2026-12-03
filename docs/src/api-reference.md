@@ -38,6 +38,7 @@ query is not run. Omit it (or send `null`) for an untagged query.
 | Query kind | Body |
 | --- | --- |
 | Returns many objects | `{ "objects": [ <object>, ... ] }` |
+| Ordered page (`.order_by`) | `{ "objects": [ <object>, ... ], "next_cursor": "…" }`; `next_cursor` only when more rows follow |
 | Returns one object | `{ "object": <object> }` |
 | Mutation with no return (update/delete) | `{ "ok": true }` |
 | A transaction (block or op list) | `{ "transaction": { "version": "<decimal>", "results": [ ... ] } }` |
@@ -334,6 +335,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x8B` | HeadVersion | `[ version: u64 BE ]` — reply to `HeadVersion` |
 | `0x8C` | Heartbeat | *(empty; `req_id` = 0; **server-pushed** on a subscription connection that asked for [heartbeats](#heartbeats--dead-connections))* |
 | `0x8D` | Transaction | `[ version: u64 BE ][ count: u32 BE ]` then one result per operation — reply to `Transaction`, and to a `transaction { ... }` block sent as a query (see [Write transactions](#write-transactions)) |
+| `0x8E` | Page | `[ cursor_len: u32 BE ][ utf-8 cursor ]` then the `Objects` payload (`[ count: u32 BE ]` then encoded objects) — an [ordered page](queries.md#ordering-and-pages--order_by-after); `cursor_len` 0 means no row follows |
 
 `VectorBatch` (`0x03`) bulk-ingests caller-supplied `f32` vectors for one type's `Vector` field — the path used by `rhypedb-import` and the recommended way to load precomputed vectors at scale.
 

@@ -67,6 +67,10 @@ impl QueryRequest {
 pub(crate) struct QueryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) objects: Option<Vec<ObjectJson>>,
+    /// Present only on a page of an ordered query (`.order_by`) that more
+    /// rows follow: pass it to `.after("...")` to read the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) object: Option<ObjectJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +210,11 @@ pub(crate) async fn handle_query(
         },
         Ok(QueryOutput::Done) => QueryResponse {
             ok: Some(true),
+            ..QueryResponse::default()
+        },
+        Ok(QueryOutput::Page { objects, next_cursor }) => QueryResponse {
+            objects: Some(objects.into_iter().map(ObjectJson::from).collect()),
+            next_cursor,
             ..QueryResponse::default()
         },
         Ok(QueryOutput::Transaction(out)) => QueryResponse {

@@ -33,10 +33,11 @@ use rhypedb_engine::EngineError;
 use rhypedb_engine::database::{GuardView, TxnOpResult};
 use rhypedb_engine::object::{FieldMap, Object, Value};
 
-use super::{
+use super::predicate::{
     edge_literal_map_to_field_map, evaluate_predicate, literal_map_to_field_map,
-    relation_field, validate_predicate_for_type, ExecContext, QueryOutput,
+    validate_predicate_for_type,
 };
+use super::{relation_field, ExecContext, QueryOutput};
 use crate::ast::{IdRef, Literal, Predicate, Statement, Transaction, TxnOp, TxnValue, MAX_TXN_OPS};
 use crate::authz::WriteGate;
 use crate::error::{QueryError, QueryResult};
