@@ -99,12 +99,13 @@ fn a_cascade_coalesces_with_the_transactions_other_edge_changes() {
     let db = open(dir.path());
     let alice = named(&db, "User", "alice");
     let post = db.create("Post", fields(&[("author", Value::U64(alice))])).unwrap().id;
+    let note = db.create("Note", fields(&[("body", s("n"))])).unwrap().id;
     let (_s, rx) = db.subscriptions().subscribe(SubscriptionFilter::all());
 
     let mut tx = db.write_txn();
-    // Created and linked in this commit, then removed by the cascade: the
-    // edge never existed for any reader.
-    let note = tx.create("Note", fields(&[("about", Value::U64(alice))]));
+    // Linked in this commit, then removed by the cascade: the note survives,
+    // but the edge never existed for any reader, so it hears nothing.
+    tx.link("Note", note, "about", alice, None);
     // Unlinked first: the cascade no longer sees the edge, and the post gets
     // the one Unlink, and alice none (she is deleted).
     tx.unlink("Post", post, "author", alice);
@@ -113,7 +114,6 @@ fn a_cascade_coalesces_with_the_transactions_other_edge_changes() {
     assert_eq!(
         summary(&drain(&rx)),
         [
-            (ChangeKind::Create, "Note", note, None),
             (ChangeKind::Delete, "User", alice, None),
             (ChangeKind::Update, "Post", post, Some(edge(EdgeOp::Unlink, "author", "User", alice))),
         ]
