@@ -4,6 +4,7 @@ use crate::error::{QueryError, QueryResult};
 mod id_list;
 mod lex;
 mod link;
+mod order;
 mod predicate;
 
 /// Parse a query string into a Query AST.
@@ -23,6 +24,8 @@ mod predicate;
 ///           | "delete()"
 ///           | "link(" ["." FIELD ","] IDENT ".get(" ID ")" ["," object] ")"
 ///           | "unlink(" ["." FIELD ","] IDENT ".get(" ID ")" ")"
+///           | "order_by(" "." FIELD ["," ("asc"|"desc")] ")"
+///           | "after(" STRING ")"
 ///           | "limit(" INT ")"
 ///           | "offset(" INT ")"
 ///           | IDENT                          (traverse)
@@ -97,6 +100,7 @@ impl Parser<'_> {
             steps.push(step);
         }
 
+        order::check_order_steps(&source, &steps).map_err(|message| self.error(message))?;
         Ok(Query { source, steps })
     }
 
@@ -304,6 +308,14 @@ impl Parser<'_> {
             }
             "link" => self.parse_link_args(),
             "unlink" => self.parse_unlink_args(),
+            "order_by" => self.parse_order_by_args(),
+            "after" => {
+                self.expect_char('(')?;
+                self.skip_ws();
+                let cursor = self.parse_string_literal()?;
+                self.expect_char(')')?;
+                Ok(Step::After { cursor })
+            }
             "limit" => {
                 self.expect_char('(')?;
                 let count = self.parse_count()?;
@@ -321,6 +333,8 @@ impl Parser<'_> {
     }
 }
 
+#[cfg(test)]
+mod order_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

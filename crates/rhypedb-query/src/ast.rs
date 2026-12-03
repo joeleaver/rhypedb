@@ -110,6 +110,28 @@ pub enum Step {
         target_id: u64,
     },
 
+    /// `.order_by(.field[, asc|desc])` — order the rows by one scalar field
+    /// (nulls first ascending, last descending; ties by id in the same
+    /// direction). Only `.after`, `.offset` and `.limit` may follow it, and
+    /// the result is a page ([`QueryOutput::Page`](crate::executor::QueryOutput::Page))
+    /// carrying the cursor of its last row when more rows follow.
+    ///
+    /// A filter of `==` comparisons that a type-level `@index(...)` covers,
+    /// with that index's order field and direction, is read through the
+    /// index: only the page's rows are fetched. Any other ordering sorts the
+    /// matching rows in memory.
+    OrderBy {
+        field_name: String,
+        descending: bool,
+    },
+
+    /// `.after("cursor")` — start right after the row an earlier page's
+    /// `next_cursor` names. Must directly follow `.order_by(...)`, with the
+    /// same ordering the cursor came from.
+    After {
+        cursor: String,
+    },
+
     /// `.limit(n)` — limit result count.
     Limit {
         count: usize,

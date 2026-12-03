@@ -91,6 +91,20 @@ impl DatabaseCore {
         self.ordered_page_at(self.storage.read_snapshot(), type_name, request, |_| Ok(true))
     }
 
+    /// [`ordered_page_at`](Self::ordered_page_at) at a fresh snapshot.
+    pub fn ordered_page_filtered<F, E>(
+        &self,
+        type_name: &str,
+        request: &OrderedPageRequest<'_>,
+        accept: F,
+    ) -> Result<OrderedPage, E>
+    where
+        F: FnMut(&Object) -> Result<bool, E>,
+        E: From<EngineError>,
+    {
+        self.ordered_page_at(self.storage.read_snapshot(), type_name, request, accept)
+    }
+
     /// One page through an ordered index, at `snapshot`: the first
     /// `request.limit` rows after `request.after` whose equality fields hold
     /// `request.eq` and that `accept` keeps, in the index's order.
@@ -105,15 +119,16 @@ impl DatabaseCore {
     /// exactly these equality fields, order field and direction;
     /// [`EngineError::InvalidPageCursor`] for a cursor of another ordering;
     /// a type mismatch for an equality value of the wrong kind.
-    pub fn ordered_page_at<F>(
+    pub fn ordered_page_at<F, E>(
         &self,
         snapshot: u64,
         type_name: &str,
         request: &OrderedPageRequest<'_>,
         mut accept: F,
-    ) -> EngineResult<OrderedPage>
+    ) -> Result<OrderedPage, E>
     where
-        F: FnMut(&Object) -> EngineResult<bool>,
+        F: FnMut(&Object) -> Result<bool, E>,
+        E: From<EngineError>,
     {
         let type_id = self.resolve_type_id(type_name)?;
         let type_def = self.live_type_def(type_name)?;
@@ -156,7 +171,7 @@ impl DatabaseCore {
         let mut entries_read = 0;
         let mut window = want.min(MAX_WINDOW);
         'scan: loop {
-            let entries = self.storage.scan_from_at_limited(snapshot, &group, &start, window)?;
+            let entries = self.storage.scan_from_at_limited(snapshot, &group, &start, window).map_err(EngineError::Storage)?;
             let exhausted = entries.len() < window;
             let ids: Vec<u64> = entries
                 .iter()
@@ -170,7 +185,7 @@ impl DatabaseCore {
             let object_keys: Vec<bytes::Bytes> =
                 ids.iter().map(|id| KeyBuilder::object(type_id, *id)).collect();
             let key_refs: Vec<&[u8]> = object_keys.iter().map(|k| k.as_ref()).collect();
-            let blobs = self.storage.multi_get_at(snapshot, &key_refs)?;
+            let blobs = self.storage.multi_get_at(snapshot, &key_refs).map_err(EngineError::Storage)?;
             let mut rejected = false;
             for (id, blob) in ids.into_iter().zip(blobs) {
                 // The entry and the object are written in one transaction, so

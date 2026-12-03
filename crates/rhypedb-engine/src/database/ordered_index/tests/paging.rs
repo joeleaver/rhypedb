@@ -6,6 +6,7 @@ use super::support::{
 };
 use crate::database::{OrderedPageRequest, PageCursor};
 use crate::object::Value;
+use crate::error::EngineError;
 
 const PLACES: [Option<&str>; 4] = [Some("a"), Some("b"), Some("c"), None];
 
@@ -259,7 +260,7 @@ fn a_rejecting_filter_widens_the_scan_and_keeps_order() {
                     after: after.as_ref(),
                     limit: 4,
                 },
-                |o| Ok(matches!(o.fields["n"], Value::U32(n) if n % 9 == 0)),
+                |o| Ok::<_, EngineError>(matches!(o.fields["n"], Value::U32(n) if n % 9 == 0)),
             )
             .unwrap();
         got.extend(page.objects.iter().map(|o| o.id));

@@ -115,7 +115,10 @@ pub(crate) fn classify_engine(e: &EngineError) -> ErrorClass {
         | E::InverseFieldNotLinkable { .. }
         | E::ConverterNotRegistered { .. }
         | E::MigrationResumeSchemaMismatch { .. }
-        | E::MigrationFieldConverterUnresolved { .. } => ErrorClass::Invalid,
+        | E::MigrationFieldConverterUnresolved { .. }
+        | E::NoOrderedIndex { .. }
+        | E::InvalidPageCursor(_)
+        | E::NotOrderable { .. } => ErrorClass::Invalid,
 
         E::FulltextPrefixTooBroad { .. }
         | E::FulltextScanBudgetExceeded { .. }
@@ -140,7 +143,9 @@ pub(crate) fn classify_engine(e: &EngineError) -> ErrorClass {
 
         E::ModelUnavailable(_) | E::FulltextIndexBuilding { .. } => ErrorClass::Unavailable,
 
-        E::FulltextIndexCorrupt { .. } | E::DatabaseMigratedAway => ErrorClass::Internal,
+        E::FulltextIndexCorrupt { .. }
+        | E::OrderedIndexCorrupt { .. }
+        | E::DatabaseMigratedAway => ErrorClass::Internal,
     }
 }
 

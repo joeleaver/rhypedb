@@ -43,6 +43,12 @@ where
                 .await
             }
         }
+        Ok(QueryOutput::Page { objects, next_cursor }) => {
+            protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_PAGE, |buf| {
+                protocol::encode_page_payload_into(&objects, next_cursor.as_deref(), buf)
+            })
+            .await
+        }
         Ok(QueryOutput::Single(obj)) => {
             protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_SINGLE, |buf| {
                 protocol::encode_object(&obj, buf)
