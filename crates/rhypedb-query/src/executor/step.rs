@@ -526,5 +526,10 @@ pub(super) fn execute_step(
                 Ok(QueryOutput::Objects(skipped))
             }
         },
+        // `execute` hands a pipeline with `.order_by` to `ordered`, which
+        // reads the ordering tail itself.
+        Step::OrderBy { .. } | Step::After { .. } => Err(QueryError::Type(
+            "internal: an ordering step reached the step executor".into(),
+        )),
     }
 }

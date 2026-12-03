@@ -86,11 +86,15 @@ pub(super) fn write_guard<'q>(source: &'q Source, before: &'q [Step]) -> WriteGu
             Step::Update { .. } | Step::Delete | Step::Link { .. } | Step::Unlink { .. } => {
                 predicates.clear();
             }
-            // These narrow or rank the same objects; the filters still apply.
+            // These narrow, rank or order the same objects; the filters
+            // still apply. (The parser lets nothing but `.offset`/`.limit`
+            // follow `.order_by`, so no write ever sees an ordering step.)
             Step::Similar { .. }
             | Step::Matches { .. }
             | Step::Limit { .. }
-            | Step::Offset { .. } => {}
+            | Step::Offset { .. }
+            | Step::OrderBy { .. }
+            | Step::After { .. } => {}
         }
     }
     if set {

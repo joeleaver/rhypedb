@@ -313,3 +313,32 @@ fn a_write_transaction_maintains_the_index() {
     assert_eq!(page_all(&db, &eq, "at", true, 1).len(), 2);
     assert_eq!(index_entry_count(&db), 10);
 }
+
+#[test]
+fn a_zero_limit_reads_nothing_on_either_path() {
+    let db = open(FEED);
+    for n in 0..5 {
+        msg(&db, Some("a"), Some(n as i64), n);
+    }
+    let eq = [("place", Value::String("a".into()))];
+    let page = db
+        .ordered_page(
+            "Msg",
+            &OrderedPageRequest {
+                eq: &eq,
+                order_field: "at",
+                descending: false,
+                after: None,
+                limit: 0,
+            },
+        )
+        .unwrap();
+    assert!(page.objects.is_empty());
+    assert!(page.next_cursor.is_none());
+    assert_eq!(page.entries_read, 0);
+
+    let all = db.scan_type("Msg").unwrap();
+    let (rows, cursor) = db.order_objects("Msg", all, "at", false, None, Some(0)).unwrap();
+    assert!(rows.is_empty());
+    assert!(cursor.is_none());
+}

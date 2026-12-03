@@ -233,3 +233,57 @@ async fn status_reports_metering_counters() {
         assert!(rss > 0, "rss_bytes should be positive: {body}");
     }
 }
+
+/// An ordered page reaches HTTP as `objects` plus `next_cursor` (absent on
+/// the last page) and TCP as a `RESP_PAGE` frame carrying the same cursor.
+#[tokio::test]
+async fn ordered_page_carries_next_cursor_on_json_and_page_frame_on_tcp() {
+    let state = test_state_full("type Msg @index(place, at desc) { place: String at: i64 }", None);
+    let anon = rhypedb_authz::Principal::anonymous();
+    for at in 0..5 {
+        execute_query(&state, &format!(r#"Msg.create({{ place: "p", at: {at} }})"#), &anon).unwrap();
+    }
+    let ask = |query: String| {
+        let st = Arc::clone(&state);
+        async move {
+            handle_query(State(st), axum::http::HeaderMap::new(), Json(QueryRequest { query, origin: None }))
+                .await
+        }
+    };
+    let base = r#"Msg.filter(.place == "p").order_by(.at, desc)"#;
+
+    // HTTP/JSON.
+    let (status, Json(first)) = ask(format!("{base}.limit(2)")).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", first.error);
+    let ids: Vec<u64> = first.objects.as_ref().unwrap().iter().map(|o| o.id).collect();
+    assert_eq!(ids, vec![5, 4]);
+    let cursor = first.next_cursor.clone().expect("more rows follow");
+    let (_, Json(rest)) = ask(format!("{base}.after(\"{cursor}\")")).await;
+    let ids: Vec<u64> = rest.objects.as_ref().unwrap().iter().map(|o| o.id).collect();
+    assert_eq!(ids, vec![3, 2, 1]);
+    assert!(rest.next_cursor.is_none());
+    assert!(!serde_json::to_string(&rest).unwrap().contains("next_cursor"));
+    // A bad cursor is the caller's error.
+    let (status, Json(bad)) = ask(format!("{base}.after(\"nope\")")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", bad.error);
+
+    // Binary TCP.
+    let (mut client, server) = duplex(4096);
+    let st = Arc::clone(&state);
+    let handler = tokio::spawn(async move {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (read, write) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut writer = tokio::io::BufWriter::new(write);
+        handle_connection_stream(&mut reader, &mut writer, st, shutdown_rx).await;
+    });
+    let payload = protocol::encode_query_payload(&format!("{base}.limit(2)"));
+    protocol::write_frame(&mut client, 9, protocol::REQ_QUERY, &payload).await.unwrap();
+    let resp = protocol::read_frame(&mut client).await.unwrap();
+    assert_eq!((resp.req_id, resp.kind), (9, protocol::RESP_PAGE));
+    let (objects, next) = protocol::decode_page_payload(&resp.payload).unwrap();
+    assert_eq!(objects.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 4]);
+    assert_eq!(next.as_deref(), Some(cursor.as_str()));
+    drop(client);
+    let _ = handler.await;
+}

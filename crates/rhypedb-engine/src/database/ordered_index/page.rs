@@ -29,7 +29,8 @@ pub struct OrderedPageRequest<'a> {
     /// Start right after this position (from an earlier page's
     /// `next_cursor`), or at the first row when `None`.
     pub after: Option<&'a PageCursor>,
-    /// Most rows to return.
+    /// Most rows to return. Zero reads nothing and returns an empty page
+    /// with no cursor.
     pub limit: usize,
 }
 
@@ -155,6 +156,9 @@ impl DatabaseCore {
                 encode::component(value)
             })
             .collect();
+        if request.limit == 0 {
+            return Ok(OrderedPage { objects: Vec::new(), next_cursor: None, entries_read: 0 });
+        }
         let group = index.group_prefix(type_id, &eq_components);
         let mut start = group.to_vec();
         if let Some(after) = request.after {
@@ -245,7 +249,8 @@ impl DatabaseCore {
     /// way an ordered index does: by the field's value with nulls first
     /// (last when `descending`), ties by id in the same direction. Then keep
     /// the rows after `after`, and at most `limit` of them. Returns the rows
-    /// and, when `limit` cut rows off, the cursor of the last row kept.
+    /// and, when `limit` cut rows off, the cursor of the last row kept. A
+    /// zero `limit` returns no rows and no cursor, as an index page does.
     ///
     /// This is the path for an ordering no declared index serves. It sorts
     /// what it is given, so the caller has already materialized every match.

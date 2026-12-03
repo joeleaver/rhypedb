@@ -11,6 +11,7 @@ use crate::governor::Governor;
 
 mod id_set;
 mod mutate;
+mod ordered;
 mod planner;
 mod predicate;
 mod relation_field;
@@ -94,6 +95,15 @@ pub enum QueryOutput {
         type_name: String,
         items: Vec<(u64, Bytes)>,
     },
+
+    /// One page of an ordered set (`.order_by(...)`), in order, and the
+    /// cursor (for `.after(...)`) of the next page, or `None` when no row
+    /// follows. Always terminal: `.order_by` ends a pipeline. Reaches the
+    /// wire as `RESP_PAGE` and as `"next_cursor"` in JSON.
+    Page {
+        objects: Vec<Object>,
+        next_cursor: Option<String>,
+    },
 }
 
 /// Context for query execution.
@@ -152,11 +162,22 @@ impl<'a> ExecContext<'a> {
 
 /// Execute a parsed query against the database.
 pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput> {
+    let result = match query.steps.iter().position(|s| matches!(s, Step::OrderBy { .. })) {
+        Some(at) => ordered::execute_ordered(ctx, query, at)?,
+        None => run_pipeline(ctx, query, query.steps.len())?.0,
+    };
+    finish(ctx, result)
+}
+
+/// Run the source and `query.steps[..end]`. Returns the result and whether
+/// it may hold rows not yet checked against the read rule.
+fn run_pipeline(ctx: &ExecContext<'_>, query: &Query, end: usize) -> QueryResult<(QueryOutput, bool)> {
+    let steps = &query.steps[..end];
     // Bare `Type.similar(...)` is a global vector search. Handle it before the
     // generic source scan: `Source::All` would otherwise materialize the entire
     // type just to build an all-permissive candidate set, turning an O(k) k-NN
     // lookup into an O(type-size) scan.
-    let (mut result, first_step) = match (&query.source, query.steps.first()) {
+    let (mut result, first_step) = match (&query.source, steps.first()) {
         // Not under rules: the global HNSW top-k would be cut before the read rule, so hidden
         // rows could crowd readable ones out (and the count would leak). Under rules a bare
         // `.similar` runs over the readable rows of the type, via the generic source + filter.
@@ -173,7 +194,7 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
         (Source::All { type_name }, Some(Step::Matches { field_name, query: text, k })) => {
             (run_matches(ctx, type_name, field_name, text, *k, None)?, 1)
         }
-        _ => (execute_source(ctx, &query.source, &query.steps)?, 0),
+        _ => (execute_source(ctx, &query.source, steps)?, 0),
     };
 
     // Governor: bound the wall-clock and the traversal depth as the pipeline runs.
@@ -198,7 +219,7 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
     // no second pass.
     // (A bare `Type.matches` fast path already ranked only readable rows.)
     let mut unfiltered = first_step == 0;
-    for (i, step) in query.steps.iter().enumerate().skip(first_step) {
+    for (i, step) in steps.iter().enumerate().skip(first_step) {
         ctx.governor.check_deadline()?;
         if matches!(step, Step::Traverse { .. }) {
             depth += 1;
@@ -213,7 +234,7 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
         // A write re-checks the predicates that selected its objects, inside
         // each object's own transaction (compare-and-set; see `mutate`).
         let guard = if step.is_write() {
-            mutate::write_guard(&query.source, &query.steps[..i])
+            mutate::write_guard(&query.source, &steps[..i])
         } else {
             WriteGuard::Point
         };
@@ -226,6 +247,12 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
         }
     }
 
+    Ok((result, unfiltered))
+}
+
+/// Shape a pipeline's result for the caller: materialize a streaming id set,
+/// strip cover bookkeeping, apply the read rule, enforce the result-row cap.
+fn finish(ctx: &ExecContext<'_>, mut result: QueryOutput) -> QueryResult<QueryOutput> {
     // Streaming-traversal: if the pipeline ended on an `IdSet` or
     // `IdSetWithFields`, materialize it to `Objects` so callers (server
     // response, tests) see the historical shape. This is the only `get`
@@ -249,7 +276,7 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
         }
         _ => {}
     }
-    if let QueryOutput::Objects(objs) = &mut result {
+    if let QueryOutput::Objects(objs) | QueryOutput::Page { objects: objs, .. } = &mut result {
         strip_cover_internals(ctx.db, objs);
     }
 
@@ -275,6 +302,7 @@ pub fn execute(ctx: &ExecContext<'_>, query: &Query) -> QueryResult<QueryOutput>
     match &result {
         QueryOutput::Objects(objs) => ctx.governor.check_result_rows(objs.len())?,
         QueryOutput::Scored(rows) => ctx.governor.check_result_rows(rows.len())?,
+        QueryOutput::Page { objects, .. } => ctx.governor.check_result_rows(objects.len())?,
         _ => {}
     }
 
@@ -353,6 +381,10 @@ fn output_type_name(output: &QueryOutput, source: &Source) -> Option<String> {
             .first()
             .map(|(o, _)| o.type_name.clone())
             .or_else(|| source_type_name(source)),
+        QueryOutput::Page { objects, .. } => objects
+            .first()
+            .map(|o| o.type_name.clone())
+            .or_else(|| source_type_name(source)),
         QueryOutput::Done => source_type_name(source),
     }
 }
@@ -372,7 +404,7 @@ fn ids_from_output(
             Ok((type_name, items.into_iter().map(|(id, _)| id).collect()))
         }
         QueryOutput::Single(obj) => Ok((obj.type_name, vec![obj.id])),
-        QueryOutput::Objects(objs) => {
+        QueryOutput::Objects(objs) | QueryOutput::Page { objects: objs, .. } => {
             // Empty: derive type from source for a sensible error/no-op shape.
             if objs.is_empty() {
                 let t = source_type_name(source).unwrap_or_default();
@@ -422,7 +454,7 @@ fn materialize_ids(db: &Database, type_name: &str, ids: &[u64]) -> Vec<Object> {
 
 fn extract_objects(output: QueryOutput) -> QueryResult<Vec<Object>> {
     match output {
-        QueryOutput::Objects(objs) => Ok(objs),
+        QueryOutput::Objects(objs) | QueryOutput::Page { objects: objs, .. } => Ok(objs),
         QueryOutput::Scored(rows) => Ok(rows.into_iter().map(|(o, _)| o).collect()),
         QueryOutput::Single(obj) => Ok(vec![obj]),
         QueryOutput::Done => Ok(Vec::new()),

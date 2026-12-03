@@ -6,6 +6,7 @@ use rhypedb_schema::parser::parse_schema;
 mod covers;
 mod filter;
 mod governor;
+mod ordered;
 mod planner;
 mod scan;
 mod search;
