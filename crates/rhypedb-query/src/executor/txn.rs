@@ -71,6 +71,9 @@ pub enum TxnOpOutput {
     Unlinked { existed: bool },
 }
 
+/// An operation's engine guard, owned for the transaction's duration.
+type BoxedGuard<'a> = Box<dyn Fn(&GuardView<'_>) -> bool + 'a>;
+
 /// Execute a statement: a query (see [`super::execute`]) or a transaction.
 pub fn execute_statement(ctx: &ExecContext<'_>, statement: &Statement) -> QueryResult<QueryOutput> {
     match statement {
@@ -160,7 +163,7 @@ pub fn execute_transaction(ctx: &ExecContext<'_>, txn: &Transaction) -> QueryRes
     // filled in as the op is recorded, once the ids of the earlier creates are known.
     let requests: Vec<OnceCell<FieldMap>> = plans.iter().map(|_| OnceCell::new()).collect();
     let gates: Vec<OnceCell<WriteGate<'_>>> = plans.iter().map(|_| OnceCell::new()).collect();
-    let guards: Vec<Box<dyn Fn(&GuardView<'_>) -> bool + '_>> = plans
+    let guards: Vec<BoxedGuard<'_>> = plans
         .iter()
         .zip(&gates)
         .map(|(plan, gate)| {
@@ -174,7 +177,7 @@ pub fn execute_transaction(ctx: &ExecContext<'_>, txn: &Transaction) -> QueryRes
                 // refused without asking the rule.
                 predicates.iter().all(|p| evaluate_predicate(p, view.fields()))
                     && gate.is_none_or(|g| g.allows(view))
-            }) as Box<dyn Fn(&GuardView<'_>) -> bool + '_>
+            }) as BoxedGuard<'_>
         })
         .collect();
 
