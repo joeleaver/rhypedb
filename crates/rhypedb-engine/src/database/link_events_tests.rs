@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 
 use super::*;
 use rhypedb_schema::parser::parse_schema;
-use rhypedb_subscribe::{ChangeEvent, EdgeChange, EdgeOp, SubscriptionFilter};
+use rhypedb_subscribe::{ChangeEvent, ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 
 fn open(dir: &Path) -> Arc<Database> {
     let schema = parse_schema(

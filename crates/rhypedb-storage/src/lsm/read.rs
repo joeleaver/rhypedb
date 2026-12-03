@@ -67,10 +67,16 @@ impl LsmCore {
         self.txn_manager.current_version()
     }
 
-    /// Read a user key at the transaction's snapshot version.
+    /// Read a user key at the transaction's snapshot version, through the
+    /// writes of the transaction's finished statements (see
+    /// [`Transaction::end_statement`]).
     ///
-    /// Search order: active memtable → immutable memtables → SST files (newest first).
+    /// Search order: the transaction's finished statements → active memtable →
+    /// immutable memtables → SST files (newest first).
     pub fn get(&self, txn: &Transaction, user_key: &[u8]) -> Result<Option<Bytes>> {
+        if let Some(own) = txn.statement_write(user_key) {
+            return Ok(own.cloned());
+        }
         self.get_at(txn.snapshot(), user_key)
     }
 
@@ -186,10 +192,18 @@ impl LsmCore {
         Ok(out)
     }
 
-    /// Scan for all keys with the given prefix, visible at the transaction's snapshot.
-    /// Returns `(user_key, value)` pairs. Tombstones are excluded from results.
+    /// Scan for all keys with the given prefix, visible at the transaction's
+    /// snapshot, with the writes of its finished statements layered on top
+    /// (see [`Transaction::end_statement`]). Returns `(user_key, value)` pairs
+    /// in key order. Tombstones are excluded from results.
     pub fn scan_prefix(&self, txn: &Transaction, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_prefix_at(txn.snapshot(), prefix)
+        let own = txn.statement_writes_with_prefix(prefix);
+        if own.is_empty() {
+            return self.scan_prefix_at(txn.snapshot(), prefix);
+        }
+        let mut layers = self.scan_prefix_layers(txn.snapshot(), prefix);
+        layers.push(own);
+        Ok(merge_layers_newest_wins(layers))
     }
 
     /// Batched prefix scan: sorts the input prefixes once, then walks each
@@ -311,8 +325,13 @@ impl LsmCore {
     /// Scan for all keys with the given prefix, visible at the given snapshot
     /// version, without requiring a `Transaction`. Used by the read-only fast path.
     pub fn scan_prefix_at(&self, version: u64, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
-        // One sorted run per source, oldest first: SSTs, then immutable
-        // memtables, then the active memtable.
+        Ok(merge_layers_newest_wins(self.scan_prefix_layers(version, prefix)))
+    }
+
+    /// The runs a prefix scan at `version` merges: one sorted run per source,
+    /// oldest first (SSTs, then immutable memtables, then the active
+    /// memtable), tombstones still in.
+    fn scan_prefix_layers(&self, version: u64, prefix: &[u8]) -> Vec<Vec<(Bytes, Option<Bytes>)>> {
         let view = self.read_view();
         let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
         for sst in view.ssts.iter() {
@@ -322,8 +341,7 @@ impl LsmCore {
             layers.push(mt.scan_prefix(prefix, version));
         }
         layers.push(view.active.scan_prefix(prefix, version));
-
-        Ok(merge_layers_newest_wins(layers))
+        layers
     }
 
     /// Count live user keys under `prefix` at `version` — tombstone-correct across

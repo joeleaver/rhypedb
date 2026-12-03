@@ -992,8 +992,11 @@ pub(crate) struct MigrationPlan {
     /// Card 3: exclusive upper bound on pre-existing object ids — the snapshot of
     /// `next_object_id` taken (under `migration_lock.write()`, after the hook is
     /// armed) at create. The backfill partitions cover `[1, id_upper_bound)`;
-    /// objects created during the migration get ids `>= id_upper_bound` and are
-    /// born with the shadow via the double-write hook, so no worker touches them.
+    /// objects created during the migration are born with the shadow via the
+    /// double-write hook. Their ids are `>= id_upper_bound` (no worker touches
+    /// them), except a `WriteTxn` create's, whose id may have been taken before
+    /// the plan: a worker visiting such a row finds its shadow current and
+    /// skips it.
     /// `0` on a legacy plan (no partitions).
     pub id_upper_bound: u64,
     /// Card 4: per-row converter-failure policy. PINNED at create (immutable —

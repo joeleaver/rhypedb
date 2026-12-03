@@ -10,12 +10,12 @@ use std::sync::mpsc::Receiver;
 
 use super::*;
 use rhypedb_schema::parser::parse_schema;
-use rhypedb_subscribe::{ChangeEvent, EdgeChange, EdgeOp, SubscriptionFilter};
+use rhypedb_subscribe::{ChangeEvent, ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 
 /// `Post.author` and `Comment.by` have `@inverse` fields on `User`;
 /// `Note.about` has none. Deleting a user leaves its posts, comments and notes
 /// behind (`remove`); deleting a post deletes its comments (`cascade`).
-fn open(dir: &Path) -> Arc<Database> {
+pub(super) fn open(dir: &Path) -> Arc<Database> {
     let schema = parse_schema(
         r#"
         type User {
@@ -48,23 +48,23 @@ fn open(dir: &Path) -> Arc<Database> {
     Database::open(schema, dir).unwrap()
 }
 
-fn fields(pairs: &[(&str, Value)]) -> FieldMap {
+pub(super) fn fields(pairs: &[(&str, Value)]) -> FieldMap {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
 
-fn named(db: &Database, type_name: &str, name: &str) -> u64 {
+pub(super) fn named(db: &Database, type_name: &str, name: &str) -> u64 {
     db.create(type_name, fields(&[("name", Value::String(name.into()))])).unwrap().id
 }
 
-fn s(v: &str) -> Value {
+pub(super) fn s(v: &str) -> Value {
     Value::String(v.into())
 }
 
-fn drain(rx: &Receiver<ChangeEvent>) -> Vec<ChangeEvent> {
+pub(super) fn drain(rx: &Receiver<ChangeEvent>) -> Vec<ChangeEvent> {
     rx.try_iter().collect()
 }
 
-fn edge(op: EdgeOp, field: &str, peer_type: &str, peer_id: u64) -> EdgeChange {
+pub(super) fn edge(op: EdgeOp, field: &str, peer_type: &str, peer_id: u64) -> EdgeChange {
     EdgeChange {
         op,
         field: field.into(),
@@ -76,7 +76,7 @@ fn edge(op: EdgeOp, field: &str, peer_type: &str, peer_id: u64) -> EdgeChange {
 /// `(kind, type, id, edge)` of each event, after checking that each edge event
 /// carries both ends' fields, as `link` / `unlink`'s do (read rules authorize
 /// it on them).
-fn summary(events: &[ChangeEvent]) -> Vec<(ChangeKind, &str, u64, Option<EdgeChange>)> {
+pub(super) fn summary(events: &[ChangeEvent]) -> Vec<(ChangeKind, &str, u64, Option<EdgeChange>)> {
     events
         .iter()
         .map(|e| {
@@ -90,7 +90,7 @@ fn summary(events: &[ChangeEvent]) -> Vec<(ChangeKind, &str, u64, Option<EdgeCha
         .collect()
 }
 
-fn field<'e>(fields: &'e Option<HashMap<String, serde_json::Value>>, name: &str) -> Option<&'e str> {
+pub(super) fn field<'e>(fields: &'e Option<HashMap<String, serde_json::Value>>, name: &str) -> Option<&'e str> {
     fields.as_ref()?.get(name)?.as_str()
 }
 
