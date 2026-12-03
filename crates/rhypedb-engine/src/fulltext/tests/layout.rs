@@ -347,3 +347,28 @@ fn a_rebuild_never_inherits_compact_rows_it_did_not_write() {
     assert_eq!(ids(&db, "title", "shared", 5), vec![kept]);
     assert_eq!(raw_rows(&db, "title"), (3, 2));
 }
+
+/// A rebuild needs a generation past the marker's; one at `u32::MAX`
+/// (only a corrupt marker can hold it) leaves none. Reusing a number could
+/// serve an older index's rows, so the open fails and says which index.
+#[test]
+fn a_rebuild_with_no_generation_left_fails_the_open() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    note(&db, "alpha", "b", "a");
+    let mut txn = db.storage().begin_txn();
+    for ((type_id, field_id), m) in markers(&db) {
+        let worn = BuildMarker { generation: u32::MAX, layout: FulltextLayout::Fixed, ..m };
+        db.storage()
+            .put(&mut txn, &KeyBuilder::catalog_fulltext_marker(type_id, field_id), worn.encode())
+            .unwrap();
+    }
+    db.storage().commit(&mut txn).unwrap();
+    drop(db);
+    let err = Database::open(parse_schema(SCHEMA).unwrap(), dir.path()).err().expect("the open fails");
+    assert!(
+        matches!(&err, EngineError::FulltextIndexCorrupt { type_name, detail, .. }
+            if type_name == "Note" && detail.contains("no generation")),
+        "{err:?}"
+    );
+}

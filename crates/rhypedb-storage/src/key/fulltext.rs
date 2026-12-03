@@ -33,15 +33,15 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{KeyPrefix, SEPARATOR};
 
-/// On-disk layout of one full-text index generation's keys. Recorded in the
-/// field's build marker; a marker without one is [`Self::Fixed`].
+/// On-disk layout of one full-text index generation's keys. The engine
+/// records it in the field's build marker, as a tag on the stored analyzer
+/// identity; a marker without a tag is [`Self::Fixed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum FulltextLayout {
-    /// `f:` / `l:` keys with fixed-width big-endian ids (layout 1).
-    Fixed = 1,
-    /// `w:` / `d:` keys with order-preserving compact ids (layout 2).
-    Compact = 2,
+    /// `f:` / `l:` keys with fixed-width big-endian ids.
+    Fixed,
+    /// `w:` / `d:` keys with order-preserving compact ids.
+    Compact,
 }
 
 impl FulltextLayout {
@@ -51,18 +51,6 @@ impl FulltextLayout {
     /// Every layout this build can read, oldest first. Sweeps of stale
     /// generations walk all of them.
     pub const ALL: [Self; 2] = [Self::Fixed, Self::Compact];
-
-    pub fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(Self::Fixed),
-            2 => Some(Self::Compact),
-            _ => None,
-        }
-    }
-
-    pub fn as_byte(self) -> u8 {
-        self as u8
-    }
 
     fn families(self) -> (KeyPrefix, KeyPrefix) {
         match self {
