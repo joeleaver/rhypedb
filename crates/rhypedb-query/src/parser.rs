@@ -4,7 +4,9 @@ use crate::error::{QueryError, QueryResult};
 mod id_list;
 mod lex;
 mod link;
+mod order;
 mod predicate;
+mod txn;
 
 /// Parse a query string into a Query AST.
 ///
@@ -23,6 +25,8 @@ mod predicate;
 ///           | "delete()"
 ///           | "link(" ["." FIELD ","] IDENT ".get(" ID ")" ["," object] ")"
 ///           | "unlink(" ["." FIELD ","] IDENT ".get(" ID ")" ")"
+///           | "order_by(" "." FIELD ["," ("asc"|"desc")] ")"
+///           | "after(" STRING ")"
 ///           | "limit(" INT ")"
 ///           | "offset(" INT ")"
 ///           | IDENT                          (traverse)
@@ -40,6 +44,35 @@ pub fn parse_query(input: &str) -> QueryResult<Query> {
         return Err(p.error("unexpected trailing input"));
     }
     Ok(query)
+}
+
+/// Parse a statement: a query (as [`parse_query`]) or a `transaction { ... }`
+/// block (see the `txn` module for its grammar).
+pub fn parse_statement(input: &str) -> QueryResult<Statement> {
+    let mut p = Parser::new(input);
+    let statement = if p.at_transaction() {
+        Statement::Transaction(p.parse_transaction()?)
+    } else {
+        Statement::Query(p.parse_query()?)
+    };
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(p.error("unexpected trailing input"));
+    }
+    Ok(statement)
+}
+
+/// Parse a predicate on its own, as `.filter(...)` takes it (`.rev == 3 && .open == true`).
+/// The wire form of a transaction writes an operation's guard this way.
+pub fn parse_predicate(input: &str) -> QueryResult<Predicate> {
+    let mut p = Parser::new(input);
+    p.skip_ws();
+    let predicate = p.parse_predicate()?;
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(p.error("unexpected trailing input"));
+    }
+    Ok(predicate)
 }
 
 struct Parser<'a> {
@@ -97,6 +130,7 @@ impl Parser<'_> {
             steps.push(step);
         }
 
+        order::check_order_steps(&source, &steps).map_err(|message| self.error(message))?;
         Ok(Query { source, steps })
     }
 
@@ -304,6 +338,14 @@ impl Parser<'_> {
             }
             "link" => self.parse_link_args(),
             "unlink" => self.parse_unlink_args(),
+            "order_by" => self.parse_order_by_args(),
+            "after" => {
+                self.expect_char('(')?;
+                self.skip_ws();
+                let cursor = self.parse_string_literal()?;
+                self.expect_char(')')?;
+                Ok(Step::After { cursor })
+            }
             "limit" => {
                 self.expect_char('(')?;
                 let count = self.parse_count()?;
@@ -321,6 +363,8 @@ impl Parser<'_> {
     }
 }
 
+#[cfg(test)]
+mod order_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

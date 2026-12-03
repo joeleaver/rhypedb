@@ -35,24 +35,85 @@ pub(crate) fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<Str
     (!token.is_empty()).then(|| token.to_string())
 }
 
+/// `POST /query`'s body: a statement as `query` text (a query or a
+/// `transaction { ... }` block), or a `transaction` op list in the JSON form of
+/// [`crate::protocol::TxnOp`]. Exactly one of the two.
 #[derive(Deserialize)]
 pub(crate) struct QueryRequest {
-    pub(crate) query: String,
+    #[serde(default)]
+    pub(crate) query: Option<String>,
+    /// Decoded by the handler, not the extractor, so a malformed op list is a
+    /// 400 with a JSON `error` like any other bad request.
+    #[serde(default)]
+    pub(crate) transaction: Option<serde_json::Value>,
     /// Optional write origin, as a decimal string (see [`write_origin`]).
     #[serde(default)]
     pub(crate) origin: Option<serde_json::Value>,
 }
 
-#[derive(Serialize)]
+#[cfg(test)]
+impl QueryRequest {
+    /// A request for the statement `query`, with no origin.
+    pub(crate) fn text(query: impl Into<String>) -> Self {
+        Self {
+            query: Some(query.into()),
+            transaction: None,
+            origin: None,
+        }
+    }
+}
+
+#[derive(Serialize, Default)]
 pub(crate) struct QueryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) objects: Option<Vec<ObjectJson>>,
+    /// Present only on a page of an ordered query (`.order_by`) that more
+    /// rows follow: pass it to `.after("...")` to read the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) object: Option<ObjectJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ok: Option<bool>,
+    /// A committed transaction's version and per-operation results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) transaction: Option<crate::txn::TxnJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+}
+
+impl QueryResponse {
+    fn error(status: StatusCode, msg: String) -> (StatusCode, Json<Self>) {
+        (
+            status,
+            Json(Self {
+                error: Some(msg),
+                ..Self::default()
+            }),
+        )
+    }
+}
+
+/// The statement a `POST /query` body asks for.
+fn request_statement(
+    state: &AppState,
+    req: QueryRequest,
+) -> Result<Arc<rhypedb_query::ast::Statement>, String> {
+    match (req.query, req.transaction) {
+        (Some(text), None) => state
+            .query_cache
+            .get_or_parse(&text)
+            .map_err(|e| format!("parse error: {e}")),
+        (None, Some(ops)) => {
+            let ops: Vec<crate::protocol::TxnOp> =
+                serde_json::from_value(ops).map_err(|e| format!("transaction: {e}"))?;
+            crate::txn::transaction_from_wire(ops)
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        }
+        (Some(_), Some(_)) => Err("give `query` or `transaction`, not both".into()),
+        (None, None) => Err("missing `query` (or `transaction`)".into()),
+    }
 }
 
 #[derive(Serialize)]
@@ -117,80 +178,49 @@ pub(crate) async fn handle_query(
     let principal = state.principal(bearer_from_headers(&headers).as_deref());
     let origin = match write_origin::parse(req.origin.as_ref()) {
         Ok(origin) => origin,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(QueryResponse {
-                    objects: None,
-                    object: None,
-                    ok: None,
-                    error: Some(e),
-                }),
-            );
-        }
+        Err(e) => return QueryResponse::error(StatusCode::BAD_REQUEST, e),
     };
-    let query = match state.query_cache.get_or_parse(&req.query) {
-        Ok(q) => q,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(QueryResponse {
-                    objects: None,
-                    object: None,
-                    ok: None,
-                    error: Some(format!("parse error: {e}")),
-                }),
-            );
-        }
+    let statement = match request_statement(&state, req) {
+        Ok(statement) => statement,
+        Err(e) => return QueryResponse::error(StatusCode::BAD_REQUEST, e),
     };
 
     // Executed on the blocking pool under the schema-epoch read guard (see `run_query`);
     // `execute_parsed` counts it for `/status`.
-    let result = run_query(&state, query, principal, origin).await;
+    let result = run_query(&state, statement, principal, origin).await;
 
-    match result {
-        Ok(QueryOutput::Objects(objs)) => (
-            StatusCode::OK,
-            Json(QueryResponse {
-                objects: Some(objs.into_iter().map(ObjectJson::from).collect()),
-                object: None,
-                ok: None,
-                error: None,
-            }),
-        ),
-        Ok(QueryOutput::Scored(rows)) => (
-            StatusCode::OK,
-            Json(QueryResponse {
-                objects: Some(
-                    rows.into_iter()
-                        .map(|(obj, score)| ObjectJson::scored(obj, score))
-                        .collect(),
-                ),
-                object: None,
-                ok: None,
-                error: None,
-            }),
-        ),
+    let response = match result {
+        Ok(QueryOutput::Objects(objs)) => QueryResponse {
+            objects: Some(objs.into_iter().map(ObjectJson::from).collect()),
+            ..QueryResponse::default()
+        },
+        Ok(QueryOutput::Scored(rows)) => QueryResponse {
+            objects: Some(
+                rows.into_iter()
+                    .map(|(obj, score)| ObjectJson::scored(obj, score))
+                    .collect(),
+            ),
+            ..QueryResponse::default()
+        },
         // `@vectorize` embedding jobs are enqueued by the engine on commit
         // (`Database::attach_vectorizer`), for every write path and output shape.
-        Ok(QueryOutput::Single(obj)) => (
-            StatusCode::OK,
-            Json(QueryResponse {
-                objects: None,
-                object: Some(ObjectJson::from(obj)),
-                ok: None,
-                error: None,
-            }),
-        ),
-        Ok(QueryOutput::Done) => (
-            StatusCode::OK,
-            Json(QueryResponse {
-                objects: None,
-                object: None,
-                ok: Some(true),
-                error: None,
-            }),
-        ),
+        Ok(QueryOutput::Single(obj)) => QueryResponse {
+            object: Some(ObjectJson::from(obj)),
+            ..QueryResponse::default()
+        },
+        Ok(QueryOutput::Done) => QueryResponse {
+            ok: Some(true),
+            ..QueryResponse::default()
+        },
+        Ok(QueryOutput::Page { objects, next_cursor }) => QueryResponse {
+            objects: Some(objects.into_iter().map(ObjectJson::from).collect()),
+            next_cursor,
+            ..QueryResponse::default()
+        },
+        Ok(QueryOutput::Transaction(out)) => QueryResponse {
+            transaction: Some(out.into()),
+            ..QueryResponse::default()
+        },
         // IdSet is an internal traversal carrier; the executor materializes it
         // before returning. Reaching this arm would be a bug in execute().
         Ok(QueryOutput::IdSet { .. }) | Ok(QueryOutput::IdSetWithFields { .. }) => unreachable!(
@@ -200,17 +230,10 @@ pub(crate) async fn handle_query(
             // Client-caused errors are 4xx and only server faults are 5xx: see
             // `error_status` for the classification.
             let status = crate::error_status::classify_run(&e).query_status();
-            (
-                status,
-                Json(QueryResponse {
-                    objects: None,
-                    object: None,
-                    ok: None,
-                    error: Some(format!("{e}")),
-                }),
-            )
+            return QueryResponse::error(status, format!("{e}"));
         }
-    }
+    };
+    (StatusCode::OK, Json(response))
 }
 
 pub(crate) async fn handle_health(

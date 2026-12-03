@@ -43,6 +43,12 @@ where
                 .await
             }
         }
+        Ok(QueryOutput::Page { objects, next_cursor }) => {
+            protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_PAGE, |buf| {
+                protocol::encode_page_payload_into(&objects, next_cursor.as_deref(), buf)
+            })
+            .await
+        }
         Ok(QueryOutput::Single(obj)) => {
             protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_SINGLE, |buf| {
                 protocol::encode_object(&obj, buf)
@@ -51,6 +57,13 @@ where
         }
         Ok(QueryOutput::Done) => {
             protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_DONE, |_| {}).await
+        }
+        Ok(QueryOutput::Transaction(out)) => {
+            let result = crate::txn::result_to_wire(out);
+            protocol::write_frame_buffered(writer, response_buf, req_id, protocol::RESP_TRANSACTION, |buf| {
+                protocol::encode_transaction_result_into(&result, buf)
+            })
+            .await
         }
         Ok(QueryOutput::IdSet { .. }) | Ok(QueryOutput::IdSetWithFields { .. }) => unreachable!(
             "QueryOutput::IdSet variants should be materialized to Objects before leaving execute()"

@@ -9,6 +9,8 @@
 //! public API, then the writer's commit is applied by hand.
 
 use super::*;
+use bytes::Bytes;
+use rhypedb_storage::key::KeyBuilder;
 use crate::object::{find_bytes_field_in_raw, find_u64_field_in_raw};
 use rhypedb_schema::parser::parse_schema;
 

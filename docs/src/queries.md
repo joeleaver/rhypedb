@@ -205,7 +205,7 @@ The guarantee covers `.update`, `.delete`, `.link` and `.unlink`, and the predic
 
 Writes without a filter behave as before: `T.get(id).update(...)` writes the object as it is now and fails if it does not exist; `T.update(...)` (every object) and `T.get_many([...]).update(...)` skip an object deleted since the read.
 
-The guarantee is **per object, not per statement**. A statement that writes several objects runs one transaction per object, so another reader can see some of them written and others not yet, and an error part-way (a unique-constraint violation, say) leaves the objects before it written. Use one object as the compare-and-set point when several must change together.
+The guarantee is **per object, not per statement**. A statement that writes several objects runs one transaction per object, so another reader can see some of them written and others not yet, and an error part-way (a unique-constraint violation, say) leaves the objects before it written. When several writes must land together, use a [transaction](#transactions--transaction---).
 
 A write gives up with a write-conflict error only after many consecutive conflicts on the same object (other writers changing it continuously while it still matches); retrying the statement is then safe.
 
@@ -254,6 +254,44 @@ Page.get(3).link(.children, Page.get(7))   // error: link from the other side
 
 An inverse field still counts when the unnamed form looks for a field, so a type with both `parent` and `children` must name the field.
 
+### Transactions — `transaction { ... }`
+
+A transaction block is an ordered list of writes that commits as one: every write or none, at one commit version.
+
+```query
+transaction {
+    let $m = Message.create({ subject: "Hello", step: 1 });
+    MessageContent.create({ body: "…", message: $m });
+    Message.get($m).link(.labels, Label.get(7), { weight: 0.5 });
+    Thread.get(9).filter(.rev == 3).update({ rev: 4, last: $m });
+    Draft.get(12).delete();
+}
+```
+
+Each statement is one point write, separated by `;`:
+
+| Statement | Writes |
+| --- | --- |
+| `T.create({ ... })`, `let $name = T.create({ ... })` | a new object; `let` names it for later statements |
+| `T.get(id).update({ ... })` | the object's fields |
+| `T.get(id).delete()` | the object, with its `@on_delete` policies |
+| `T.get(id).link([.field,] U.get(id) [, { edge fields }])` | an edge, as [`.link`](#links--link-unlink) |
+| `T.get(id).unlink([.field,] U.get(id))` | an edge, as `.unlink` |
+
+**Names.** A new object's id is not known until the transaction runs, so a create bound with `let $name` is referred to as `$name`: in place of an id (`Message.get($m)`, `Label.get($m)`), or as a field value, which then holds the new object's id (`message: $m` sets the `message` relation). A name must be bound once, by a create that comes **earlier** in the block; anything else (an unknown name, a name used before its create, a name bound twice) refuses the whole block before it runs.
+
+**Guards.** `.filter(...)` steps between `.get(id)` and the write (ANDed together) are the statement's guard: it must hold on the object as the transaction sees it, after the earlier statements' writes, or the whole transaction aborts with a `transaction guard rejected` error (`409` over HTTP). This is compare-and-set across several objects. Without a guard, a statement whose object does not exist aborts the transaction with `object not found` (`404`), an `unlink` included, although a single `.unlink` statement of a missing source does nothing.
+
+**All or nothing.** If any statement fails (a `@unique` value already taken, a missing object, a guard or a security rule that refuses it, a wrongly typed value), nothing is applied. Every statement sees the writes of the statements before it, and a reader outside sees either none of them or all of them. A transaction that conflicts with a concurrent writer is retried internally from a fresh snapshot, like any write.
+
+**Change events.** Subscribers see one event per changed object, carrying the transaction's commit version and the object's final state: a create followed by an update of the same object in one block is a single `create` event. A write origin (see the [API reference](api-reference.md#write-origins)) is stamped on every event of the block.
+
+**Security rules.** Each statement is checked against its rule as a single write is, inside the transaction, so a rule sees the earlier statements' writes (a `link` from an object created earlier in the block is judged on that new object). A denial anywhere refuses the whole block with `permission denied` (`403`). Each created or updated object comes back as that statement left it, and only if the read rule lets the caller read it in that state; otherwise its result gives the id alone.
+
+**Limits.** A block holds at most 10,000 statements, and each one counts toward the query governor's row budget. Over the network, the request size limits of `POST /query` and the binary protocol apply.
+
+**Result.** One result per statement, in order: the id (and object) of each create and update, and for each unlink whether there was an edge to remove. Over HTTP it is the `"transaction"` member of the reply; the clients also take the list as data rather than query text (see [Write transactions](api-reference.md#write-transactions)).
+
 ### Pagination — `.offset`, `.limit`
 
 ```query
@@ -262,6 +300,22 @@ User.filter(.age > 18).offset(20).limit(10)
 ```
 
 Apply `offset` **before** `limit`. Writing `.limit(N).offset(M)` is rejected — that order silently drops rows and is treated as a mistake.
+
+### Ordering and pages — `.order_by`, `.after`
+
+```query
+Message.filter(.place == "lobby").order_by(.created, desc).limit(50)
+Message.filter(.place == "lobby").order_by(.created, desc).after("AQAAAAAA…").limit(50)
+User.order_by(.name)
+```
+
+`.order_by(.field)` sorts the rows ascending; `.order_by(.field, desc)` descending. The result is a **page**: the rows, plus a `next_cursor` when more rows follow (see the [API Reference](api-reference.md#post-query)). Pass that cursor to `.after("…")` to read the next page. The last page has no cursor.
+
+- **Where it goes.** `.order_by` comes after the filters, traversals and writes that build the set, and ends the pipeline: only `.after` (directly after it), then `.offset` and `.limit`, may follow. It cannot follow `.similar` or `.matches`, whose rows are ordered by score, and takes one field. The field must be a scalar other than `Json`.
+- **Order.** Nulls and missing values first ascending, last descending; ties by id in the same direction. The rules are in [the schema reference](schema.md#type-level-indexfield--order-ascdesc).
+- **Cursors** are opaque strings. A cursor names a position, not a row: rows written or deleted between pages are handled as you would expect. The next page starts right after where the cursor's row was, even if that row is gone; a row inserted before that position is not seen and one inserted after it is. A cursor from a different ordering (type, field or direction) is refused, as is a malformed one, with a `400`. A cursor carries its row's value of the ordering field, so ordering by a long string field gives a cursor about as long as that string; order by a short field (a time, a number) when cursors travel in URLs.
+- **Cost.** With a type-level [`@index`](schema.md#type-level-indexfield--order-ascdesc) that matches the query, a page reads about `offset + limit + 1` entries however large the set is. Without one, the query reads every row of its set, then sorts, as a filter without an index does. Prefer `.after` to a growing `.offset` for deep pages: an offset still reads the rows it skips.
+- **Security rules.** Every row is checked against the `read` rule before it counts, so a page holds `limit` readable rows when that many exist, and the cursor never points into rows the caller cannot read.
 
 ## Literals
 

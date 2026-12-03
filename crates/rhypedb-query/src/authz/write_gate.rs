@@ -77,6 +77,28 @@ impl<'g> WriteGate<'g> {
         }))
     }
 
+    /// The gate for one operation of a write transaction, or `None` when rules are off. There is
+    /// no early snapshot check, unlike [`prepare`](Self::prepare): a denial aborts the whole
+    /// transaction before anything is applied, so there is nothing to refuse early, and an object
+    /// an earlier operation creates is not on the snapshot at all. The rule is decided only inside
+    /// the transaction, where it sees the earlier operations' writes.
+    pub(crate) fn for_transaction(
+        ctx: &'g ExecContext<'g>,
+        op: Op,
+        request: Option<&'g FieldMap>,
+    ) -> Option<Self> {
+        let rules = ctx.rules.as_deref()?;
+        Some(Self {
+            ctx,
+            rules,
+            op,
+            request,
+            denied: Cell::new(false),
+            #[cfg(test)]
+            race: std::cell::RefCell::new(None),
+        })
+    }
+
     /// Start an attempt: forget the previous attempt's decision.
     pub(crate) fn begin_attempt(&self) {
         self.denied.set(false);

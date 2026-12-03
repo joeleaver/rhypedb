@@ -20,6 +20,7 @@ mod serve;
 mod startup;
 mod state;
 mod tcp;
+mod txn;
 mod write_origin;
 
 // The increment-5 acceptance test: the official sync `rhypedb-client` (+ its

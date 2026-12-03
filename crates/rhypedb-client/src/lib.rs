@@ -57,13 +57,18 @@ mod head;
 mod origin;
 mod query;
 mod subscription;
+mod txn;
 #[cfg(feature = "async")]
 pub use async_client::AsyncClient;
 #[cfg(feature = "async")]
 pub use async_subscription::AsyncSubscription;
 pub use config::{ClientConfig, TcpKeepalive, DEFAULT_SUBSCRIPTION_HEARTBEAT};
-pub use query::{Query, Row, Score};
+pub use query::{Direction, Page, Query, Row, Score};
 pub use subscription::{ChangeNotification, Notification, Subscription, SubscriptionStopper};
+pub use txn::{
+    Create, Guard, Link, Placeholder, Transaction, TransactionResult, TxnTarget, Unlink, Update,
+};
+pub use rhypedb_wire::protocol::TxnOpResult;
 // Re-export the filter model so callers can build subscriptions without naming
 // `rhypedb-subscribe` (which is tokio-free, so the client stays runtime-free).
 pub use rhypedb_subscribe::{ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
@@ -123,6 +128,27 @@ pub enum Error {
     /// events may have been missed.
     #[error("subscription heard nothing from the server for {0:?} (missed heartbeats); the connection is presumed dead")]
     HeartbeatTimeout(Duration),
+    /// A [`Transaction`] operation could not be encoded: its fields did not
+    /// serialize to a JSON object. Caught client-side before any I/O.
+    #[error("invalid transaction: {0}")]
+    InvalidTransaction(String),
+    /// A [`Transaction`]'s encoded request exceeds the protocol frame cap
+    /// ([`rhypedb_wire::protocol::MAX_FRAME_PAYLOAD`]). Split it, or write its
+    /// bulk with `create_batch`. Caught client-side before any I/O.
+    #[error(
+        "transaction too large: {ops} operations encode to {bytes} bytes (frame cap {cap})",
+        cap = protocol::MAX_FRAME_PAYLOAD
+    )]
+    TransactionTooLarge {
+        /// Number of operations in the transaction.
+        ops: usize,
+        /// Encoded request size in bytes.
+        bytes: usize,
+    },
+    /// The server predates write transactions (it answered the `Transaction`
+    /// frame with "unknown request type"). Nothing was written.
+    #[error("the server does not support transactions (it predates them); nothing was written")]
+    TransactionsUnsupported,
 }
 
 /// Convenience alias.
@@ -137,10 +163,19 @@ pub enum QueryResult {
     /// `.similar` — each row with its [`Score`], in rank order. See
     /// [`Row::score`] / [`Row::rerank_score`] for the meaning.
     Scored(Vec<(Object, Score)>),
+    /// One page of an ordered query (`RESP_PAGE`) — `.order_by(...)` — and
+    /// the cursor of the next page, if any row follows.
+    Page {
+        objects: Vec<Object>,
+        next_cursor: Option<String>,
+    },
     /// A single object (`RESP_SINGLE`) — `get`, `create`, `update`.
     Single(Object),
     /// A void result (`RESP_DONE`) — `delete`, `link`, `unlink`.
     Done,
+    /// A committed `transaction { ... }` block (`RESP_TRANSACTION`): its
+    /// version and per-operation results. See [`Transaction`].
+    Transaction(TransactionResult),
 }
 
 impl QueryResult {
@@ -151,8 +186,10 @@ impl QueryResult {
         match self {
             QueryResult::Objects(v) => v,
             QueryResult::Scored(v) => v.into_iter().map(|(o, _)| o).collect(),
+            QueryResult::Page { objects, .. } => objects,
             QueryResult::Single(o) => vec![o],
             QueryResult::Done => Vec::new(),
+            QueryResult::Transaction(t) => t.into_objects(),
         }
     }
 
@@ -160,8 +197,10 @@ impl QueryResult {
         match self {
             QueryResult::Objects(_) => "a list",
             QueryResult::Scored(_) => "a ranked list",
+            QueryResult::Page { .. } => "a page",
             QueryResult::Single(_) => "a single object",
             QueryResult::Done => "no result",
+            QueryResult::Transaction(_) => "a transaction result",
         }
     }
 
@@ -177,6 +216,17 @@ impl QueryResult {
         }
     }
 
+    /// Materialize one page of an ordered query into `T`.
+    fn into_typed_page<T: DeserializeOwned>(self) -> Result<Page<T>> {
+        match self {
+            QueryResult::Page { objects, next_cursor } => Ok(Page {
+                rows: objects.iter().map(Row::from_object).collect::<Result<_>>()?,
+                next_cursor,
+            }),
+            other => Err(Error::UnexpectedShape(other.shape())),
+        }
+    }
+
     /// Materialize a result that must be exactly one object into `T`
     /// (`create`/`update`-shaped results).
     fn into_typed_single<T: DeserializeOwned>(self) -> Result<Row<T>> {
@@ -187,6 +237,12 @@ impl QueryResult {
                 let (o, score) = v.remove(0);
                 Row::from_scored(&o, score)
             }
+            // A `transaction { ... }` block whose creates and updates return
+            // exactly one object, as `fetch` would list it.
+            QueryResult::Transaction(t) => match t.into_objects().as_slice() {
+                [o] => Row::from_object(o),
+                _ => Err(Error::UnexpectedShape("a transaction result")),
+            },
             other => Err(Error::UnexpectedShape(other.shape())),
         }
     }
@@ -315,8 +371,16 @@ impl Client {
         Ok(self.fetch(query)?.into_iter().next())
     }
 
-    /// Run a typed write that returns the affected object (`create` / `update`),
-    /// materializing it into `T`.
+    /// Run an ordered [`Query`] (one with [`Query::order_by`]) and return one
+    /// page of it with the next page's cursor. Any other query shape is
+    /// [`Error::UnexpectedShape`].
+    pub fn fetch_page<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Page<T>> {
+        self.query(query.as_str())?.into_typed_page()
+    }
+
+    /// Run a typed write that returns the affected object (`create` / `update`,
+    /// or a `transaction { ... }` block whose creates and updates return exactly
+    /// one object), materializing it into `T`.
     pub fn create<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Row<T>> {
         self.query(query.as_str())?.into_typed_single()
     }
@@ -467,11 +531,17 @@ fn decode_query_frame(frame: &protocol::Frame) -> Result<QueryResult> {
                 .map(|(o, score, rerank_score)| (o, Score { score, rerank_score }))
                 .collect(),
         )),
+        protocol::RESP_PAGE => {
+            let (objects, next_cursor) =
+                protocol::decode_page_payload(&frame.payload).map_err(Error::Io)?;
+            Ok(QueryResult::Page { objects, next_cursor })
+        }
         protocol::RESP_SINGLE => {
             let (obj, _) = protocol::decode_object(&frame.payload, 0).map_err(Error::Io)?;
             Ok(QueryResult::Single(obj))
         }
         protocol::RESP_DONE => Ok(QueryResult::Done),
+        protocol::RESP_TRANSACTION => Ok(QueryResult::Transaction(txn::decode_result(&frame.payload, None)?)),
         protocol::RESP_ERROR => Err(server_error(&frame.payload)),
         other => Err(Error::UnexpectedResponse(other)),
     }
@@ -541,6 +611,18 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // RESP_PAGE → Page, with and without a next cursor
+        for cursor in [Some("AQID"), None] {
+            let mut payload = Vec::new();
+            protocol::encode_page_payload_into(&[obj(5), obj(6)], cursor, &mut payload);
+            match decode_query_frame(&frame(protocol::RESP_PAGE, payload)).unwrap() {
+                QueryResult::Page { objects, next_cursor } => {
+                    assert_eq!(objects.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 6]);
+                    assert_eq!(next_cursor.as_deref(), cursor);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
         // RESP_SINGLE → Single
         let mut buf = Vec::new();
         protocol::encode_object(&obj(7), &mut buf);
@@ -573,6 +655,30 @@ mod tests {
             Error::Server(_) => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_transaction_block_returning_one_object_is_single_shaped() {
+        let reply = |results| {
+            let mut payload = Vec::new();
+            protocol::encode_transaction_result_into(&protocol::TxnResult { version: 1, results }, &mut payload);
+            decode_query_frame(&frame(protocol::RESP_TRANSACTION, payload)).unwrap()
+        };
+        let one = reply(vec![
+            protocol::TxnOpResult::Created { id: 1, object: Some(obj(1)) },
+            protocol::TxnOpResult::Created { id: 2, object: None },
+            protocol::TxnOpResult::Linked,
+        ]);
+        let row = one.into_typed_single::<serde_json::Value>().unwrap();
+        assert_eq!((row.id, row.data["name"].as_str()), (1, Some("x")));
+        let two = reply(vec![
+            protocol::TxnOpResult::Created { id: 1, object: Some(obj(1)) },
+            protocol::TxnOpResult::Updated { id: 1, object: Some(obj(1)) },
+        ]);
+        assert!(matches!(
+            two.into_typed_single::<serde_json::Value>(),
+            Err(Error::UnexpectedShape(_))
+        ));
     }
 
     #[test]

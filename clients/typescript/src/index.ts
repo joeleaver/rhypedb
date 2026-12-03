@@ -15,13 +15,15 @@
 //! ```
 
 export { AsyncClient, Prepared } from "./client.ts";
-export type { ClientOptions, QueryResult } from "./client.ts";
+export type { ClientOptions, QueryResult, TransactionOptions } from "./client.ts";
 export type { Origin } from "./origin.ts";
 export { Query } from "./query.ts";
-export type { Row } from "./query.ts";
+export type { Page, Row } from "./query.ts";
 export { RhypedbError } from "./errors.ts";
 export type { ErrorCode } from "./errors.ts";
 export { AsyncSubscription, SubscriptionFilter } from "./subscription.ts";
 export type { ChangeNotification, EdgeChange, Notification } from "./subscription.ts";
+export { CreateOp, DeleteOp, LinkOp, Placeholder, Transaction, TransactionResult, UnlinkOp, UpdateOp } from "./txn.ts";
+export type { TxnId, TxnOpResult } from "./txn.ts";
 export type { ChangeKind } from "./subscribe-wire.ts";
 export type { DecodedObject, DecodedValue, Frame, ScoredObject } from "./wire.ts";

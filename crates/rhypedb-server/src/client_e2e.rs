@@ -65,9 +65,18 @@ mod rules;
 #[path = "client_e2e_vectorize.rs"]
 mod vectorize;
 
+// Write transactions over the wire (GH #87): the `Transaction` frame through
+// both clients, query-text blocks and `POST /query`.
+#[path = "client_e2e_txn.rs"]
+mod txn;
+
 // Subscription heartbeats between the real clients and server (GH #71).
 #[path = "client_e2e_heartbeat.rs"]
 mod heartbeat;
+
+// Ordered pages (`order_by` / `after`, `fetch_page`) on both clients (GH #96).
+#[path = "client_e2e_page.rs"]
+mod page;
 
 /// The schema the fixture was generated from. Kept byte-identical to the SDL fed
 /// to `rhypedb-codegen` (asserted by `generated_fixture_is_in_sync`). `Thing`

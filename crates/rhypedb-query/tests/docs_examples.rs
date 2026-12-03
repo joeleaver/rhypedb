@@ -6,7 +6,8 @@
 //!
 //! Every fenced block in the docs states what it holds in its info string:
 //!
-//! - ` ```query ` — query statements. Each must parse with [`parse_query`].
+//! - ` ```query ` — statements (queries and `transaction { ... }` blocks).
+//!   Each must parse with [`parse_statement`].
 //!   A statement ends at the end of a line where its brackets balance, so a
 //!   long `create` can span lines. `//` to the end of a line (outside a
 //!   string) is a note for the reader, not part of the query, and is dropped.
@@ -26,7 +27,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use rhypedb_query::parser::parse_query;
+use rhypedb_query::parser::parse_statement;
 use rhypedb_schema::parser::parse_schema;
 
 /// One fenced block: where it opens, its info string split into the language
@@ -241,7 +242,7 @@ fn check_file(name: &str, markdown: &str, checked: &mut Checked, errors: &mut St
                 }
                 Ok(statements) => {
                     for s in statements {
-                        let result = parse_query(&s.text);
+                        let result = parse_statement(&s.text);
                         if no_parse {
                             checked.sketches += 1;
                             if result.is_ok() {
@@ -288,7 +289,7 @@ fn check_file(name: &str, markdown: &str, checked: &mut Checked, errors: &mut St
                     Ok(statements) => {
                         for s in statements {
                             checked.queries += 1;
-                            if let Err(e) = parse_query(&s.text) {
+                            if let Err(e) = parse_statement(&s.text) {
                                 let _ = writeln!(errors, "{name}:{}: {e}\n    {}", s.line, s.text);
                             }
                         }

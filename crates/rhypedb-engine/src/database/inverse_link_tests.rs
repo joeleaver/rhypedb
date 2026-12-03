@@ -4,6 +4,8 @@
 //! so neither would ever show it.
 
 use super::*;
+use rhypedb_storage::key::KeyBuilder;
+use std::path::Path;
 use rhypedb_schema::parser::parse_schema;
 
 fn open(dir: &Path) -> Arc<Database> {
