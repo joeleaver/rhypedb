@@ -193,27 +193,21 @@ fn an_edge_event_whose_peer_the_commit_deletes_carries_the_peers_last_fields() {
 
 /// A subscriber that arrives while a write stages has read state from
 /// before it, so it must get the write's event: whether anyone is subscribed
-/// is decided when the commit publishes, not while it stages. (The guard runs
-/// mid-staging; it opens the subscription there.)
+/// is decided when the commit publishes, not while it stages. The create
+/// stages with nobody subscribed; the next step's guard, still mid-staging,
+/// opens the subscription.
 #[test]
 fn a_subscriber_arriving_while_a_write_stages_gets_its_event() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let m = db.create("Message", fields(&[("step", Value::U64(0))])).unwrap().id;
+    assert!(!db.subscriptions().has_subscribers());
 
-    // A single guarded update.
     let rx = std::cell::RefCell::new(None);
     let subscribe = |_: &GuardView<'_>| {
         rx.borrow_mut().get_or_insert_with(|| db.subscriptions().subscribe(SubscriptionFilter::all()));
         true
     };
-    db.update_if("Message", m, &fields(&[("step", Value::U64(1))]), None, &subscribe).unwrap();
-    let (_s, events) = rx.take().expect("the guard ran");
-    let events = drain(&events);
-    assert_eq!(summary(&events), [(ChangeKind::Update, "Message", m, None)]);
-    assert_eq!(json_field(&events[0], "step"), Some(&serde_json::json!(1)));
-
-    // A transaction whose create staged before the subscription opened.
     let mut tx = db.write_txn();
     let created = tx.create("Message", fields(&[("step", Value::U64(5))]));
     tx.update_if("Message", m, fields(&[("step", Value::U64(2))]), &subscribe);
@@ -225,4 +219,5 @@ fn a_subscriber_arriving_while_a_write_stages_gets_its_event() {
         [(ChangeKind::Create, "Message", created, None), (ChangeKind::Update, "Message", m, None)]
     );
     assert_eq!(json_field(&events[0], "step"), Some(&serde_json::json!(5)));
+    assert_eq!(json_field(&events[1], "step"), Some(&serde_json::json!(2)));
 }

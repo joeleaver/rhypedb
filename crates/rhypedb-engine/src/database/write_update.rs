@@ -213,9 +213,11 @@ impl DatabaseCore {
         }
 
         // Card 2: double-write the shadow over the MERGED field set into the
-        // SERIALIZED blob. Apply to a clone so `fields` stays shadow-free — the
-        // cover maintenance, change event, and returned Object all use `fields`
-        // and must see only real fields. Cloned only while a migration runs.
+        // SERIALIZED blob. Apply to a clone so the hook adds no shadow to
+        // `fields`, which the cover maintenance and returned Object use. (The
+        // change event is decoded from the stored blob at publish time, with
+        // shadow siblings stripped as a read strips them.) Cloned only while a
+        // migration runs.
         let serialized = if self
             .migrating_field_count
             .load(std::sync::atomic::Ordering::Relaxed)

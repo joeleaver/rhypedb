@@ -144,29 +144,30 @@ pub(crate) struct PendingVectorize {
 impl PendingVectorize {
     /// Add `other`'s jobs (a later write of the same transaction) after these.
     /// Both were computed against the vectorizer attached at the time; the
-    /// later one is kept, as the one a single write would have used. A job
-    /// already queued for the same object and vector field is not queued
-    /// again: a job embeds the source text current when it runs, so one
-    /// covers both writes.
+    /// later one is kept, as the one a single write would have used.
+    /// Duplicates are dropped once, by [`without`](Self::without).
     pub(crate) fn absorb(&mut self, other: PendingVectorize) {
         self.vectorizer = other.vectorizer;
-        for job in other.jobs {
-            let queued = self.jobs.iter().any(|j| {
-                j.object_id == job.object_id
-                    && j.type_name == job.type_name
-                    && j.vector_field == job.vector_field
-                    && j.model == job.model
-            });
-            if !queued {
-                self.jobs.push(job);
-            }
-        }
+        self.jobs.extend(other.jobs);
     }
 
     /// Drop the jobs of objects `gone` says no longer exist (deleted later in
-    /// the same transaction). `None` when no job is left.
+    /// the same transaction), and repeats of a job: one write of an object's
+    /// source field after another queues the same job again, and one job
+    /// covers both, since it embeds the text current when it runs. `None`
+    /// when no job is left.
     pub(crate) fn without(mut self, gone: impl Fn(&str, u64) -> bool) -> Option<Self> {
-        self.jobs.retain(|j| !gone(&j.type_name, j.object_id));
+        let mut seen = std::collections::HashSet::new();
+        self.jobs.retain(|j| {
+            !gone(&j.type_name, j.object_id)
+                && seen.insert((
+                    j.type_name.clone(),
+                    j.object_id,
+                    j.source_field.clone(),
+                    j.vector_field.clone(),
+                    j.model.clone(),
+                ))
+        });
         (!self.jobs.is_empty()).then_some(self)
     }
 }
