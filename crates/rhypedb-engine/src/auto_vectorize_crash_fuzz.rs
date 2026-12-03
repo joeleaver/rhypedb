@@ -229,6 +229,10 @@ fn run_crash_case(site: Site, after_hits: u64) {
 
 /// Kill the process inside each of the workload's commits, at every WAL
 /// step: before the batch reaches the OS, before it is fsynced, and after.
+///
+/// This and the test below are what prove the jobs are staged INSIDE each
+/// commit, single writes and the multi-object `WriteTxn` alike: an enqueue
+/// made after the commit passes the unit tests but not these.
 #[test]
 fn a_crash_in_any_write_commit_leaves_every_object_embeddable() {
     for site in [Site::WalAfterWriteBeforeFlush, Site::WalAfterFlushBeforeFsync, Site::WalAfterFsync] {

@@ -4,10 +4,11 @@
 //! A [`Vectorizer`] attached to a [`Database`](crate::database::Database) with
 //! [`attach_vectorizer`](crate::database::DatabaseCore::attach_vectorizer) gets
 //! an embedding job for every committed write that sets a `@vectorize`
-//! source field — `create`, `create_batch`, `update` and the guarded
-//! `update_if` — whatever issued it: the server's HTTP or TCP query paths, a
-//! single-object or multi-object update, or an embedded caller using the
-//! `Database` directly. Before this lived in the engine, only the server's
+//! source field — `create`, `create_batch`, `update`, the guarded
+//! `update_if`, and every create or update step of a multi-object
+//! [`WriteTxn`](crate::database::WriteTxn) — whatever issued it: the server's
+//! HTTP or TCP query paths, or an embedded caller using the `Database`
+//! directly. Before this lived in the engine, only the server's
 //! `QueryOutput::Single` response arms enqueued, so batch creates and
 //! multi-object updates were never embedded (issue #64).
 //!
@@ -25,10 +26,14 @@
 //! object's vector state set `Pending` — is staged in the same transaction as
 //! the object write, so the object and the durable record that it owes a
 //! vector commit together or not at all: a crash can never leave a committed
-//! `@vectorize` object with neither a vector nor a `Pending` marker (W1). The
-//! `Pending` state is an unchecked put, so the write never fails with
-//! `WriteConflict` because the embedding worker was settling the same object;
-//! the worker detects the newer job instead (see `vectorizer::jobs`).
+//! `@vectorize` object with neither a vector nor a `Pending` marker (W1).
+//! The write context (`database::write_ctx`) collects the jobs of every step
+//! of an attempt and stages them just before it commits: one job per object
+//! and field (it embeds whatever text the object has when the job runs), and
+//! none for an object the same attempt deleted. The `Pending` state is an
+//! unchecked put, so the write never fails with `WriteConflict` because the
+//! embedding worker was settling the same object; the worker detects the
+//! newer job instead (see `vectorizer::jobs`).
 //!
 //! **Which fields.** The jobs come from the database handle's OWN schema, so a
 //! schema reload that adds a `@vectorize` field, or renames a source field,
@@ -235,10 +240,10 @@ impl PendingVectorize {
 }
 
 impl DatabaseCore {
-    /// Attach `vectorizer`, so every `create`, `create_batch`, `update` and
-    /// `update_if` that sets a `@vectorize` source field stages its embedding
-    /// job on it, in the write's own transaction — whatever path issued the
-    /// write. Replaces any previously attached vectorizer. The attachment is
+    /// Attach `vectorizer`, so every `create`, `create_batch`, `update`,
+    /// `update_if` and [`WriteTxn`](crate::database::WriteTxn) step that sets
+    /// a `@vectorize` source field stages its embedding job on it, in the
+    /// write's own transaction — whatever path issued the write. Replaces any previously attached vectorizer. The attachment is
     /// shared with every handle later rebuilt from this one (schema reload,
     /// `_consuming` migrations), and the database keeps `vectorizer` alive
     /// while attached.

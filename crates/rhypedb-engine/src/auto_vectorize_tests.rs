@@ -53,8 +53,13 @@ pub(super) struct Fixture {
 impl Fixture {
     /// A database with a vectorizer built over it; attached only if `attach`.
     pub(super) fn new(attach: bool) -> Self {
+        Self::with_schema(SDL, attach)
+    }
+
+    /// [`Fixture::new`] over the schema `sdl`.
+    pub(super) fn with_schema(sdl: &str, attach: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let schema = parse_schema(SDL).unwrap();
+        let schema = parse_schema(sdl).unwrap();
         let db = Database::open(schema.clone(), dir.path()).unwrap();
         let vz = Arc::new(
             Vectorizer::new(

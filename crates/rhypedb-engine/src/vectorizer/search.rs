@@ -7,7 +7,7 @@ impl Vectorizer {
     /// Search a vector index with a text query (encodes text first).
     ///
     /// `exact_rescore` re-scores the ANN candidates against the exact `f32`
-    /// vectors before returning (see [`Self::rerank_candidates`]) — cheap,
+    /// vectors before returning (see `rerank_candidates`) — cheap,
     /// always available. This is UNRELATED to the cross-encoder ([`CrossEncoder`]),
     /// which text search additionally runs, over the query TEXT, whenever
     /// `config.cross_encoder` is `On` and this field has readable source
@@ -228,15 +228,15 @@ impl Vectorizer {
     ///
     /// When `exact_rescore` is set, the `k` ANN candidates are re-scored
     /// against the full-precision f32 vectors in the LSM and returned sorted
-    /// by exact distance (see [`Self::rerank_candidates`]). The caller is
+    /// by exact distance (see `rerank_candidates`). The caller is
     /// expected to have sized `k` to the desired rescore pool and to trim to
     /// the final top-k itself. There is no cross-encoder path here — a
     /// raw-vector query has no query TEXT to rank source text against (see
     /// [`Self::search_text`], [`CrossEncoder`]) — every hit's `rerank_score`
     /// is `None`.
     ///
-    /// A non-empty `restrict` of at most [`EXACT_FILTER_MAX`] ids takes the exact
-    /// brute-force path over that set (see [`Self::brute_force_restricted`]),
+    /// A non-empty `restrict` of at most `EXACT_FILTER_MAX` ids takes the exact
+    /// brute-force path over that set (see `brute_force_restricted`),
     /// ignoring `ef`/`exact_rescore` (the result is already exact); `restrict =
     /// None` leaves the global HNSW path unchanged.
     #[allow(clippy::too_many_arguments)]

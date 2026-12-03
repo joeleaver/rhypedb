@@ -19,7 +19,7 @@ impl Vectorizer {
             .map(|_| ())
     }
 
-    /// Batch form of [`ingest_vector`]: validate every row's dimension up front
+    /// Batch form of [`ingest_vector`](Self::ingest_vector): validate every row's dimension up front
     /// (so a bad row leaves nothing partially applied), then index all rows and
     /// persist their `v:`/state keys in a SINGLE transaction. Returns the count
     /// ingested. Callers chunk large loads across calls to bound txn size.

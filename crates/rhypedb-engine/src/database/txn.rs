@@ -40,6 +40,11 @@
 //! read-your-own-writes, `Transaction::end_statement`), and has the semantics
 //! and validation of the single call: `@unique`, covers, full-text, inline
 //! relations, `@on_delete`, retired schema entities, migration double-write.
+//! Embedding jobs for `@vectorize` fields are staged into the same
+//! transaction just before it commits (see [`crate::auto_vectorize`]): one per
+//! object and field the transaction writes the source of, none for an object
+//! it deletes, so the objects and the record that they owe vectors commit
+//! together.
 //!
 //! # Conflicts, guards, errors
 //!

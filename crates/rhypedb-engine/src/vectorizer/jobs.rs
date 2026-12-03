@@ -173,7 +173,7 @@ impl Vectorizer {
     ///
     /// Writes to a `@vectorize` source field through a database with this
     /// vectorizer attached do not come here: they stage their jobs in their
-    /// own transaction ([`Self::stage_jobs`]).
+    /// own transaction (`stage_jobs`).
     ///
     /// Neither key can conflict (the queue key is fresh, the state key is an
     /// unchecked put), so a `WriteConflict` only means the storage's conflict

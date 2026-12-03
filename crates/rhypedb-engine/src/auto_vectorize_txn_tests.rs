@@ -125,3 +125,31 @@ fn a_transaction_with_no_vectorizer_attached_is_embedded_on_attach() {
     assert_eq!(f.drain(), 2);
     assert_eq!(f.take_embedded(), ["alpha", "bravo"]);
 }
+
+/// Two `@vectorize` fields on one type: a transaction writing both sources
+/// owes each field its own job, even for an object it writes twice.
+#[test]
+fn each_vectorize_field_of_an_object_gets_its_own_job() {
+    const TWO_FIELDS: &str = r#"
+type Note {
+    title: String
+    body: String
+    embedding: Vector<4> @vectorize(source: "body", model: "mock")
+    title_embedding: Vector<4> @vectorize(source: "title", model: "mock")
+}
+"#;
+    let f = Fixture::with_schema(TWO_FIELDS, true);
+    let mut tx = f.db.write_txn();
+    let id = tx.create("Note", fields(&[("body", "the body")]));
+    tx.update("Note", id, fields(&[("title", "the title")]));
+    tx.commit().unwrap();
+
+    assert_eq!(f.pending(), 2);
+    assert_eq!(f.drain(), 2);
+    assert_eq!(f.state(id), VectorState::Indexed);
+    assert_eq!(
+        f.vz.get_state("Note", id, "title_embedding").unwrap(),
+        VectorState::Indexed
+    );
+    assert_eq!(f.take_embedded(), ["the body", "the title"]);
+}
