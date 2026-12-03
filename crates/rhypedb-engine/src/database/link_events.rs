@@ -56,6 +56,17 @@ pub(super) struct EdgeWrite<'a> {
     pub target_id: u64,
 }
 
+/// What a commit did to one end of an edge it changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum End {
+    /// Exists before and after the commit.
+    Kept,
+    /// Created by the commit.
+    Created,
+    /// Deleted by the commit.
+    Deleted,
+}
+
 impl DatabaseCore {
     /// Take before committing an edge write, and hand to
     /// [`publish_edge_writes`](Self::publish_edge_writes) after: a snapshot
@@ -75,12 +86,21 @@ impl DatabaseCore {
     /// when the write committed) nothing is published: a subscription that
     /// opens while a write commits is concurrent with it, and may or may not
     /// see it.
+    ///
+    /// `end(type, id)` says what the commit did to each end. A `Created` or
+    /// `Deleted` end gets no event of its own: its `Create` or `Delete` event
+    /// in the same commit reports the change (the other side still gets
+    /// one). A `Deleted` end that is the PEER of an event has its fields read
+    /// at `version - 1`, the last version it exists at (the pin, taken before
+    /// the commit, keeps that version readable): read at `version` they would
+    /// be missing, and a server's read rules deny an event without them.
     pub(super) fn publish_edge_writes(
         &self,
         version: u64,
         origin: Option<u64>,
         edges: &[EdgeWrite<'_>],
         pin: Option<Transaction>,
+        end: &dyn Fn(&str, u64) -> End,
     ) {
         let Some(_pin) = pin else {
             return;
@@ -89,12 +109,17 @@ impl DatabaseCore {
             return;
         }
         for e in edges {
-            let source = (e.source_type, e.source_id);
-            let target = (e.target_type, e.target_id);
-            self.subscriptions
-                .publish_edge_with(version, e.source_type, e.source_id, origin, || {
-                    self.edge_event(version, e.op, e.field, source, target)
-                });
+            let source = (e.source_type, e.source_id, end(e.source_type, e.source_id));
+            let target = (e.target_type, e.target_id, end(e.target_type, e.target_id));
+            if source.2 == End::Kept {
+                self.subscriptions
+                    .publish_edge_with(version, e.source_type, e.source_id, origin, || {
+                        self.edge_event(version, e.op, e.field, source, target)
+                    });
+            }
+            if target.2 != End::Kept {
+                continue;
+            }
             for inverse in self.inverse_fields_of(e.target_type, e.source_type, e.field) {
                 self.subscriptions
                     .publish_edge_with(version, e.target_type, e.target_id, origin, || {
@@ -105,15 +130,16 @@ impl DatabaseCore {
     }
 
     /// The event for `object`'s side of an edge to `peer`, with both ends'
-    /// fields read at `version`.
+    /// fields read at `version` (a deleted peer's at `version - 1`).
     fn edge_event(
         &self,
         version: u64,
         op: EdgeOp,
         field: &str,
-        object: (&str, u64),
-        peer: (&str, u64),
+        object: (&str, u64, End),
+        peer: (&str, u64, End),
     ) -> EdgeEvent {
+        let peer_version = if peer.2 == End::Deleted { version - 1 } else { version };
         EdgeEvent {
             edge: EdgeChange {
                 op,
@@ -121,8 +147,8 @@ impl DatabaseCore {
                 peer_type: peer.0.to_string(),
                 peer_id: peer.1,
             },
-            fields: self.event_fields_at(version, object),
-            peer_fields: self.event_fields_at(version, peer),
+            fields: self.event_fields_at(version, (object.0, object.1)),
+            peer_fields: self.event_fields_at(peer_version, (peer.0, peer.1)),
         }
     }
 

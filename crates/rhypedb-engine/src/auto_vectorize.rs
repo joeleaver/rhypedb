@@ -141,6 +141,23 @@ pub(crate) struct PendingVectorize {
     jobs: Vec<VectorizeJob>,
 }
 
+impl PendingVectorize {
+    /// Add `other`'s jobs (a later write of the same transaction) after these.
+    /// Both were computed against the vectorizer attached at the time; the
+    /// later one is kept, as the one a single write would have used.
+    pub(crate) fn absorb(&mut self, other: PendingVectorize) {
+        self.vectorizer = other.vectorizer;
+        self.jobs.extend(other.jobs);
+    }
+
+    /// Drop the jobs of objects `gone` says no longer exist (deleted later in
+    /// the same transaction). `None` when no job is left.
+    pub(crate) fn without(mut self, gone: impl Fn(&str, u64) -> bool) -> Option<Self> {
+        self.jobs.retain(|j| !gone(&j.type_name, j.object_id));
+        (!self.jobs.is_empty()).then_some(self)
+    }
+}
+
 impl DatabaseCore {
     /// Attach `vectorizer`, so every committed `create`, `create_batch`,
     /// `update` and `update_if` that sets a `@vectorize` source field enqueues
