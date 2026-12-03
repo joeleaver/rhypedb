@@ -14,6 +14,21 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use super::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+use arc_swap::ArcSwap;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use rhypedb_engine::database::Database;
+use rhypedb_engine::object::Value;
+use rhypedb_engine::vectorizer::Vectorizer;
+use rhypedb_schema::parser::parse_schema;
+
+use crate::http::{data_plane_router, handle_query, QueryRequest};
+use crate::query_cache::QueryCache;
+use crate::tcp::handle_tcp_connection;
 use rhypedb_client::{
     AsyncClient, ChangeKind, Client, Notification, Query, QueryResult, SubscriptionFilter,
 };

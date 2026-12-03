@@ -42,9 +42,15 @@ Now you only supply the text — the server fills in the vector on create and re
 Post.create({ body: "distributed systems are hard" })
 ```
 
-The embedding is computed asynchronously by a background worker. Every write that sets the source field queues one — `create`, `create_batch`, and single- or multi-object `update`, over HTTP or TCP. An update that doesn't set the source field keeps the existing vector, since the vector depends only on the source text; writing the source field again, even with the same text, re-embeds it.
+The embedding is computed asynchronously by a background worker. Every write that sets the source field queues one — `create`, `create_batch`, and single- or multi-object `update`, over HTTP or TCP.
 
-Embedded users (calling `rhypedb-engine` directly) get the same behaviour by attaching their `Vectorizer` to the database once, before writing: `db.attach_vectorizer(Arc::clone(&vectorizer))`. There is no need to call `Vectorizer::enqueue` per write.
+**An update that doesn't touch the source field does not re-embed.** The vector depends only on the source text, so an update that leaves `body` out keeps the existing vector as it is. Writing the source field again, even with the same text, does re-embed it.
+
+The embedding job is recorded in the same transaction as the write, including every object a multi-object write transaction creates or updates. If the write commits, the object is durably marked as owing a vector, even if the process dies a moment later before the worker has run; the job is picked up again when the database next opens. If the object is rewritten while an older job for it is still in flight, the older job's vector is discarded and only the newest text is embedded.
+
+Embedded users (calling `rhypedb-engine` directly) get the same behaviour by attaching their `Vectorizer` to the database once, before writing: `db.attach_vectorizer(Arc::clone(&vectorizer))`. There is no need to call `Vectorizer::enqueue` per write. A write made while no vectorizer is attached is still marked as owing a vector, and the next vectorizer opened over the database embeds it.
+
+Which fields get embedded follows the database's *current* schema, including after a schema reload or a `rename_field`. A vectorizer builds its indexes when it is created, so if a reload adds a `@vectorize` field the running vectorizer doesn't know, writes to it are held as pending, not dropped: the vectorizer counts them in `IndexingStatus::awaiting_reopen`, logs the field once, and embeds them after the next restart.
 
 `GET /status` reports how many embeddings are pending, how many vectors each index holds, and whether the embedding model is currently loaded:
 
