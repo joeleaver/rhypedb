@@ -52,7 +52,7 @@ pub(super) const MAX_GUARDED_ATTEMPTS: usize = 64;
 
 /// Run `attempt` until it returns anything but `WriteConflict`, at most
 /// [`MAX_GUARDED_ATTEMPTS`] times.
-fn retry_on_conflict<T>(mut attempt: impl FnMut() -> EngineResult<T>) -> EngineResult<T> {
+pub(super) fn retry_on_conflict<T>(mut attempt: impl FnMut() -> EngineResult<T>) -> EngineResult<T> {
     let mut tries = 1;
     loop {
         match attempt() {

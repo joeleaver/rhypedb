@@ -205,6 +205,35 @@ impl StagedVectorize {
     }
 }
 
+/// The embedding jobs a write attempt owes, collected step by step (a
+/// [`WriteTxn`](crate::database::WriteTxn) writes many objects) and staged
+/// into its transaction just before it commits.
+#[derive(Default)]
+pub(crate) struct PendingVectorize {
+    jobs: Vec<StagedJob>,
+}
+
+impl PendingVectorize {
+    /// Add the jobs of a later step of the same attempt.
+    pub(crate) fn extend(&mut self, jobs: Vec<StagedJob>) {
+        self.jobs.extend(jobs);
+    }
+
+    /// The jobs to stage: without the jobs of objects `gone` says the attempt
+    /// deleted, and with one job per object and vector field. A second write
+    /// of an object's source field owes nothing more: the job embeds the text
+    /// current when it runs.
+    pub(crate) fn into_owed(self, gone: impl Fn(u64, u64) -> bool) -> Vec<StagedJob> {
+        let mut seen = std::collections::HashSet::new();
+        let mut jobs = self.jobs;
+        jobs.retain(|j| {
+            !gone(j.type_id, j.job.object_id)
+                && seen.insert((j.type_id, j.job.object_id, j.field_id))
+        });
+        jobs
+    }
+}
+
 impl DatabaseCore {
     /// Attach `vectorizer`, so every `create`, `create_batch`, `update` and
     /// `update_if` that sets a `@vectorize` source field stages its embedding
@@ -242,7 +271,7 @@ impl DatabaseCore {
             Ok(()) => {
                 // Saturating: two attaches racing may both have adopted the
                 // same writes.
-                let _ = slot.awaiting_vectorizer.fetch_update(
+                let _ = slot.awaiting_vectorizer.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |n| Some(n.saturating_sub(staged)),
@@ -268,21 +297,17 @@ impl DatabaseCore {
         self.vectorizer.awaiting_vectorizer.load(Ordering::Acquire)
     }
 
-    /// Stage, in `txn`, the embedding jobs a write of `(object_id, fields)`
-    /// rows of one type owes: one per row and `@vectorize` field of the type
-    /// whose source field the row names. With a vectorizer attached each job
-    /// is queued; without one only the `Pending` state is written (stamped
-    /// [`UNASSIGNED_JOB`]). The common case, a write that owes nothing, costs
-    /// one scan of the type's fields. Keep the result until `txn` has
-    /// committed (then call [`StagedVectorize::committed`]) or been abandoned.
-    pub(crate) fn stage_vectorize<'a>(
+    /// The embedding jobs a write of `(object_id, fields)` rows of one type
+    /// owes: one per row and `@vectorize` field of the type whose source field
+    /// the row names. The common case, a write that owes nothing, costs one
+    /// scan of the type's fields.
+    pub(crate) fn vectorize_jobs<'a>(
         &self,
-        txn: &mut Transaction,
         type_name: &str,
         rows: impl IntoIterator<Item = (u64, &'a FieldMap)>,
-    ) -> EngineResult<StagedVectorize> {
+    ) -> EngineResult<Vec<StagedJob>> {
         let Some(templates) = self.vectorize_templates(type_name)? else {
-            return Ok(StagedVectorize::default());
+            return Ok(Vec::new());
         };
         let mut jobs = Vec::new();
         for (object_id, fields) in rows {
@@ -302,6 +327,18 @@ impl DatabaseCore {
                 }
             }
         }
+        Ok(jobs)
+    }
+
+    /// Stage `jobs` in `txn`. With a vectorizer attached each job is queued;
+    /// without one only the `Pending` state is written (stamped
+    /// [`UNASSIGNED_JOB`]). Keep the result until `txn` has committed (then
+    /// call [`StagedVectorize::committed`]) or been abandoned.
+    pub(crate) fn stage_vectorize(
+        &self,
+        txn: &mut Transaction,
+        jobs: &[StagedJob],
+    ) -> EngineResult<StagedVectorize> {
         if jobs.is_empty() {
             return Ok(StagedVectorize::default());
         }
@@ -320,10 +357,10 @@ impl DatabaseCore {
             }
         };
         let (reservation, unattached) = match (attached, guard) {
-            (Some(vectorizer), _) => (Some(vectorizer.stage_jobs(txn, &jobs)?), None),
+            (Some(vectorizer), _) => (Some(vectorizer.stage_jobs(txn, jobs)?), None),
             (None, guard) => {
                 let owed = state_value(VectorState::Pending, UNASSIGNED_JOB);
-                for staged in &jobs {
+                for staged in jobs {
                     let key = KeyBuilder::vector_state(
                         staged.type_id,
                         staged.job.object_id,

@@ -293,7 +293,8 @@ fn attaching_waits_for_a_write_staged_without_a_vectorizer() {
     let f = Fixture::new(false);
     let row = fields(&[("body", "in flight")]);
     let mut txn = f.db.storage().begin_txn();
-    let staged = f.db.stage_vectorize(&mut txn, "Note", [(7, &row)]).unwrap();
+    let jobs = f.db.vectorize_jobs("Note", [(7, &row)]).unwrap();
+    let staged = f.db.stage_vectorize(&mut txn, &jobs).unwrap();
 
     let (db, vz) = (Arc::clone(&f.db), Arc::clone(&f.vz));
     let attach = std::thread::spawn(move || db.attach_vectorizer(vz));

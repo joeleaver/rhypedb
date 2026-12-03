@@ -10,6 +10,7 @@ mod keys_and_snapshots;
 mod manifest;
 mod recovery;
 mod rollback;
+mod statements;
 mod visibility;
 
 use bytes::Bytes;

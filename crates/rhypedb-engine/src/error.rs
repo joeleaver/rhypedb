@@ -75,6 +75,20 @@ pub enum EngineError {
     #[error("write conflict")]
     WriteConflict,
 
+    /// A create found an object already stored under the id it was given.
+    /// Ids come from the database's counter, so this means a restore with
+    /// caller-chosen ids took it between allocation and commit. Nothing of
+    /// the write was applied.
+    #[error("object {type_name}:{object_id} already exists; the create was not applied")]
+    ObjectIdTaken { type_name: String, object_id: u64 },
+
+    /// A guarded operation of a [`WriteTxn`](crate::database::WriteTxn) found
+    /// its object missing, or its guard rejected the object. The whole
+    /// transaction is aborted: nothing of it was applied. `op` is the
+    /// operation's index, in the order the operations were added.
+    #[error("transaction aborted: the guard of operation {op} rejected its object")]
+    TransactionGuardRejected { op: usize },
+
     /// `.matches` named a field that has no `@fulltext` directive (or is not
     /// a String). Mirrors the `@vectorize` requirement on `.similar`.
     #[error(

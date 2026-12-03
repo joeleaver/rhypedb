@@ -3,6 +3,9 @@
 //! commit, so a resource-dependent read rule can admit it, and it reaches a
 //! subscriber only if that subscriber may read both the event's object and the
 //! object at the edge's other end, as a query would show them.
+//!
+//! The edges a create makes inline and a cascade delete removes publish
+//! the same events, under the same rules (GH #80).
 
 use super::*;
 use rhypedb_authz::jose::test_support::SigningKeypair;
@@ -123,6 +126,73 @@ async fn edge_events_reach_a_subscriber_that_may_read_both_ends() {
     assert_eq!(edge_of(&ev), ("Page".into(), p.clone(), "unlink".into(), "tags".into(), t.clone()));
     let ev = next_event(&mut conn).await;
     assert_eq!(edge_of(&ev), ("Tag".into(), t, "unlink".into(), "pages".into(), p));
+
+    accept_task.abort();
+}
+
+/// A create that links inline and a delete that cascades publish edge events
+/// to the ends that remain (GH #80), filtered by the same rules: delivered only
+/// if the subscriber may read both the event's object and its peer, the peer of
+/// a cascade's `unlink` judged on its fields as they were before the delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_and_cascade_edge_events_are_filtered_by_read_rules() {
+    let signer = SigningKeypair::from_seed("k.1", [7u8; 32]);
+    let state = build_state_with_rules(SDL, Some((RULES, &signer)));
+    let db = state.db();
+    let my_tag = create(&db, "Tag", "owner", "u1");
+    let their_tag = create(&db, "Tag", "owner", "u2");
+    let (addr, accept_task) = start_server(Arc::clone(&state)).await;
+
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    protocol::write_frame(&mut conn, 1, protocol::REQ_AUTH, token(&signer, "u1").as_bytes())
+        .await
+        .unwrap();
+    let reply = protocol::read_frame(&mut conn).await.unwrap();
+    assert_eq!((reply.req_id, reply.kind), (1, protocol::RESP_DONE));
+    for (req_id, type_name) in [(2, "Page"), (3, "Tag")] {
+        let filter = protocol::encode_subscribe_filter(&SubscriptionFilter::for_type(type_name));
+        protocol::write_frame(&mut conn, req_id, protocol::REQ_SUBSCRIBE, &filter).await.unwrap();
+        let reply = protocol::read_frame(&mut conn).await.unwrap();
+        assert_eq!((reply.req_id, reply.kind), (req_id, protocol::RESP_SUBSCRIBED));
+    }
+    let page_linked_to = |uid: &str, tag: u64| {
+        let fields = FieldMap::from([
+            ("ownerUid".to_string(), Value::String(uid.into())),
+            ("tags".to_string(), Value::U64(tag)),
+        ]);
+        db.create("Page", fields).unwrap().id
+    };
+
+    // u2's page on u1's tag: u1 may read neither the page's create nor the
+    // tag's link, which names that page.
+    let their_page = page_linked_to("u2", my_tag);
+    // u1's page on u2's tag: the create is delivered, the tag's link is not.
+    let mixed_page = page_linked_to("u1", their_tag);
+    // u1's page on u1's tag: both delivered, the create first. Events arrive
+    // in commit order, so each delivered event proves the ones before it that
+    // were not delivered were dropped.
+    let my_page = page_linked_to("u1", my_tag);
+    let (t, m, p) = (my_tag.to_string(), mixed_page.to_string(), my_page.to_string());
+    let ev = next_event(&mut conn).await;
+    assert_eq!((ev.kind.as_str(), ev.id.as_str(), ev.edge.is_none()), ("create", m.as_str(), true));
+    let ev = next_event(&mut conn).await;
+    assert_eq!((ev.kind.as_str(), ev.id.as_str(), ev.edge.is_none()), ("create", p.as_str(), true));
+    let ev = next_event(&mut conn).await;
+    assert_eq!(edge_of(&ev), ("Tag".into(), t.clone(), "link".into(), "pages".into(), p.clone()));
+    assert_eq!(ev.kind, "update");
+    assert_eq!(ev.fields.unwrap()["owner"], serde_json::json!("u1"));
+
+    // Deleting u2's page: the delete and the tag's unlink both name it, so
+    // neither is delivered. Deleting u1's page: the tag's unlink names a page
+    // that is gone, judged as it was (u1's), so it is delivered after the
+    // delete.
+    db.delete("Page", their_page).unwrap();
+    db.delete("Page", my_page).unwrap();
+    let ev = next_event(&mut conn).await;
+    assert_eq!((ev.kind.as_str(), ev.id.as_str()), ("delete", p.as_str()));
+    let ev = next_event(&mut conn).await;
+    assert_eq!(edge_of(&ev), ("Tag".into(), t, "unlink".into(), "pages".into(), p));
+    assert_eq!(ev.fields.unwrap()["owner"], serde_json::json!("u1"));
 
     accept_task.abort();
 }
