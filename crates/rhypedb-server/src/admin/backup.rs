@@ -80,8 +80,9 @@ pub(crate) fn reap_backup_temp_dirs(data_dir: &std::path::Path) {
 }
 
 /// Freeze a complete physical backup into `dir` (which must be fresh): the LSM
-/// SSTs + WAL + `hnsw_*.bin` (via [`Database::backup_to`]), the SDL schema copied
-/// in (it is NOT in the data dir but is required to open the restore), and a
+/// SSTs + WAL + `hnsw_*.bin` (via
+/// [`Database::backup_to`](rhypedb_engine::database::DatabaseCore::backup_to)),
+/// the SDL schema copied in (it is NOT in the data dir but is required to open the restore), and a
 /// `MANIFEST.json` written LAST — a reader treats its presence as "complete".
 /// Returns the manifest as JSON. NOTE: backup does NOT hold `reload_lock` — a hot
 /// reload swaps the handle to a fresh one on the SAME `Arc<LsmTree>`, and the
