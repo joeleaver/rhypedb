@@ -10,6 +10,7 @@ mod error_status;
 mod exec;
 mod head;
 mod http;
+mod http_conn;
 pub mod import;
 mod introspection;
 mod maintenance;
