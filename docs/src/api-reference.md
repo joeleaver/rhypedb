@@ -17,7 +17,14 @@ Execute a query or mutation.
 ```json
 { "query": "User.get(1)" }
 { "query": "User.get(1).update({ name: \"Ann\" })", "origin": "9001" }
+{ "transaction": [ { "op": "create", "type": "Label", "fields": { "name": "inbox" } } ] }
 ```
+
+Give either `query` (any statement, including a
+[`transaction { ... }`](queries.md#transactions--transaction---) block) or
+`transaction`, a [write transaction](#write-transactions) as a JSON op list;
+both, or neither, is a `400`. The request body is limited to 2 MiB (`413`
+beyond it).
 
 `origin` is optional: a [write origin](#write-origins) to stamp on the change
 events of every write the query performs. It is a **decimal string** (any
@@ -33,6 +40,7 @@ query is not run. Omit it (or send `null`) for an untagged query.
 | Returns many objects | `{ "objects": [ <object>, ... ] }` |
 | Returns one object | `{ "object": <object> }` |
 | Mutation with no return (update/delete) | `{ "ok": true }` |
+| A transaction (block or op list) | `{ "transaction": { "version": "<decimal>", "results": [ ... ] } }` |
 
 Each `<object>` is `{ "type": …, "id": …, "fields": { … } }`:
 
@@ -306,6 +314,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x09` | QueryWithOrigin | `[ origin: u64 BE ][ q_len: u32 BE ][ utf-8 query ]` — a Query whose writes carry a [write origin](#write-origins) |
 | `0x0A` | ExecuteWithOrigin | `[ origin: u64 BE ][ stmt_id: u64 BE ]` — an Execute whose writes carry a [write origin](#write-origins) |
 | `0x0B` | HeadVersion | *(empty)* — read the latest committed version (see [Head version](#head-version)) |
+| `0x0C` | Transaction | `[ flags: u8 ][ origin: u64 BE, if flags & 1 ][ utf-8 JSON op list ]` — a [write transaction](#write-transactions) |
 
 ### Server response types
 
@@ -324,6 +333,7 @@ For high-throughput clients, the server speaks a length-prefixed binary protocol
 | `0x8A` | Reranked | `[ count: u32 BE ]` then, per row, `[ score: f32 BE ][ rerank_score: f32 BE ]` + one encoded object — a ranked `.similar` result in which at least one row was scored by the cross-encoder; `rerank_score` is **NaN** on a row it did not score. Sent instead of `Scored` only in that case, so clients that predate it keep working wherever the cross-encoder is off |
 | `0x8B` | HeadVersion | `[ version: u64 BE ]` — reply to `HeadVersion` |
 | `0x8C` | Heartbeat | *(empty; `req_id` = 0; **server-pushed** on a subscription connection that asked for [heartbeats](#heartbeats--dead-connections))* |
+| `0x8D` | Transaction | `[ version: u64 BE ][ count: u32 BE ]` then one result per operation — reply to `Transaction`, and to a `transaction { ... }` block sent as a query (see [Write transactions](#write-transactions)) |
 
 `VectorBatch` (`0x03`) bulk-ingests caller-supplied `f32` vectors for one type's `Vector` field — the path used by `rhypedb-import` and the recommended way to load precomputed vectors at scale.
 
@@ -425,6 +435,75 @@ The server guarantees, across connections and across TCP and HTTP:
 Like a query, `HeadVersion` is refused on a subscription connection; read it on
 a query connection. A server that predates it answers `0x0B` with its "unknown
 request type" `Error`.
+
+### Write transactions
+
+A write transaction is an ordered list of writes committed as one: all of
+them or none, at one commit version, with one change event per changed
+object. Its semantics (names, guards, rules, events, limits) are those of the
+query language's [`transaction { ... }`](queries.md#transactions--transaction---)
+block; this is the same thing as data, for clients that build it in code.
+
+The `Transaction` frame (`0x0C`) carries a flags byte (bit 0: an origin
+follows; the other bits are reserved and must be 0), the optional
+[write origin](#write-origins), then the operations as a UTF-8 JSON array.
+`POST /query` takes the same array as `{"transaction": [...]}`.
+
+```json
+[
+  { "op": "create", "type": "Message", "fields": { "subject": "Hello" }, "as": "m" },
+  { "op": "create", "type": "MessageContent", "fields": { "body": "…" }, "refs": { "message": "m" } },
+  { "op": "link", "type": "Message", "id": { "ref": "m" }, "field": "labels",
+    "target_type": "Label", "target": 7, "edge_fields": { "weight": 0.5 } },
+  { "op": "update", "type": "Thread", "id": 9, "fields": { "rev": 4 }, "where": ".rev == 3" },
+  { "op": "unlink", "type": "Message", "id": 3, "target_type": "Label", "target": 7 },
+  { "op": "delete", "type": "Draft", "id": "12" }
+]
+```
+
+- `fields` (create, update) and `edge_fields` (link) hold JSON values, coerced
+  to the declared field types as query literals are; arrays and objects are
+  for `Json` fields. An integer past 2⁶³−1 is refused.
+- `as` names a create; a later operation refers to it with `{"ref": name}`
+  wherever an id goes, or sets a field to its id through `refs`
+  (field → name). A field may be in `fields` or `refs`, not both.
+- An id is a JSON number, a decimal string (for ids past 2⁵³ from
+  JavaScript), or `{"ref": name}`.
+- `field` (link, unlink) names the source's relation field; omit it when there
+  is only one to the target's type.
+- `where` is a guard in the [predicate syntax](queries.md#filter--filterpredicate):
+  the transaction aborts unless it holds on the object.
+- Unknown members, and an unknown `op`, are refused.
+
+The reply (`0x8D`, or the `"transaction"` member over HTTP) is the commit
+version and one result per operation, in order:
+
+| Tag | Result | Then |
+| --- | --- | --- |
+| `0x01` | Created | `[ id: u64 BE ][ has_object: u8 ]` + the encoded object if `has_object` |
+| `0x02` | Updated | the same, the object as the update left it |
+| `0x03` | Deleted | — |
+| `0x04` | Linked | — |
+| `0x05` | Unlinked | `[ existed: u8 ]` — whether there was an edge to remove |
+
+`has_object` is 0 when the read rules hide the object from the caller (the id
+is still given). Over HTTP each result is `{"op": "create" | "update" |
+"delete" | "link" | "unlink", "id"?, "object"?, "existed"?}` and `version` is a
+decimal string, as in `GET /head`.
+
+A failed transaction replies `Error` (HTTP: the [status table](#post-query)
+above): `403` for a rules denial, `404` for a missing object, `409` for a
+`@unique` violation or a guard that did not hold, `400` for a malformed list,
+an unresolvable name, or more than 10,000 operations. Nothing is written.
+
+Like a query, `Transaction` is refused on a subscription connection. A server
+that predates it answers `0x0C` with its "unknown request type" `Error`; a
+client that predates it reports a `0x8D` reply to a query-text block as an
+unexpected response. The official clients expose it as `Transaction` with
+`client.transaction(&tx)` / `transaction_with_origin` (Rust, both clients) and
+`client.transaction(tx, { origin })` (TypeScript); `create` returns a
+placeholder that later operations take as an id and that finds the new id in
+the result.
 
 ### Subscriptions
 
