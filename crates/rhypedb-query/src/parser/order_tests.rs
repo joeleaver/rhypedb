@@ -76,6 +76,7 @@ fn rejects_misplaced_ordering_steps() {
 
 #[test]
 fn ordering_may_follow_filters_and_traversals() {
-    assert_eq!(steps("Msg.filter(.n > 1).author.posts.order_by(.at).limit(3)").len(), 5);
+    // `Msg.filter(...)` is the source; the steps are the two hops, order_by, limit.
+    assert_eq!(steps("Msg.filter(.n > 1).author.posts.order_by(.at).limit(3)").len(), 4);
     assert_eq!(steps("Msg.get_many([1, 2]).order_by(.at, desc)").len(), 1);
 }

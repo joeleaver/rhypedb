@@ -243,7 +243,7 @@ async fn ordered_page_carries_next_cursor_on_json_and_page_frame_on_tcp() {
     let ask = |query: String| {
         let st = Arc::clone(&state);
         async move {
-            handle_query(State(st), axum::http::HeaderMap::new(), Json(QueryRequest { query, origin: None }))
+            handle_query(State(st), axum::http::HeaderMap::new(), Json(QueryRequest::text(query)))
                 .await
         }
     };
