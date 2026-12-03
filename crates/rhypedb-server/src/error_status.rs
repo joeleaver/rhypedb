@@ -89,6 +89,7 @@ pub(crate) fn classify_query(e: &QueryError) -> ErrorClass {
         QueryError::Engine(e) => classify_engine(e),
         QueryError::ResourceLimitExceeded(_) => ErrorClass::ResourceLimit,
         QueryError::PermissionDenied(_) => ErrorClass::Forbidden,
+        QueryError::Unavailable(_) => ErrorClass::Unavailable,
     }
 }
 
@@ -212,7 +213,6 @@ fn classify_catalog(e: &CatalogError) -> ErrorClass {
         | C::FieldTypeChangeHistoryCapExceeded { .. }
         | C::FieldTypeChangeConverterFailed { .. }
         | C::FieldTypeChangeConverterReturnedWrongKind { .. }
-        | C::MigrationRowUnexpectedKind { .. }
         | C::ConcurrentInit => ErrorClass::Conflict,
 
         // On-disk corruption, a binary/catalog mismatch, or an engine bug.
@@ -235,6 +235,8 @@ fn classify_catalog(e: &CatalogError) -> ErrorClass {
         | C::RenameChainOverCap { .. }
         | C::EmptyTypeChangeChain { .. }
         | C::TypeChangeChainOverCap { .. }
+        // Stored data disagrees with the catalog.
+        | C::MigrationRowUnexpectedKind { .. }
         | C::MigrationWorkerPanicked { .. }
         | C::MigrationPartitionGateInconsistent { .. }
         | C::MigrationListShorterThanApplied { .. }

@@ -619,7 +619,7 @@ fn execute_step(
                     // yields at most one edge per source.
                     let groups = db
                         .get_links_many(&source_type_str, &unresolved, field_name)
-                        .map_err(|e| QueryError::InvalidArgument(e.to_string()))?;
+                        .map_err(QueryError::Engine)?;
                     for group in groups {
                         for (tid, _) in group {
                             if seen.insert(tid) {
@@ -657,7 +657,7 @@ fn execute_step(
                     if !id_only.is_empty() {
                         let probed = db
                             .get_many_lazy(target_type.as_str(), &id_only)
-                            .map_err(|e| QueryError::InvalidArgument(e.to_string()))?;
+                            .map_err(QueryError::Engine)?;
                         objects.extend(probed);
                     }
                     return Ok(QueryOutput::Objects(objects));
@@ -1246,7 +1246,7 @@ fn fulltext_error(ctx: &ExecContext<'_>, e: rhypedb_engine::EngineError) -> Quer
         },
         EngineError::FulltextDeadlineExceeded { .. } => ctx.governor.deadline_error(),
         EngineError::FulltextIndexBuilding { type_name, field, .. } if ctx.rules.is_some() => {
-            QueryError::InvalidArgument(format!(
+            QueryError::Unavailable(format!(
                 "full-text index for '{type_name}.{field}' is still building; retry shortly"
             ))
         }

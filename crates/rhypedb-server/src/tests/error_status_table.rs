@@ -99,6 +99,8 @@ fn temporary_unavailability_is_503() {
     ] {
         assert_eq!(engine_query_status(e), StatusCode::SERVICE_UNAVAILABLE);
     }
+    // An index still building, under rules (its progress counts withheld).
+    assert_eq!(query_status(QueryError::Unavailable("still building".into())), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(classify_run(&RunQueryError::ShuttingDown).query_status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -110,6 +112,12 @@ fn server_faults_stay_500() {
         EngineError::FulltextIndexCorrupt { type_name: "Post".into(), field: "title".into(), detail: "x".into() },
         EngineError::DatabaseMigratedAway,
         EngineError::Catalog(CatalogError::Truncated { key_debug: "c:N:T".into(), len: 1, min: 9 }),
+        EngineError::Catalog(CatalogError::MigrationRowUnexpectedKind {
+            plan_id: 1,
+            object_id: 2,
+            got_kind: "bool",
+            expected_kind: "u32",
+        }),
     ] {
         assert_eq!(engine_query_status(e), StatusCode::INTERNAL_SERVER_ERROR);
     }
