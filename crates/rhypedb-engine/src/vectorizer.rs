@@ -42,6 +42,14 @@ pub struct IndexingStatus {
     /// Whether the cross-encoder reranker has loaded successfully at least
     /// once. See [`Vectorizer::reranker_loaded`].
     pub reranker_loaded: bool,
+    /// Embedding jobs this vectorizer took off the queue but could not
+    /// finish, since it was created. Each is left as a durable `Pending`
+    /// vector state, which the next open of a vectorizer re-enqueues; until
+    /// then those objects have no (current) vector. Counted when the job's
+    /// type or vector field is unknown to this vectorizer's schema (a schema
+    /// reload added or renamed it), when a model-unavailable re-enqueue
+    /// fails, and when a storage error aborts a batch.
+    pub awaiting_reopen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -357,14 +365,24 @@ pub struct Vectorizer {
     /// seek past the tombstones instead of materializing the whole prefix.
     /// See [`Self::claim_batch`] for the invariant that makes this sound.
     claim_cursor: AtomicU64,
-    /// First job id of every `enqueue_many` transaction that has allocated
-    /// its ids but not yet committed (or aborted). `claim_batch` never moves
-    /// its cursor past the smallest of these: such an entry may commit
-    /// AFTER the claim's snapshot, so a window scan that found it empty
-    /// proves nothing. Ids are allocated and registered under this lock, and
-    /// the claim reads `next_job_id` under it too, so no allocation can slip
-    /// between the two reads. See [`Self::claim_bound`].
-    inflight_enqueues: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// First job id of every transaction (an `enqueue`, or a database write
+    /// staging its jobs) that has allocated its ids but not yet committed
+    /// (or aborted). `claim_batch` never moves its cursor past the smallest
+    /// of these: such an entry may commit AFTER the claim's snapshot, so a
+    /// window scan that found it empty proves nothing. Ids are allocated and
+    /// registered under this lock, and the claim reads `next_job_id` under it
+    /// too, so no allocation can slip between the two reads. See [`Self::claim_bound`].
+    inflight_enqueues: Arc<parking_lot::Mutex<std::collections::BTreeSet<u64>>>,
+    /// Serializes settling jobs (see `jobs::Vectorizer::settle_job`), so the
+    /// in-memory index sees stores in commit order.
+    store_lock: parking_lot::Mutex<()>,
+    /// Jobs this vectorizer took off the queue but could not settle, left as
+    /// durable `Pending` states for the next open's reconcile. See
+    /// [`IndexingStatus::awaiting_reopen`].
+    awaiting_reopen: AtomicU64,
+    /// `Type.vector_field` keys this vectorizer has deferred jobs for because
+    /// its schema does not know them; each is reported on stderr once.
+    deferred_fields: parking_lot::Mutex<HashSet<String>>,
     /// Factory for the lazily-created cross-encoder reranker. Only ever
     /// consulted when `config.cross_encoder` is `On`; see
     /// [`Self::get_or_load_reranker`].
@@ -494,6 +512,7 @@ enum BatchFailure {
 /// a healthy model's backfill (up to `model_retry_max` per batch) whenever a
 /// DIFFERENT model is unavailable.
 struct BatchOutcome {
+    /// Jobs whose embedding was stored, or that a newer job superseded.
     processed: usize,
     model_load_failed: bool,
 }
@@ -595,7 +614,10 @@ impl Vectorizer {
             snapshots_dirty: AtomicBool::new(false),
             last_snapshot_save: parking_lot::Mutex::new(Instant::now()),
             claim_cursor: AtomicU64::new(0),
-            inflight_enqueues: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            inflight_enqueues: Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new())),
+            store_lock: parking_lot::Mutex::new(()),
+            awaiting_reopen: AtomicU64::new(0),
+            deferred_fields: parking_lot::Mutex::new(HashSet::new()),
             reranker_loader: parking_lot::Mutex::new(default_reranker_loader()),
             reranker_error: parking_lot::Mutex::new(None),
             reranker_loaded: AtomicBool::new(false),
@@ -623,6 +645,12 @@ impl Vectorizer {
     /// source row is mutated again (silent loss across a hard kill / jkbase
     /// Pause→SIGKILL). Runs once at open, single-threaded, before the worker
     /// starts, so it cannot race a live claim.
+    ///
+    /// The same sweep picks up every other `Pending` state with no queue
+    /// entry: jobs an earlier process deferred or abandoned (see
+    /// [`IndexingStatus::awaiting_reopen`]), and writes made through a
+    /// database with no vectorizer attached, which stage only the `Pending`
+    /// state (stamped [`UNASSIGNED_JOB`]).
     ///
     /// Only `@vectorize` fields are auto-embedded; bare (BYO) `Vector` fields are
     /// written `Indexed` directly by `ingest_vectors`, so they never sit at
@@ -718,8 +746,14 @@ impl Vectorizer {
                 let Some(tmpl) = templates.get(&(type_id, field_id)) else {
                     continue; // a Vector field without @vectorize — not auto-embedded
                 };
-                if queued.contains(&(type_id, object_id, field_id)) {
-                    continue; // still on the queue → the worker will handle it
+                // Still on the queue → the worker will handle it. Except a
+                // state no job was reserved for (written while no vectorizer
+                // was attached): it supersedes every queued job, so it needs
+                // a job of its own.
+                if queued.contains(&(type_id, object_id, field_id))
+                    && jobs::state_stamp(value) != UNASSIGNED_JOB
+                {
+                    continue;
                 }
 
                 // Mirror process_batch's filter: re-enqueue only if the source row
@@ -1003,79 +1037,6 @@ impl Vectorizer {
         }
     }
 
-    /// Enqueue a vectorization job for an object.
-    pub fn enqueue(&self, job: VectorizeJob) -> EngineResult<()> {
-        self.enqueue_many(std::slice::from_ref(&job))
-    }
-
-    /// Enqueue several jobs in ONE transaction (one commit, one WAL sync) —
-    /// each gets a fresh queue entry and its vector state re-asserted as
-    /// `Pending`. Used by the worker's model-unavailable re-enqueue and by the
-    /// open-time orphan reconcile, where a per-job commit would both cost a
-    /// sync per job and, worse, leave a half-processed batch stranded
-    /// (`Pending`, no queue row) if a later job's commit failed. All-or-nothing:
-    /// on `Err` no job was enqueued.
-    ///
-    /// A `WriteConflict` here means a foreground write (the post-commit
-    /// enqueue of a write to one of these objects; see `auto_vectorize`) committed the same `s:`
-    /// key first — i.e. that object just got a NEWER job of its own. Retrying
-    /// re-asserts `Pending` and adds this (now redundant, harmless: a later
-    /// `store_and_index` is idempotent) entry; bounded so a pathological
-    /// conflict storm surfaces as an error rather than a hang.
-    pub fn enqueue_many(&self, jobs: &[VectorizeJob]) -> EngineResult<()> {
-        const MAX_CONFLICT_RETRIES: usize = 8;
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        // Allocate this txn's contiguous id range and register it as
-        // in-flight, atomically w.r.t. `claim_bound` (see `inflight_enqueues`).
-        let first_id = {
-            let mut inflight = self.inflight_enqueues.lock();
-            let first = self.next_job_id.fetch_add(jobs.len() as u64, Ordering::SeqCst);
-            inflight.insert(first);
-            first
-        };
-        struct Unregister<'a>(&'a Vectorizer, u64);
-        impl Drop for Unregister<'_> {
-            fn drop(&mut self) {
-                self.0.inflight_enqueues.lock().remove(&self.1);
-            }
-        }
-        let _unregister = Unregister(self, first_id);
-
-        let mut attempt = 0;
-        loop {
-            let mut txn = self.storage.begin_txn();
-            for (i, job) in jobs.iter().enumerate() {
-                let job_id = first_id + i as u64;
-                let key = KeyBuilder::queue_entry(job_id);
-                self.storage.put(&mut txn, &key, job.serialize())?;
-
-                // Set vector state to pending.
-                let type_id = self.type_ids[&job.type_name];
-                let field_key = format!("{}.{}", job.type_name, job.vector_field);
-                let field_id = self.field_ids[&field_key];
-                let state_key = KeyBuilder::vector_state(type_id, job.object_id, field_id);
-                self.storage.put(
-                    &mut txn,
-                    &state_key,
-                    Bytes::from(vec![VectorState::Pending as u8]),
-                )?;
-            }
-            match self.storage.commit(&mut txn) {
-                Ok(_) => return Ok(()),
-                Err(rhypedb_storage::Error::WriteConflict) if attempt < MAX_CONFLICT_RETRIES => {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(5 * attempt as u64));
-                }
-                Err(rhypedb_storage::Error::WriteConflict) => {
-                    return Err(crate::EngineError::WriteConflict)
-                }
-                Err(other) => return Err(crate::EngineError::Storage(other)),
-            }
-        }
-    }
-
     /// Get the vectorization state of a specific vector field on an object.
     pub fn get_state(
         &self,
@@ -1124,6 +1085,7 @@ impl Vectorizer {
             model_loaded: self.model_loaded(),
             reranker_error: self.reranker_error(),
             reranker_loaded: self.reranker_loaded(),
+            awaiting_reopen: self.awaiting_reopen.load(Ordering::Relaxed),
         }
     }
 
@@ -1284,52 +1246,9 @@ impl Vectorizer {
         Ok(outcome.processed)
     }
 
-    /// Atomically claim a batch of jobs from the queue.
-    /// Deletes queue entries upfront so parallel workers don't double-claim.
-    /// Delete the `Pending` vector-state rows of claimed jobs whose source
-    /// text could not be read (see `process_batch`), so an object deleted
-    /// between enqueue and claim does not linger as a `Pending` orphan until
-    /// the next open. Best-effort and conflict-tolerant: a `WriteConflict`
-    /// on a state key means a foreground write just re-asserted `Pending`
-    /// with a NEW job for that object — that job will index it, so the row
-    /// must be left alone. Tried as one txn, then per job on conflict; any
-    /// other storage error is logged (the open-time reconcile still covers
-    /// the row).
-    fn clear_orphaned_states(&self, jobs: &[&VectorizeJob]) {
-        let state_key = |job: &VectorizeJob| -> Option<Bytes> {
-            let type_id = *self.type_ids.get(&job.type_name)?;
-            let field_id = *self
-                .field_ids
-                .get(&format!("{}.{}", job.type_name, job.vector_field))?;
-            Some(KeyBuilder::vector_state(type_id, job.object_id, field_id))
-        };
-        let keys: Vec<Bytes> = jobs.iter().filter_map(|j| state_key(j)).collect();
-        let delete_all = |keys: &[Bytes]| -> Result<(), rhypedb_storage::Error> {
-            let mut txn = self.storage.begin_txn();
-            for key in keys {
-                self.storage.delete(&mut txn, key)?;
-            }
-            self.storage.commit(&mut txn).map(|_| ())
-        };
-        match delete_all(&keys) {
-            Ok(()) => {}
-            Err(rhypedb_storage::Error::WriteConflict) => {
-                for key in &keys {
-                    match delete_all(std::slice::from_ref(key)) {
-                        Ok(()) | Err(rhypedb_storage::Error::WriteConflict) => {}
-                        Err(e) => eprintln!("vectorizer: clearing an orphaned Pending state: {e}"),
-                    }
-                }
-            }
-            Err(e) => eprintln!(
-                "vectorizer: clearing {} orphaned Pending state(s): {e}",
-                keys.len()
-            ),
-        }
-    }
-
     /// The smallest job id that might still be uncommitted: the lowest
-    /// in-flight `enqueue_many` range start, else `next_job_id`. Every id
+    /// in-flight reservation (an `enqueue`, or a write staging its jobs),
+    /// else `next_job_id`. Every id
     /// below the returned value is already durably committed (or was
     /// claimed), so a snapshot taken AFTER this call sees all of them.
     fn claim_bound(&self) -> u64 {
@@ -1338,7 +1257,8 @@ impl Vectorizer {
         inflight.iter().next().copied().unwrap_or(next).min(next)
     }
 
-    /// Claim the next `config.batch_size` jobs (lowest ids first).
+    /// Claim the next `config.batch_size` jobs (lowest ids first), as
+    /// `(job, job_id)` pairs.
     ///
     /// The queue is scanned in fixed windows of [`CLAIM_WINDOW`] job ids
     /// starting at `claim_cursor`, each window an EXACT prefix scan (the key
@@ -1419,28 +1339,83 @@ impl Vectorizer {
 
         Ok(jobs
             .into_iter()
-            .map(|(_, job)| {
-                let object_id = job.object_id;
-                (job, object_id)
-            })
+            .map(|(key, job)| (job, queue_entry_id(&key)))
             .collect())
     }
 
-    /// Process a claimed batch of jobs. Embedding uses the shared
-    /// `self.embedders` (one model instance across the worker and query paths,
-    /// ~124MB rather than one copy each), locked only for the embed call so it
-    /// doesn't block query-path embeds during the insert/commit phase.
-    fn process_batch(
+    /// Process a claimed batch of `(job, job_id)` pairs. Embedding uses the
+    /// shared `self.embedders` (one model instance across the worker and
+    /// query paths, ~124MB rather than one copy each), locked only for the
+    /// embed call so it doesn't block query-path embeds during the
+    /// insert/commit phase.
+    ///
+    /// Every claimed job is settled here, one way or another: stored,
+    /// superseded by a newer job, marked `Failed`, cleared (its object is
+    /// gone), re-enqueued (its model is unavailable), or deferred to the next
+    /// open. A storage error stops the batch; the jobs it had not settled
+    /// keep their durable `Pending` state and are counted in
+    /// [`IndexingStatus::awaiting_reopen`].
+    fn process_batch(&self, jobs: Vec<(VectorizeJob, u64)>) -> EngineResult<BatchOutcome> {
+        let total = jobs.len();
+        let mut settled = 0;
+        let result = self.process_claimed(jobs, &mut settled);
+        if result.is_err() && settled < total {
+            self.awaiting_reopen
+                .fetch_add((total - settled) as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Whether this vectorizer's schema has the job's type, vector field and
+    /// index. A job staged from a database whose schema was reloaded since
+    /// this vectorizer was built may name one it does not.
+    fn can_serve(&self, job: &VectorizeJob) -> bool {
+        let index_key = format!("{}.{}", job.type_name, job.vector_field);
+        self.type_ids.contains_key(&job.type_name)
+            && self.field_ids.contains_key(&index_key)
+            && self.indexes.read().contains_key(&index_key)
+    }
+
+    /// Leave jobs this vectorizer cannot serve (see [`Self::can_serve`]) to
+    /// the next open: their state stays `Pending` with no queue entry, which
+    /// the open-time reconcile of a vectorizer built from the current schema
+    /// re-enqueues. Counted, and reported once per vector field.
+    fn defer_jobs(&self, jobs: &[(VectorizeJob, u64)]) {
+        self.awaiting_reopen
+            .fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        let mut reported = self.deferred_fields.lock();
+        for (job, _) in jobs {
+            let key = format!("{}.{}", job.type_name, job.vector_field);
+            if reported.insert(key.clone()) {
+                eprintln!(
+                    "vectorizer: deferring embedding jobs for {key}: this vectorizer's \
+                     schema has no such @vectorize field (a schema reload added or \
+                     renamed it). The objects stay Pending and are embedded once a \
+                     vectorizer is opened with the current schema (restart the server)."
+                );
+            }
+        }
+    }
+
+    fn process_claimed(
         &self,
         jobs: Vec<(VectorizeJob, u64)>,
+        settled: &mut usize,
     ) -> EngineResult<BatchOutcome> {
+        let (jobs, unservable): (Vec<_>, Vec<_>) =
+            jobs.into_iter().partition(|(job, _)| self.can_serve(job));
+        if !unservable.is_empty() {
+            self.defer_jobs(&unservable);
+            *settled += unservable.len();
+        }
+
         // Group by model.
-        let mut jobs_by_model: HashMap<String, Vec<VectorizeJob>> = HashMap::new();
-        for (job, _) in jobs {
+        let mut jobs_by_model: HashMap<String, Vec<(VectorizeJob, u64)>> = HashMap::new();
+        for claimed in jobs {
             jobs_by_model
-                .entry(job.model.clone())
+                .entry(claimed.0.model.clone())
                 .or_default()
-                .push(job);
+                .push(claimed);
         }
 
         let mut processed = 0;
@@ -1448,38 +1423,37 @@ impl Vectorizer {
 
         for (model_name, batch_jobs) in &jobs_by_model {
             // Pair each job with its source text, DROPPING jobs whose text
-            // can't be read (object gone, type unresolvable, source not a
-            // string). Everything below iterates these pairs, never
-            // `batch_jobs`, so a dropped job can't shift its neighbours'
-            // embeddings onto the wrong objects. A dropped job keeps its
-            // `Pending` state with no queue row; the open-time
-            // `reconcile_pending_jobs` cleans that up.
+            // can't be read (object gone, source not a string). Everything
+            // below iterates these pairs, never `batch_jobs`, so a dropped
+            // job can't shift its neighbours' embeddings onto the wrong
+            // objects.
             let snapshot = self.storage.read_snapshot();
-            let with_text: Vec<(&VectorizeJob, String)> = batch_jobs
-                .iter()
-                .filter_map(|job| {
-                    let type_id = self.type_ids.get(&job.type_name)?;
+            let mut with_text: Vec<((VectorizeJob, u64), String)> = Vec::new();
+            let mut textless: Vec<(VectorizeJob, u64)> = Vec::new();
+            for claimed in batch_jobs {
+                let job = &claimed.0;
+                let text = self.type_ids.get(&job.type_name).and_then(|type_id| {
                     let obj_key = KeyBuilder::object(*type_id, job.object_id);
                     let data = self.storage.get_at(snapshot, &obj_key).ok()??;
-                    let fields = deserialize_fields(&data);
-                    match fields.get(&job.source_field)? {
-                        Value::String(s) => Some((job, s.clone())),
+                    match deserialize_fields(&data).remove(&job.source_field)? {
+                        Value::String(s) => Some(s),
                         _ => None,
                     }
-                })
-                .collect();
+                });
+                match text {
+                    Some(text) => with_text.push((claimed.clone(), text)),
+                    None => textless.push(claimed.clone()),
+                }
+            }
 
             // Jobs dropped above are orphans NOW (object deleted, or source
-            // cleared / no longer a string — every write path commits the
-            // object before enqueuing its job, so "absent at claim time" can
-            // only mean "gone since"). Clear their `Pending` state here rather
-            // than leaving them invisible until the next open's reconcile.
-            let textless: Vec<&VectorizeJob> = batch_jobs
-                .iter()
-                .filter(|job| !with_text.iter().any(|(j, _)| std::ptr::eq(*j, *job)))
-                .collect();
+            // cleared / no longer a string — a job is staged in its object's
+            // own transaction, so "absent at claim time" can only mean "gone
+            // since"). Clear their `Pending` state here rather than leaving
+            // them invisible until the next open's reconcile.
             if !textless.is_empty() {
                 self.clear_orphaned_states(&textless);
+                *settled += textless.len();
             }
 
             if with_text.is_empty() {
@@ -1487,8 +1461,8 @@ impl Vectorizer {
             }
 
             let text_refs: Vec<&str> = with_text.iter().map(|(_, s)| s.as_str()).collect();
-            let jobs_with_text: Vec<VectorizeJob> =
-                with_text.iter().map(|(job, _)| (*job).clone()).collect();
+            let claimed: Vec<(VectorizeJob, u64)> =
+                with_text.iter().map(|(c, _)| c.clone()).collect();
 
             // Lock the shared embedder only for the embed; release before the
             // insert/commit phase so concurrent query-path embeds don't block.
@@ -1508,52 +1482,61 @@ impl Vectorizer {
                     eprintln!(
                         "vectorizer: model '{model_name}' unavailable, re-enqueuing \
                          {} job(s): {e}",
-                        jobs_with_text.len()
+                        claimed.len()
                     );
                     // One txn for the whole group. On a hard storage error do
                     // NOT `?` out: that would strand every group not yet
-                    // iterated (Pending, no queue row) as well. Log, and let
-                    // the open-time reconcile repair this group's orphans —
-                    // the other groups still get their turn.
-                    if let Err(e) = self.enqueue_many(&jobs_with_text) {
+                    // iterated as well. Count and log it, and let the
+                    // open-time reconcile repair this group's `Pending` states
+                    // — the other groups still get their turn.
+                    let jobs: Vec<VectorizeJob> = claimed.iter().map(|(j, _)| j.clone()).collect();
+                    if let Err(e) = self.enqueue_many(&jobs) {
+                        self.awaiting_reopen
+                            .fetch_add(jobs.len() as u64, Ordering::Relaxed);
                         eprintln!(
                             "vectorizer: failed to re-enqueue {} job(s) for model \
                              '{model_name}' (they will be recovered at next open): {e}",
-                            jobs_with_text.len()
+                            jobs.len()
                         );
                     }
+                    *settled += claimed.len();
                     model_load_failed = true;
                     continue;
                 }
                 Err(BatchFailure::Embed(e)) => {
-                    self.mark_batch_failed(&jobs_with_text, &format!("{e}"))?;
+                    eprintln!("vectorizer: embedding {} job(s) failed: {e}", claimed.len());
+                    self.mark_batch_failed(&claimed)?;
+                    *settled += claimed.len();
                     continue;
                 }
             };
 
-            if embeddings.len() != jobs_with_text.len() {
+            if embeddings.len() != claimed.len() {
                 // An embedder must return exactly one vector per input; a
                 // short/long answer would otherwise pair vectors with the
                 // wrong objects. Treat it as a batch-level embed failure.
-                self.mark_batch_failed(
-                    &jobs_with_text,
-                    &format!(
-                        "embedder returned {} vector(s) for {} text(s)",
-                        embeddings.len(),
-                        jobs_with_text.len()
-                    ),
-                )?;
+                eprintln!(
+                    "vectorizer: embedder returned {} vector(s) for {} text(s)",
+                    embeddings.len(),
+                    claimed.len()
+                );
+                self.mark_batch_failed(&claimed)?;
+                *settled += claimed.len();
                 continue;
             }
 
-            for (job, embedding) in jobs_with_text.iter().zip(embeddings.iter()) {
+            for ((job, job_id), embedding) in claimed.iter().zip(embeddings.iter()) {
+                // A superseded job is finished too: the newer job that
+                // superseded it settles the object.
                 self.store_and_index(
                     &job.type_name,
                     job.object_id,
                     &job.vector_field,
                     embedding,
+                    Some(*job_id),
                 )?;
                 processed += 1;
+                *settled += 1;
             }
         }
 
@@ -1981,60 +1964,6 @@ impl Vectorizer {
         scored
     }
 
-    /// Store one vector under its `v:` key, mark it `Indexed`, and insert it
-    /// into the in-memory HNSW index. The single point where a vector becomes
-    /// durable + searchable; shared by the embed worker and `ingest_vector`.
-    fn store_and_index(
-        &self,
-        type_name: &str,
-        object_id: u64,
-        vector_field: &str,
-        vector: &[f32],
-    ) -> EngineResult<()> {
-        let index_key = format!("{type_name}.{vector_field}");
-        let index = self
-            .indexes
-            .read()
-            .get(&index_key)
-            .cloned()
-            .ok_or_else(|| crate::EngineError::FieldNotFound {
-                type_name: type_name.into(),
-                field: vector_field.into(),
-            })?;
-        // `HnswIndex::insert` is safe to call concurrently for the graph structure
-        // (per-node locks, no global graph lock), so the embed worker and any
-        // in-flight `ingest_vectors` may insert at once without a serializing lock.
-        // Re-inserting the same object_id (an update) tombstones the prior node and
-        // the new vector wins (HnswIndex::insert handles this atomically) — so
-        // dropping the old insert_lock doesn't change update semantics.
-        index.insert(object_id, vector);
-
-        let type_id = self.type_ids[type_name];
-        let field_id = self.field_ids[&index_key];
-        let vector_key = KeyBuilder::vector(type_id, object_id, field_id);
-        let state_key = KeyBuilder::vector_state(type_id, object_id, field_id);
-
-        let mut txn = self.storage.begin_txn();
-        // The HNSW (in-RAM, rebuilt from `v:` on reopen) is now ahead of the LSM:
-        // nothing durable for this object yet. A crash here must recover via the
-        // still-`Pending` state being re-enqueued on reopen.
-        crash_inject::hit(crash_inject::Site::VectorizeBeforeStoreCommit);
-        self.storage
-            .put(&mut txn, &vector_key, serialize_f32_vec(vector))?;
-        self.storage.put(
-            &mut txn,
-            &state_key,
-            Bytes::from(vec![VectorState::Indexed as u8]),
-        )?;
-        self.storage.commit(&mut txn).map_err(|e| match e {
-            rhypedb_storage::Error::WriteConflict => crate::EngineError::WriteConflict,
-            other => crate::EngineError::Storage(other),
-        })?;
-        // The object is fully durable (`v:` + `Indexed`); a reopen is a no-op.
-        crash_inject::hit(crash_inject::Site::VectorizeAfterStoreCommit);
-        Ok(())
-    }
-
     /// Expected dimension of a Vector field, or an error if the field isn't a
     /// Vector field on a known type.
     fn vector_field_dim(&self, type_name: &str, vector_field: &str) -> EngineResult<usize> {
@@ -2063,7 +1992,8 @@ impl Vectorizer {
     ) -> EngineResult<()> {
         let expected = self.vector_field_dim(type_name, vector_field)?;
         validate_vector(vector_field, vector, expected)?;
-        self.store_and_index(type_name, object_id, vector_field, vector)
+        self.store_and_index(type_name, object_id, vector_field, vector, None)
+            .map(|_| ())
     }
 
     /// Batch form of [`ingest_vector`]: validate every row's dimension up front
@@ -2214,31 +2144,6 @@ impl Vectorizer {
         }
         result
     }
-
-    fn mark_batch_failed(
-        &self,
-        jobs: &[VectorizeJob],
-        _error: &str,
-    ) -> EngineResult<()> {
-        for job in jobs {
-            let type_id = self.type_ids[&job.type_name];
-            let field_key = format!("{}.{}", job.type_name, job.vector_field);
-            let field_id = self.field_ids[&field_key];
-            let state_key = KeyBuilder::vector_state(type_id, job.object_id, field_id);
-
-            let mut txn = self.storage.begin_txn();
-            self.storage.put(
-                &mut txn,
-                &state_key,
-                Bytes::from(vec![VectorState::Failed as u8]),
-            )?;
-            self.storage.commit(&mut txn).map_err(|e| match e {
-                rhypedb_storage::Error::WriteConflict => crate::EngineError::WriteConflict,
-                other => crate::EngineError::Storage(other),
-            })?;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Vectorizer {
@@ -2292,7 +2197,7 @@ fn serialize_f32_vec(vec: &[f32]) -> Bytes {
     buf.freeze()
 }
 
-fn deserialize_f32_vec(data: &[u8]) -> Option<Vec<f32>> {
+pub(crate) fn deserialize_f32_vec(data: &[u8]) -> Option<Vec<f32>> {
     if !data.len().is_multiple_of(4) {
         return None;
     }
@@ -4210,3 +4115,6 @@ mod tests {
 #[cfg(all(test, feature = "crash-fuzz"))]
 #[path = "vectorizer_crash_fuzz.rs"]
 mod vectorizer_crash_fuzz;
+
+pub(crate) mod jobs;
+pub(crate) use jobs::{state_value, StagedJob, UNASSIGNED_JOB};

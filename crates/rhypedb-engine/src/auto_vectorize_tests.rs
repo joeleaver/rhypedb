@@ -76,6 +76,27 @@ impl Fixture {
         Self { _dir: dir, db, vz, embedded }
     }
 
+    /// A fresh vectorizer over the same storage, as the next process would
+    /// open, built from `sdl`.
+    fn reopen_vectorizer(&self, sdl: &str) -> Vectorizer {
+        Self::vectorizer_over(&self.db, sdl, &self.embedded)
+    }
+
+    fn vectorizer_over(db: &Database, sdl: &str, embedded: &Arc<Mutex<Vec<String>>>) -> Vectorizer {
+        let vz = Vectorizer::new(
+            Arc::clone(db.storage()),
+            parse_schema(sdl).unwrap(),
+            db.type_ids().clone(),
+            db.field_ids().clone(),
+        )
+        .unwrap();
+        let seen = Arc::clone(embedded);
+        vz.set_embedder_loader(move |_, _| {
+            Ok(Box::new(RecordingEmbedder(Arc::clone(&seen))) as Box<dyn Embedder>)
+        });
+        vz
+    }
+
     fn pending(&self) -> usize {
         self.vz.status().pending
     }
@@ -199,16 +220,64 @@ fn guarded_update_enqueues_only_when_it_applies() {
     assert_eq!(f.take_embedded(), ["v2"]);
 }
 
+/// With no vectorizer attached a write queues nothing, but it still records
+/// that its object owes a vector; the next vectorizer to open embeds it.
 #[test]
-fn nothing_is_enqueued_until_a_vectorizer_is_attached() {
+fn a_write_with_no_vectorizer_attached_is_embedded_by_the_next_one() {
     let f = Fixture::new(false);
-    f.db.create("Note", fields(&[("body", "early")])).unwrap();
+    let early = f.db.create("Note", fields(&[("body", "early")])).unwrap().id;
     assert_eq!(f.pending(), 0);
     assert!(f.db.attached_vectorizer().is_none());
+    assert_eq!(f.state(early), VectorState::Pending, "owed, durably");
 
     f.db.attach_vectorizer(Arc::clone(&f.vz));
     f.db.create("Note", fields(&[("body", "late")])).unwrap();
-    assert_eq!(f.pending(), 1);
+    assert_eq!(f.pending(), 1, "attaching does not sweep for earlier writes");
+
+    let next = f.reopen_vectorizer(SDL);
+    assert_eq!(next.status().pending, 2, "the open-time reconcile queued it");
+    while next.process_pending().unwrap() > 0 {}
+    assert_eq!(next.get_state("Note", early, "embedding").unwrap(), VectorState::Indexed);
+}
+
+#[test]
+#[should_panic(expected = "built over this database's storage")]
+fn attaching_a_vectorizer_over_other_storage_panics() {
+    let f = Fixture::new(false);
+    let other = Fixture::new(false);
+    f.db.attach_vectorizer(Arc::clone(&other.vz));
+}
+
+/// A schema reload that adds a `@vectorize` field takes effect for the next
+/// write, even though the running vectorizer was built before it: the job is
+/// staged from the handle's schema, the vectorizer defers it (counted), and a
+/// vectorizer built from the new schema embeds it.
+#[test]
+fn a_reload_adding_a_vectorize_field_owes_its_writes_a_vector() {
+    const WITH_SUMMARY: &str = r#"
+type Note {
+    tag: String
+    title: String
+    body: String
+    embedding: Vector<4> @vectorize(source: "body", model: "mock")
+    title_vec: Vector<4> @vectorize(source: "title", model: "mock")
+}
+"#;
+    let f = Fixture::new(true);
+    let reloaded = f.db.reload_handle(parse_schema(WITH_SUMMARY).unwrap()).unwrap();
+    let id = reloaded
+        .create("Note", fields(&[("title", "a title"), ("body", "a body")]))
+        .unwrap()
+        .id;
+    assert_eq!(f.pending(), 2, "both fields' jobs were staged");
+    f.drain();
+    assert_eq!(f.state(id), VectorState::Indexed, "the field it knows is embedded");
+    assert_eq!(f.vz.status().awaiting_reopen, 1, "the one it does not is counted");
+
+    let next = Fixture::vectorizer_over(&reloaded, WITH_SUMMARY, &f.embedded);
+    while next.process_pending().unwrap() > 0 {}
+    assert_eq!(next.get_state("Note", id, "title_vec").unwrap(), VectorState::Indexed);
+    assert_eq!(next.status().awaiting_reopen, 0);
 }
 
 #[test]

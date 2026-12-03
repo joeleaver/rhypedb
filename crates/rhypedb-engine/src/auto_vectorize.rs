@@ -1,8 +1,9 @@
-//! Engine-driven enqueue of `@vectorize` embedding jobs on committed writes.
+//! Engine-driven enqueue of `@vectorize` embedding jobs, in the write's own
+//! transaction.
 //!
-//! A [`Vectorizer`] attached to a [`Database`] with
-//! [`attach_vectorizer`](crate::database::DatabaseCore::attach_vectorizer) is
-//! handed an embedding job for every committed write that sets a `@vectorize`
+//! A [`Vectorizer`] attached to a [`Database`](crate::database::Database) with
+//! [`attach_vectorizer`](crate::database::DatabaseCore::attach_vectorizer) gets
+//! an embedding job for every committed write that sets a `@vectorize`
 //! source field — `create`, `create_batch`, `update` and the guarded
 //! `update_if` — whatever issued it: the server's HTTP or TCP query paths, a
 //! single-object or multi-object update, or an embedded caller using the
@@ -18,18 +19,26 @@
 //! only, so re-embedding it would recompute the same vector. An update that
 //! writes the source field with an unchanged value IS re-embedded: rewriting
 //! the field is the caller's way to force a fresh embedding of an object (for
-//! example one written before this hook existed, or one whose post-commit
-//! enqueue failed — see below).
+//! example one written before this hook existed).
 //!
-//! **Not transactional.** The job is enqueued in its own transaction right
-//! after the object's commit (as the server did before), not inside it: the
-//! enqueue re-asserts the object's `Pending` vector-state key, which the
-//! embedding worker also writes, so staging it in the object's transaction
-//! would make a foreground write fail with `WriteConflict` whenever the worker
-//! happened to index the same object concurrently. A crash between the two
-//! commits therefore still leaves the object unembedded with no `Pending`
-//! marker (tracked as W1 in `vectorizer_crash_fuzz.rs`). An enqueue that fails
-//! is reported on stderr; the write itself has committed and is not failed.
+//! **In the write's own transaction.** The job — its queue entry, and the
+//! object's vector state set `Pending` — is staged in the same transaction as
+//! the object write, so the object and the durable record that it owes a
+//! vector commit together or not at all: a crash can never leave a committed
+//! `@vectorize` object with neither a vector nor a `Pending` marker (W1). The
+//! `Pending` state is an unchecked put, so the write never fails with
+//! `WriteConflict` because the embedding worker was settling the same object;
+//! the worker detects the newer job instead (see `vectorizer::jobs`).
+//!
+//! **Which fields.** The jobs come from the database handle's OWN schema, so a
+//! schema reload that adds a `@vectorize` field, or renames a source field,
+//! takes effect for the next write. A vectorizer built from an older schema
+//! cannot embed a field it does not know: it defers those jobs, counting them
+//! in [`IndexingStatus::awaiting_reopen`](crate::vectorizer::IndexingStatus::awaiting_reopen)
+//! and reporting each field once, and they stay `Pending` until a vectorizer
+//! built from the current schema opens. With no vectorizer attached at all, a
+//! write stages only the `Pending` state; the next vectorizer to open over the
+//! storage enqueues it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,9 +46,16 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use rhypedb_schema::{FieldType, Schema};
 
+use rhypedb_storage::key::KeyBuilder;
+use rhypedb_storage::mvcc::Transaction;
+
 use crate::database::DatabaseCore;
 use crate::object::FieldMap;
-use crate::vectorizer::{VectorizeJob, Vectorizer};
+use crate::vectorizer::jobs::JobReservation;
+use crate::vectorizer::{
+    state_value, StagedJob, VectorState, VectorizeJob, Vectorizer, UNASSIGNED_JOB,
+};
+use crate::{EngineError, EngineResult};
 
 /// The attached-vectorizer slot. Shared (`Arc`) by every handle a schema
 /// reload or `_consuming` migration rebuilds from the original one, so a
@@ -91,13 +107,14 @@ pub(crate) fn write_templates(
 }
 
 impl Vectorizer {
-    /// The embedding jobs a committed write of `written` to object
-    /// `(type_name, object_id)` needs: one per `@vectorize` field of the type
-    /// whose source field `written` names. An update that leaves the source
-    /// field out gets none: the vector depends only on the source text and
-    /// the model. A [`Database`](crate::database::Database) with this
-    /// vectorizer attached (`attach_vectorizer`) enqueues these after every
-    /// committed write.
+    /// The embedding jobs a write of `written` to object
+    /// `(type_name, object_id)` owes under THIS vectorizer's schema: one per
+    /// `@vectorize` field of the type whose source field `written` names. An
+    /// update that leaves the source field out gets none: the vector depends
+    /// only on the source text and the model. A
+    /// [`Database`](crate::database::Database) with this vectorizer attached
+    /// does not call this: it stages the same jobs, from its own current
+    /// schema, inside the write's transaction.
     pub fn jobs_for_write(
         &self,
         type_name: &str,
@@ -133,27 +150,37 @@ impl Vectorizer {
     }
 }
 
-/// Jobs staged by a write, to enqueue once its commit has landed. Holds the
-/// vectorizer that was attached when the jobs were computed, so the same one
-/// receives them.
-pub(crate) struct PendingVectorize {
-    vectorizer: Arc<Vectorizer>,
-    jobs: Vec<VectorizeJob>,
+/// The `@vectorize` work a write staged in its transaction. Keep it until the
+/// transaction has committed or been abandoned: it holds the staged jobs' ids
+/// in flight, so no claim moves past them before they commit.
+pub(crate) struct StagedVectorize {
+    _reservation: Option<JobReservation>,
 }
 
 impl DatabaseCore {
-    /// Attach `vectorizer`, so every committed `create`, `create_batch`,
-    /// `update` and `update_if` that sets a `@vectorize` source field enqueues
-    /// its embedding job on it — whatever path issued the write. Replaces any
-    /// previously attached vectorizer. The attachment is shared with every
-    /// handle later rebuilt from this one (schema reload, `_consuming`
-    /// migrations), and the database keeps `vectorizer` alive while attached.
+    /// Attach `vectorizer`, so every `create`, `create_batch`, `update` and
+    /// `update_if` that sets a `@vectorize` source field stages its embedding
+    /// job on it, in the write's own transaction — whatever path issued the
+    /// write. Replaces any previously attached vectorizer. The attachment is
+    /// shared with every handle later rebuilt from this one (schema reload,
+    /// `_consuming` migrations), and the database keeps `vectorizer` alive
+    /// while attached.
     ///
-    /// Attach before serving writes: a write committed while no vectorizer is
-    /// attached is not embedded until its source field is written again.
+    /// A write committed while no vectorizer is attached still records that
+    /// its object owes a vector (a `Pending` state), which the next vectorizer
+    /// opened over this storage enqueues; attaching does not sweep for them.
     /// `restore_objects` (logical import) is deliberately not covered — an
     /// import either carries its vectors over or enqueues a re-embed itself.
+    ///
+    /// # Panics
+    ///
+    /// If `vectorizer` was built over a different storage than this database:
+    /// its jobs would be written where it never reads them.
     pub fn attach_vectorizer(&self, vectorizer: Arc<Vectorizer>) {
+        assert!(
+            vectorizer.uses_storage(self.storage()),
+            "attach_vectorizer: the vectorizer must be built over this database's storage"
+        );
         self.vectorizer.store(Some(vectorizer));
     }
 
@@ -162,44 +189,111 @@ impl DatabaseCore {
         self.vectorizer.load_full()
     }
 
-    /// Compute the jobs for a batch of written `(object_id, fields)` rows of
-    /// one type. `None` when no vectorizer is attached or no row names a
-    /// `@vectorize` source field — the common case costs one atomic load.
-    pub(crate) fn vectorize_jobs<'a>(
+    /// Stage, in `txn`, the embedding jobs a write of `(object_id, fields)`
+    /// rows of one type owes: one per row and `@vectorize` field of the type
+    /// whose source field the row names. With a vectorizer attached each job
+    /// is queued; without one only the `Pending` state is written (stamped
+    /// [`UNASSIGNED_JOB`]). `None` when the write owes nothing — the common
+    /// case costs one scan of the type's fields. Keep the result until `txn`
+    /// has committed or been abandoned.
+    pub(crate) fn stage_vectorize<'a>(
         &self,
+        txn: &mut Transaction,
         type_name: &str,
         rows: impl IntoIterator<Item = (u64, &'a FieldMap)>,
-    ) -> Option<PendingVectorize> {
-        let vectorizer = self.vectorizer.load_full()?;
+    ) -> EngineResult<Option<StagedVectorize>> {
+        let Some(templates) = self.vectorize_templates(type_name)? else {
+            return Ok(None);
+        };
         let mut jobs = Vec::new();
         for (object_id, fields) in rows {
-            vectorizer.push_jobs_for_write(type_name, object_id, fields, &mut jobs);
+            for t in &templates {
+                if fields.contains_key(&t.source_field) {
+                    jobs.push(StagedJob {
+                        type_id: t.type_id,
+                        field_id: t.field_id,
+                        job: VectorizeJob {
+                            type_name: type_name.to_string(),
+                            object_id,
+                            source_field: t.source_field.clone(),
+                            vector_field: t.vector_field.clone(),
+                            model: t.model.clone(),
+                        },
+                    });
+                }
+            }
         }
         if jobs.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(PendingVectorize { vectorizer, jobs })
+        let reservation = match self.vectorizer.load_full() {
+            Some(vectorizer) => Some(vectorizer.stage_jobs(txn, &jobs)?),
+            None => {
+                let owed = state_value(VectorState::Pending, UNASSIGNED_JOB);
+                for staged in &jobs {
+                    let key = KeyBuilder::vector_state(
+                        staged.type_id,
+                        staged.job.object_id,
+                        staged.field_id,
+                    );
+                    self.storage().put_unchecked(txn, &key, owed.clone())?;
+                }
+                None
+            }
+        };
+        Ok(Some(StagedVectorize { _reservation: reservation }))
     }
 
-    /// Enqueue jobs staged by [`vectorize_jobs`](Self::vectorize_jobs) after
-    /// the write committed. All of one write's jobs go in one transaction.
-    /// A failure is logged, not returned: the write has already committed, and
-    /// reporting it as failed would invite the caller to repeat it.
-    pub(crate) fn enqueue_vectorize(&self, pending: Option<PendingVectorize>) {
-        let Some(PendingVectorize { vectorizer, jobs }) = pending else {
-            return;
+    /// The `@vectorize` fields of `type_name` in this handle's schema, with
+    /// their catalog ids; `None` when it has none.
+    fn vectorize_templates(&self, type_name: &str) -> EngineResult<Option<Vec<DbTemplate>>> {
+        let Some(type_def) = self.schema().get_type(type_name) else {
+            return Ok(None);
         };
-        if let Err(e) = vectorizer.enqueue_many(&jobs) {
-            eprintln!(
-                "vectorizer: failed to enqueue {} embedding job(s) after a committed \
-                 write to {}; rewrite the source field to retry: {e}",
-                jobs.len(),
-                jobs[0].type_name,
-            );
+        let mut out = Vec::new();
+        for field in &type_def.fields {
+            if !matches!(field.field_type, FieldType::Vector(_)) {
+                continue;
+            }
+            let Some(vd) = field.vectorize() else {
+                continue;
+            };
+            // Every field of the handle's schema has a catalog id; a missing
+            // one would silently drop the job, so it is an error instead.
+            let missing = || EngineError::FieldNotFound {
+                type_name: type_name.into(),
+                field: field.name.clone(),
+            };
+            let type_id = *self.type_ids().get(type_name).ok_or_else(missing)?;
+            let field_id = *self
+                .field_ids()
+                .get(&format!("{type_name}.{}", field.name))
+                .ok_or_else(missing)?;
+            out.push(DbTemplate {
+                type_id,
+                field_id,
+                source_field: vd.source_field.clone(),
+                vector_field: field.name.clone(),
+                model: vd.model.clone(),
+            });
         }
+        Ok((!out.is_empty()).then_some(out))
     }
+}
+
+/// One `@vectorize` field of a type in the database's schema.
+struct DbTemplate {
+    type_id: u64,
+    field_id: u64,
+    source_field: String,
+    vector_field: String,
+    model: String,
 }
 
 #[cfg(test)]
 #[path = "auto_vectorize_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "crash-fuzz"))]
+#[path = "auto_vectorize_crash_fuzz.rs"]
+mod crash_fuzz;

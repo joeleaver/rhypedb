@@ -12,6 +12,10 @@
 //! test deliberately bypasses (a periodic HNSW snapshot that lags the durable
 //! `v:` keyspace must be caught up on reopen, even across a crash mid-delta-scan).
 //!
+//! This harness drives `Vectorizer::enqueue` directly. The write path's own
+//! guarantee, that a committed object always carries its job (W1), is proven
+//! at the database level in `auto_vectorize_crash_fuzz.rs`.
+//!
 //! # Why in-process, single-threaded
 //!
 //! The vectorizer normally runs a background worker thread, but crash arming is
@@ -22,8 +26,8 @@
 //! * `claim_batch` deletes the queue entries and commits BEFORE any vector is
 //!   written (`VectorizeAfterClaimCommit`) — the orphan window that
 //!   `reconcile_pending_jobs` exists to close.
-//! * `store_and_index` inserts into the in-RAM HNSW, then commits the `v:` vector
-//!   + `Indexed` state (`VectorizeBeforeStoreCommit` / `VectorizeAfterStoreCommit`).
+//! * `store_and_index` commits the `v:` vector + `Indexed` state, then inserts
+//!   into the in-RAM HNSW (`VectorizeBeforeStoreCommit` / `VectorizeAfterStoreCommit`).
 //! * the cold-reopen HNSW rebuild scans the durable `v:` keyspace
 //!   (`VectorizeRebuildMidScan`).
 //!
@@ -561,40 +565,4 @@ fn smoke_no_crash_indexes_all_in_one_pass() {
     }
     assert_eq!(vz.process_pending().unwrap(), N as usize);
     assert_fully_recovered(&vz, &storage);
-}
-
-/// W1 (Overboard cmqsjn33n) — DEFERRED; not yet recoverable, so `#[ignore]`d.
-///
-/// The production enqueue runs in the engine right after the object's commit
-/// (`auto_vectorize.rs`, for a database with an attached vectorizer), in its
-/// own transaction — NOT transactional with the object commit.
-/// A crash in the commit->enqueue gap leaves a committed `@vectorize` object with
-/// NO vector AND NO `Pending` state marker, so `reconcile_pending_jobs` (which
-/// scans the `vector_state` keyspace) cannot find it. This harness drives
-/// `enqueue` directly, so it always has a durable `Pending` marker and cannot
-/// reproduce W1 — but the gap is real. Recovering it needs an engine-driven
-/// transactional enqueue (Option C) or a boot backfill scan (Option D), a pending
-/// design decision. This test asserts the DESIRED end state (the object recovers)
-/// and therefore fails until W1 is fixed; remove `#[ignore]` then.
-#[test]
-#[ignore = "W1 (cmqsjn33n): commit->enqueue gap leaves no Pending marker; needs Option C/D"]
-fn w1_object_committed_without_enqueue_should_recover() {
-    let dir = tempfile::tempdir().unwrap();
-    let (schema, type_ids, field_ids) = schema_and_ids();
-
-    {
-        let storage = open_storage(dir.path());
-        let _vz = open_vectorizer(Arc::clone(&storage), &schema, &type_ids, &field_ids);
-        // The object row commits, but the best-effort enqueue never ran: no queue
-        // entry and (crucially) no `Pending` state marker.
-        store_object(&storage, TYPE_ID, 1, &doc_body(1));
-        drop(_vz);
-        drop(storage);
-    }
-
-    let storage = open_storage(dir.path());
-    let vz = open_vectorizer(Arc::clone(&storage), &schema, &type_ids, &field_ids);
-    drive_to_fixpoint(&vz);
-    // Desired (currently unmet): reconcile/backfill recovers the orphaned object.
-    assert_indexed_and_searchable(&vz, &storage, 1);
 }

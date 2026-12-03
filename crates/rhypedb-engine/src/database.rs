@@ -4089,6 +4089,10 @@ impl DatabaseCore {
         // `stage_create_writes` bumped this object's in-memory generation to 1
         // (born-at-1). If the write doesn't land, undo it so a future create
         // reusing nothing — and any cover stamping — sees a consistent counter.
+        // The object's embedding jobs commit with it (see `auto_vectorize`).
+        let _vectorize = self
+            .stage_vectorize(&mut txn, type_name, [(object_id, &scalar_fields)])
+            .inspect_err(|_| self.rollback_create_version(type_id, object_id))?;
         self.storage.put_batch(&mut txn, &puts).map_err(|e| {
             self.rollback_create_version(type_id, object_id);
             EngineError::Storage(e)
@@ -4101,7 +4105,6 @@ impl DatabaseCore {
             }
         })?;
         self.apply_fulltext_delta(&ft_delta);
-        self.enqueue_vectorize(self.vectorize_jobs(type_name, [(object_id, &scalar_fields)]));
 
         self.subscriptions
             .publish_with(version, ChangeKind::Create, type_name, object_id, origin, || {
@@ -4426,6 +4429,18 @@ impl DatabaseCore {
                 db.rollback_create_version(type_id, *id);
             }
         };
+        // Every row's embedding jobs commit with the batch (see `auto_vectorize`).
+        let _vectorize = match self.stage_vectorize(
+            &mut txn,
+            type_name,
+            object_ids.iter().copied().zip(&scalar_rows),
+        ) {
+            Ok(staged) => staged,
+            Err(e) => {
+                rollback_all(self);
+                return Err(e);
+            }
+        };
         if let Err(e) = self.storage.put_batch(&mut txn, &puts) {
             rollback_all(self);
             return Err(EngineError::Storage(e));
@@ -4441,9 +4456,6 @@ impl DatabaseCore {
             }
         };
         self.apply_fulltext_delta(&ft_delta);
-        self.enqueue_vectorize(
-            self.vectorize_jobs(type_name, object_ids.iter().copied().zip(&scalar_rows)),
-        );
 
         // Build the returned Objects + publish events after commit.
         // Events report only the scalar fields (relation values went into
@@ -6140,9 +6152,9 @@ impl DatabaseCore {
             };
 
         // `updates` is consumed by the merge below; the embedding jobs depend
-        // on which fields THIS update names, so stage them first and enqueue
-        // only once the commit has landed.
-        let vectorize = self.vectorize_jobs(type_name, [(object_id, &updates)]);
+        // on which fields THIS update names, so stage them first. They commit
+        // with the update (see `auto_vectorize`).
+        let _vectorize = self.stage_vectorize(&mut txn, type_name, [(object_id, &updates)])?;
         let any_update = !updates.is_empty();
         for (k, v) in updates {
             fields.insert(k, v);
@@ -6194,7 +6206,6 @@ impl DatabaseCore {
             }
         })?;
         self.apply_fulltext_delta(&ft_delta);
-        self.enqueue_vectorize(vectorize);
 
         // Enqueue cover refresh for this target. Every other rev_edge that
         // embedded this object as `<name>__cover` (under a different source)
