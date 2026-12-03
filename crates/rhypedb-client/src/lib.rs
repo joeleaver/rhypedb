@@ -503,7 +503,7 @@ fn decode_query_frame(frame: &protocol::Frame) -> Result<QueryResult> {
             Ok(QueryResult::Single(obj))
         }
         protocol::RESP_DONE => Ok(QueryResult::Done),
-        protocol::RESP_TRANSACTION => Ok(QueryResult::Transaction(txn::decode_result(&frame.payload)?)),
+        protocol::RESP_TRANSACTION => Ok(QueryResult::Transaction(txn::decode_result(&frame.payload, None)?)),
         protocol::RESP_ERROR => Err(server_error(&frame.payload)),
         other => Err(Error::UnexpectedResponse(other)),
     }

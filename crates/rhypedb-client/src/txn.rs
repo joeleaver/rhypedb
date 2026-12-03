@@ -42,6 +42,8 @@ use crate::{server_error, Client, Error, Result};
 /// [`TransactionResult`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placeholder {
+    /// The [`Transaction`] it belongs to.
+    tx: u64,
     /// The create's position in the transaction.
     op: usize,
     name: String,
@@ -65,9 +67,24 @@ impl From<&Placeholder> for TxnTarget {
 
 /// An ordered list of writes, committed atomically by
 /// [`Client::transaction`]. See the [module docs](self).
-#[derive(Debug, Clone, Default)]
+///
+/// A [`Placeholder`] belongs to the transaction that made it: used in another
+/// one, it names no create there, and the server refuses that transaction.
+#[derive(Debug, Clone)]
 pub struct Transaction {
     ops: Vec<TxnOp>,
+    /// Unique per transaction in this process: part of every placeholder's name.
+    tag: u64,
+}
+
+impl Default for Transaction {
+    fn default() -> Self {
+        static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            ops: Vec::new(),
+            tag: NEXT_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
 }
 
 /// The fields of an operation: any value that serializes to a JSON object.
@@ -224,11 +241,15 @@ impl Create<'_> {
 
     /// The placeholder for the object this create makes.
     pub fn placeholder(self) -> Placeholder {
-        let name = format!("p{}", self.op);
+        let name = format!("t{}p{}", self.tx.tag, self.op);
         if let TxnOp::Create { bind, .. } = &mut self.tx.ops[self.op] {
             *bind = Some(name.clone());
         }
-        Placeholder { op: self.op, name }
+        Placeholder {
+            tx: self.tx.tag,
+            op: self.op,
+            name,
+        }
     }
 }
 
@@ -325,12 +346,23 @@ pub struct TransactionResult {
     pub version: u64,
     /// One result per operation, in order.
     pub results: Vec<TxnOpResult>,
+    /// The tag of the [`Transaction`] it answers; `None` for a query-text block.
+    tx: Option<u64>,
 }
 
 impl TransactionResult {
-    /// The id the create behind `p` gave its object.
+    /// The result of the create behind `p`, if `p` belongs to this transaction.
+    fn result_of(&self, p: &Placeholder) -> Option<&TxnOpResult> {
+        if self.tx != Some(p.tx) {
+            return None;
+        }
+        self.results.get(p.op)
+    }
+
+    /// The id the create behind `p` gave its object (`None` for a placeholder
+    /// of another transaction).
     pub fn created_id(&self, p: &Placeholder) -> Option<u64> {
-        match self.results.get(p.op)? {
+        match self.result_of(p)? {
             TxnOpResult::Created { id, .. } => Some(*id),
             _ => None,
         }
@@ -338,7 +370,7 @@ impl TransactionResult {
 
     /// The object the create behind `p` made, unless the read rules hide it.
     pub fn created(&self, p: &Placeholder) -> Option<&Object> {
-        match self.results.get(p.op)? {
+        match self.result_of(p)? {
             TxnOpResult::Created { object, .. } => object.as_ref(),
             _ => None,
         }
@@ -357,11 +389,12 @@ impl TransactionResult {
 }
 
 /// Decode a `Transaction` reply payload.
-pub(crate) fn decode_result(payload: &[u8]) -> Result<TransactionResult> {
+pub(crate) fn decode_result(payload: &[u8], tx: Option<u64>) -> Result<TransactionResult> {
     let r = protocol::decode_transaction_result(payload).map_err(Error::Io)?;
     Ok(TransactionResult {
         version: r.version,
         results: r.results,
+        tx,
     })
 }
 
@@ -378,9 +411,9 @@ fn encode_request(tx: &Transaction, origin: Option<u64>) -> Result<Vec<u8>> {
 }
 
 /// Turn the reply to a `Transaction` request into its result.
-fn result_from_reply(frame: &protocol::Frame) -> Result<TransactionResult> {
+fn result_from_reply(frame: &protocol::Frame, tx: &Transaction) -> Result<TransactionResult> {
     match frame.kind {
-        protocol::RESP_TRANSACTION => decode_result(&frame.payload),
+        protocol::RESP_TRANSACTION => decode_result(&frame.payload, Some(tx.tag)),
         protocol::RESP_ERROR => match server_error(&frame.payload) {
             Error::Server(msg) if protocol::is_legacy_transaction_rejection(&msg) => {
                 Err(Error::TransactionsUnsupported)
@@ -405,7 +438,7 @@ impl Client {
         origin: Option<u64>,
     ) -> Result<TransactionResult> {
         let payload = encode_request(tx, origin)?;
-        result_from_reply(&self.round_trip(protocol::REQ_TRANSACTION, &payload)?)
+        result_from_reply(&self.round_trip(protocol::REQ_TRANSACTION, &payload)?, tx)
     }
 }
 
@@ -423,7 +456,7 @@ impl crate::AsyncClient {
         origin: Option<u64>,
     ) -> Result<TransactionResult> {
         let payload = encode_request(tx, origin)?;
-        result_from_reply(&self.round_trip(protocol::REQ_TRANSACTION, &payload).await?)
+        result_from_reply(&self.round_trip(protocol::REQ_TRANSACTION, &payload).await?, tx)
     }
 }
 

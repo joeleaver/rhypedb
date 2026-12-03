@@ -22,7 +22,9 @@ fn builder_records_the_wire_ops() {
     tx.unlink("Message", 3, "Label", &m).only_if(".n > 0");
     tx.delete("Draft", 12);
     assert_eq!(tx.len(), 6);
+    let p0 = format!("t{}p0", tx.tag);
     let wire = serde_json::to_value(tx.ops()).unwrap();
+    let wire = serde_json::from_str::<serde_json::Value>(&wire.to_string().replace(&p0, "p0")).unwrap();
     assert_eq!(
         wire,
         json!([
@@ -63,23 +65,34 @@ fn results_are_found_by_placeholder() {
     };
     let mut payload = Vec::new();
     protocol::encode_transaction_result_into(&wire, &mut payload);
-    let done = result_from_reply(&frame(protocol::RESP_TRANSACTION, payload)).unwrap();
+    let done = result_from_reply(&frame(protocol::RESP_TRANSACTION, payload), &tx).unwrap();
     assert_eq!(done.version, 7);
     assert_eq!(done.created_id(&a), Some(10));
     assert_eq!(done.created_id(&b), Some(11));
     assert!(done.created(&a).is_none(), "hidden or not returned");
+
+    // A placeholder of another transaction finds nothing here, and names no
+    // create in this one's ops (the server refuses it rather than resolve it).
+    let mut other = Transaction::new();
+    let foreign = other.create("A", json!({})).unwrap().placeholder();
+    assert_eq!(done.created_id(&foreign), None);
+    let mut mixed = Transaction::new();
+    mixed.create("A", json!({})).unwrap().placeholder();
+    mixed.delete("A", &foreign);
+    let names = serde_json::to_string(mixed.ops()).unwrap();
+    assert_eq!(names.matches(&format!("\"t{}p0\"", mixed.tag)).count(), 1, "{names}");
 }
 
 #[test]
 fn error_replies_map_to_errors() {
     let legacy = frame(protocol::RESP_ERROR, protocol::encode_error_payload("unknown request type 0x0c"));
-    assert!(matches!(result_from_reply(&legacy), Err(Error::TransactionsUnsupported)));
+    assert!(matches!(result_from_reply(&legacy, &Transaction::new()), Err(Error::TransactionsUnsupported)));
     let denied = frame(protocol::RESP_ERROR, protocol::encode_error_payload("permission denied: x"));
-    assert!(matches!(result_from_reply(&denied), Err(Error::Server(m)) if m.starts_with("permission")));
+    assert!(matches!(result_from_reply(&denied, &Transaction::new()), Err(Error::Server(m)) if m.starts_with("permission")));
     let pong = frame(protocol::RESP_PONG, Vec::new());
-    assert!(matches!(result_from_reply(&pong), Err(Error::UnexpectedResponse(k)) if k == protocol::RESP_PONG));
+    assert!(matches!(result_from_reply(&pong, &Transaction::new()), Err(Error::UnexpectedResponse(k)) if k == protocol::RESP_PONG));
     let short = frame(protocol::RESP_TRANSACTION, vec![0; 5]);
-    assert!(matches!(result_from_reply(&short), Err(Error::Io(_))));
+    assert!(matches!(result_from_reply(&short, &Transaction::new()), Err(Error::Io(_))));
 }
 
 #[test]
