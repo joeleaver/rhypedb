@@ -62,7 +62,7 @@ pub use async_client::AsyncClient;
 #[cfg(feature = "async")]
 pub use async_subscription::AsyncSubscription;
 pub use config::{ClientConfig, TcpKeepalive, DEFAULT_SUBSCRIPTION_HEARTBEAT};
-pub use query::{Query, Row, Score};
+pub use query::{Direction, Page, Query, Row, Score};
 pub use subscription::{ChangeNotification, Notification, Subscription, SubscriptionStopper};
 // Re-export the filter model so callers can build subscriptions without naming
 // `rhypedb-subscribe` (which is tokio-free, so the client stays runtime-free).
@@ -137,6 +137,12 @@ pub enum QueryResult {
     /// `.similar` — each row with its [`Score`], in rank order. See
     /// [`Row::score`] / [`Row::rerank_score`] for the meaning.
     Scored(Vec<(Object, Score)>),
+    /// One page of an ordered query (`RESP_PAGE`) — `.order_by(...)` — and
+    /// the cursor of the next page, if any row follows.
+    Page {
+        objects: Vec<Object>,
+        next_cursor: Option<String>,
+    },
     /// A single object (`RESP_SINGLE`) — `get`, `create`, `update`.
     Single(Object),
     /// A void result (`RESP_DONE`) — `delete`, `link`, `unlink`.
@@ -151,6 +157,7 @@ impl QueryResult {
         match self {
             QueryResult::Objects(v) => v,
             QueryResult::Scored(v) => v.into_iter().map(|(o, _)| o).collect(),
+            QueryResult::Page { objects, .. } => objects,
             QueryResult::Single(o) => vec![o],
             QueryResult::Done => Vec::new(),
         }
@@ -160,6 +167,7 @@ impl QueryResult {
         match self {
             QueryResult::Objects(_) => "a list",
             QueryResult::Scored(_) => "a ranked list",
+            QueryResult::Page { .. } => "a page",
             QueryResult::Single(_) => "a single object",
             QueryResult::Done => "no result",
         }
@@ -174,6 +182,17 @@ impl QueryResult {
                 .map(|(o, score)| Row::from_scored(o, *score))
                 .collect(),
             other => other.into_objects().iter().map(Row::from_object).collect(),
+        }
+    }
+
+    /// Materialize one page of an ordered query into `T`.
+    fn into_typed_page<T: DeserializeOwned>(self) -> Result<Page<T>> {
+        match self {
+            QueryResult::Page { objects, next_cursor } => Ok(Page {
+                rows: objects.iter().map(Row::from_object).collect::<Result<_>>()?,
+                next_cursor,
+            }),
+            other => Err(Error::UnexpectedShape(other.shape())),
         }
     }
 
@@ -313,6 +332,13 @@ impl Client {
     /// Run a typed [`Query`] and return the first row, if any.
     pub fn fetch_one<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Option<Row<T>>> {
         Ok(self.fetch(query)?.into_iter().next())
+    }
+
+    /// Run an ordered [`Query`] (one with [`Query::order_by`]) and return one
+    /// page of it with the next page's cursor. Any other query shape is
+    /// [`Error::UnexpectedShape`].
+    pub fn fetch_page<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Page<T>> {
+        self.query(query.as_str())?.into_typed_page()
     }
 
     /// Run a typed write that returns the affected object (`create` / `update`),
@@ -467,6 +493,11 @@ fn decode_query_frame(frame: &protocol::Frame) -> Result<QueryResult> {
                 .map(|(o, score, rerank_score)| (o, Score { score, rerank_score }))
                 .collect(),
         )),
+        protocol::RESP_PAGE => {
+            let (objects, next_cursor) =
+                protocol::decode_page_payload(&frame.payload).map_err(Error::Io)?;
+            Ok(QueryResult::Page { objects, next_cursor })
+        }
         protocol::RESP_SINGLE => {
             let (obj, _) = protocol::decode_object(&frame.payload, 0).map_err(Error::Io)?;
             Ok(QueryResult::Single(obj))
@@ -540,6 +571,18 @@ mod tests {
                 assert_eq!((v[1].0.id, v[1].1.score, v[1].1.rerank_score), (4, 0.1, None));
             }
             other => panic!("{other:?}"),
+        }
+        // RESP_PAGE → Page, with and without a next cursor
+        for cursor in [Some("AQID"), None] {
+            let mut payload = Vec::new();
+            protocol::encode_page_payload_into(&[obj(5), obj(6)], cursor, &mut payload);
+            match decode_query_frame(&frame(protocol::RESP_PAGE, payload)).unwrap() {
+                QueryResult::Page { objects, next_cursor } => {
+                    assert_eq!(objects.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 6]);
+                    assert_eq!(next_cursor.as_deref(), cursor);
+                }
+                other => panic!("{other:?}"),
+            }
         }
         // RESP_SINGLE → Single
         let mut buf = Vec::new();

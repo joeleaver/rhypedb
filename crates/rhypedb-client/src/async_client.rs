@@ -27,8 +27,8 @@ use tokio::sync::Mutex;
 use crate::async_subscription::AsyncSubscription;
 use crate::config::configure_socket;
 use crate::{
-    decode_query_frame, server_error, ClientConfig, Error, Prepared, Query, QueryResult, Result,
-    Row, NEXT_CLIENT_ID,
+    decode_query_frame, server_error, ClientConfig, Error, Page, Prepared, Query, QueryResult,
+    Result, Row, NEXT_CLIENT_ID,
 };
 
 /// Run `fut`, failing with a `TimedOut` I/O error if `dur` elapses first. `None`
@@ -212,6 +212,12 @@ impl AsyncClient {
     /// Run a typed [`Query`] and return the first row, if any.
     pub async fn fetch_one<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Option<Row<T>>> {
         Ok(self.fetch(query).await?.into_iter().next())
+    }
+
+    /// Run an ordered [`Query`] and return one page of it with the next
+    /// page's cursor. See the sync [`Client::fetch_page`](crate::Client::fetch_page).
+    pub async fn fetch_page<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Page<T>> {
+        self.query(query.as_str()).await?.into_typed_page()
     }
 
     /// Run a typed write that returns the affected object (`create` / `update`),

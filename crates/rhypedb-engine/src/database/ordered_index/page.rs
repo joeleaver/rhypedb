@@ -12,7 +12,7 @@ use crate::database::DatabaseCore;
 use crate::error::{EngineError, EngineResult};
 use crate::object::{Object, Value};
 
-/// Most index entries one scan step reads when rows are being filtered out.
+/// Most index entries one scan step reads.
 const MAX_WINDOW: usize = 4096;
 
 /// One page request against an ordered index.
@@ -149,10 +149,12 @@ impl DatabaseCore {
             start.push(0);
         }
 
-        let want = request.limit + 1;
+        // `limit` may be `usize::MAX` ("the whole ordering"): no step reads
+        // more than `MAX_WINDOW` entries at once.
+        let want = request.limit.saturating_add(1);
         let mut objects: Vec<Object> = Vec::with_capacity(want.min(1024));
         let mut entries_read = 0;
-        let mut window = want;
+        let mut window = want.min(MAX_WINDOW);
         'scan: loop {
             let entries = self.storage.scan_from_at_limited(snapshot, &group, &start, window)?;
             let exhausted = entries.len() < window;
@@ -194,7 +196,7 @@ impl DatabaseCore {
             }
             start = last.to_vec();
             start.push(0);
-            let missing = want - objects.len();
+            let missing = (want - objects.len()).min(MAX_WINDOW);
             window = if rejected { (window * 2).min(MAX_WINDOW).max(missing) } else { missing };
         }
 

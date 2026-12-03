@@ -54,6 +54,11 @@ export const Resp = {
    * heartbeats: `req_id = 0`, empty payload (see `subscribe-wire.ts`).
    */
   Heartbeat: 0x8c,
+  /**
+   * One page of an ordered query: `[cursor_len:u16][cursor utf8]` (length 0 =
+   * no next page) then an Objects payload (see `page.ts`).
+   */
+  Page: 0x8d,
 } as const;
 
 /** Value serialization tags (the `ValueTag` enum on the Rust side). */

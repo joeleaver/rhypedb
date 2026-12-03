@@ -56,6 +56,7 @@
 //! | 0x8A | Reranked  | ranked list with rerank scores (see `RESP_RERANKED`) |
 //! | 0x8B | HeadVersion | `[version: u64 BE]` (reply to HeadVersion)       |
 //! | 0x8C | Heartbeat | empty, `req_id = 0` (server-PUSHED; see the [`heartbeat`] module) |
+//! | 0x8D | Page      | one page of an ordered query and its next cursor (see the [`page`] module) |
 //!
 //! # Subscriptions (server-initiated pushes)
 //!
@@ -144,6 +145,8 @@ pub use head::{
     decode_head_version_payload, decode_head_version_request, encode_head_version_payload,
     encode_head_version_payload_into, REQ_HEAD_VERSION, RESP_HEAD_VERSION,
 };
+pub mod page;
+pub use page::{decode_page_payload, encode_page_payload_into, RESP_PAGE};
 pub mod origin;
 pub use origin::{
     decode_execute_request, decode_execute_with_origin_payload, decode_query_request,

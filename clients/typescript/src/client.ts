@@ -11,7 +11,8 @@ import { type Socket } from "node:net";
 import { dialSocket } from "./dial.ts";
 import { RhypedbError } from "./errors.ts";
 import { decodeHeadVersionPayload } from "./head.ts";
-import { type Query, type Row } from "./query.ts";
+import { decodePagePayload } from "./page.ts";
+import { type Page, type Query, type Row } from "./query.ts";
 import { type Origin, executeRequest, queryRequest } from "./origin.ts";
 import { isValidHeartbeatRequest } from "./subscribe-wire.ts";
 import { AsyncSubscription, type SubscriptionConnectOptions, type SubscriptionFilter } from "./subscription.ts";
@@ -96,6 +97,8 @@ export type QueryResult =
   | { kind: "objects"; objects: DecodedObject[] }
   /** A ranked list (`.matches` / `.similar`): rows in rank order, each with its score. */
   | { kind: "scored"; rows: ScoredObject[] }
+  /** One page of an ordered query (`.order_by`), with the next page's cursor (`null` = last page). */
+  | { kind: "page"; objects: DecodedObject[]; nextCursor: string | null }
   | { kind: "single"; object: DecodedObject }
   | { kind: "done" };
 
@@ -245,6 +248,19 @@ export class AsyncClient {
   async fetchOne<T>(query: Query<T>): Promise<Row<T> | null> {
     const rows = await this.fetch(query);
     return rows.length > 0 ? rows[0]! : null;
+  }
+
+  /**
+   * Run an ordered [`Query`] (one with [`orderBy`](Query#orderBy)) and return
+   * one page of it with the next page's cursor. Any other result shape throws
+   * `unexpected_shape`.
+   */
+  async fetchPage<T>(query: Query<T>): Promise<Page<T>> {
+    const result = await this.query(query.text);
+    if (result.kind !== "page") {
+      throw new RhypedbError("unexpected_shape", `expected a page, got ${result.kind}`);
+    }
+    return { rows: result.objects.map((o) => objectToRow<T>(o)), nextCursor: result.nextCursor };
   }
 
   /** Run a typed write that returns the affected object (`create`/`update`). */
@@ -461,6 +477,8 @@ function decodeQueryFrame(frame: Frame): QueryResult {
       return { kind: "scored", rows: decode(() => decodeScoredPayload(frame.payload)) };
     case Resp.Reranked:
       return { kind: "scored", rows: decode(() => decodeRerankedPayload(frame.payload)) };
+    case Resp.Page:
+      return { kind: "page", ...decode(() => decodePagePayload(frame.payload)) };
     case Resp.Single:
       return { kind: "single", object: decode(() => decodeSinglePayload(frame.payload)) };
     case Resp.Done:
@@ -488,10 +506,11 @@ function objectToRow<T>(obj: DecodedObject, score?: number, rerankScore?: number
   return row;
 }
 
-/** `objects` → rows; `scored` → rows with `score`; `single` → one row; `done` → empty. */
+/** `objects`/`page` → rows; `scored` → rows with `score`; `single` → one row; `done` → empty. */
 function flattenRows<T>(result: QueryResult): Row<T>[] {
   switch (result.kind) {
     case "objects":
+    case "page":
       return result.objects.map((o) => objectToRow<T>(o));
     case "scored":
       return result.rows.map((r) => objectToRow<T>(r.object, r.score, r.rerankScore));

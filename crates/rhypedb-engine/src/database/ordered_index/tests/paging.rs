@@ -218,6 +218,22 @@ fn a_page_reads_limit_plus_one_entries_however_large_the_group() {
         }
     }
     assert_eq!(pages, 40);
+
+    // An unbounded page is the whole group, read a window at a time.
+    let all = db
+        .ordered_page(
+            "Msg",
+            &OrderedPageRequest {
+                eq: &eq,
+                order_field: "at",
+                descending: true,
+                after: None,
+                limit: usize::MAX,
+            },
+        )
+        .unwrap();
+    assert_eq!(all.objects.len(), 2000);
+    assert!(all.next_cursor.is_none());
 }
 
 #[test]
