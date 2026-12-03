@@ -370,14 +370,24 @@ fn a_delete_that_does_not_commit_publishes_nothing() {
 }
 
 #[test]
-fn without_subscribers_nothing_is_recorded_and_later_subscribers_hear_only_later_writes() {
+fn writes_before_a_subscription_are_not_published_to_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = named(&db, "User", "alice");
+    let (alice, bob) = (named(&db, "User", "alice"), named(&db, "User", "bob"));
+    // Committed while nobody is subscribed: a create linking inline, and a
+    // delete whose survivor loses an edge.
     let post = db.create("Post", fields(&[("author", Value::U64(alice))])).unwrap().id;
-    db.delete("User", alice).unwrap();
+    let gone = db.create("Post", fields(&[("author", Value::U64(bob))])).unwrap().id;
+    db.delete("Post", gone).unwrap();
 
+    // A later subscriber hears only the later write's events.
     let (_s, rx) = db.subscriptions().subscribe(SubscriptionFilter::all());
     db.delete("Post", post).unwrap();
-    assert_eq!(summary(&drain(&rx)), [(ChangeKind::Delete, "Post", post, None)]);
+    assert_eq!(
+        summary(&drain(&rx)),
+        [
+            (ChangeKind::Delete, "Post", post, None),
+            (ChangeKind::Update, "User", alice, Some(edge(EdgeOp::Unlink, "posts", "Post", post))),
+        ]
+    );
 }

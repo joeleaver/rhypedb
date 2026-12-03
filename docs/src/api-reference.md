@@ -548,8 +548,7 @@ origin, to every end of the edge that is still there:
   field), and the target of a deleted object's relation (on each `@inverse`
   field). An edge whose two ends were both deleted gets no edge event: the
   `delete` events cover it. For read rules, the deleted peer is judged on its
-  fields as they were just before the delete, the fields its own `delete` event
-  carries.
+  fields as they were just before the delete.
 
 #### Backpressure & lag
 

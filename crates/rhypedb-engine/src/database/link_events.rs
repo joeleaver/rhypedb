@@ -45,9 +45,8 @@
 //!   deletes. An object that survives it (the source of an
 //!   `@on_delete(remove)` edge to a deleted object, or the target of a deleted
 //!   object's edge) gets the `Unlink` an `unlink` of that edge would give it,
-//!   after the `Delete` events. Its peer is gone at the commit's version, so the peer's fields
-//!   are read as they were just before the commit, the state the peer's own
-//!   `Delete` event reports.
+//!   after the `Delete` events. Its peer is gone at the commit's version, so
+//!   the peer's fields are read as they were just before the commit.
 
 use std::collections::{HashMap, HashSet};
 
@@ -165,6 +164,9 @@ impl DatabaseCore {
         edges: &[InlineEdge],
         pin: Option<Transaction>,
     ) {
+        if pin.is_none() {
+            return;
+        }
         let writes: Vec<EdgeWrite<'_>> = edges
             .iter()
             .map(|e| EdgeWrite {
