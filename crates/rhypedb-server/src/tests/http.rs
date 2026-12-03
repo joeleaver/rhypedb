@@ -37,7 +37,7 @@ async fn http_query_enforces_rules_via_authorization_header() {
     }
     let ask = |st: Arc<AppState>, hdrs: axum::http::HeaderMap| async move {
         let (_status, axum::Json(body)) =
-            handle_query(State(st), hdrs, Json(QueryRequest { query: "User".into(), origin: None })).await;
+            handle_query(State(st), hdrs, Json(QueryRequest::text("User"))).await;
         body.objects.map(|o| o.len()).unwrap_or(0)
     };
     // Anonymous → the read rule denies → every row filtered out.
@@ -97,10 +97,7 @@ async fn ranked_query_renders_score_on_json_and_scored_frame_on_tcp() {
     let (status, Json(resp)) = handle_query(
         State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
-        Json(QueryRequest {
-            query: r#"Post.matches(.title, "invoice", k: 5)"#.into(),
-            origin: None,
-        }),
+        Json(QueryRequest::text(r#"Post.matches(.title, "invoice", k: 5)"#)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{:?}", resp.error);
@@ -116,7 +113,7 @@ async fn ranked_query_renders_score_on_json_and_scored_frame_on_tcp() {
     let (_, Json(plain)) = handle_query(
         State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
-        Json(QueryRequest { query: "Post".into(), origin: None }),
+        Json(QueryRequest::text("Post")),
     )
     .await;
     assert!(plain.objects.as_ref().unwrap().iter().all(|o| o.score.is_none()));

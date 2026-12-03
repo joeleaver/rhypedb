@@ -5,6 +5,7 @@ mod id_list;
 mod lex;
 mod link;
 mod predicate;
+mod txn;
 
 /// Parse a query string into a Query AST.
 ///
@@ -40,6 +41,35 @@ pub fn parse_query(input: &str) -> QueryResult<Query> {
         return Err(p.error("unexpected trailing input"));
     }
     Ok(query)
+}
+
+/// Parse a statement: a query (as [`parse_query`]) or a `transaction { ... }`
+/// block (see the `txn` module for its grammar).
+pub fn parse_statement(input: &str) -> QueryResult<Statement> {
+    let mut p = Parser::new(input);
+    let statement = if p.at_transaction() {
+        Statement::Transaction(p.parse_transaction()?)
+    } else {
+        Statement::Query(p.parse_query()?)
+    };
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(p.error("unexpected trailing input"));
+    }
+    Ok(statement)
+}
+
+/// Parse a predicate on its own, as `.filter(...)` takes it (`.rev == 3 && .open == true`).
+/// The wire form of a transaction writes an operation's guard this way.
+pub fn parse_predicate(input: &str) -> QueryResult<Predicate> {
+    let mut p = Parser::new(input);
+    p.skip_ws();
+    let predicate = p.parse_predicate()?;
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(p.error("unexpected trailing input"));
+    }
+    Ok(predicate)
 }
 
 struct Parser<'a> {

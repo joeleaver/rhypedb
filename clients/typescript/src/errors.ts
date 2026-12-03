@@ -18,6 +18,19 @@ export type ErrorCode =
   | "decode"
   /** A vector batch's encoded payload exceeds the protocol frame cap. */
   | "batch_too_large"
+  /**
+   * A write transaction could not be built or encoded: its fields were not a
+   * JSON object, a value cannot be sent as JSON, or a placeholder came from
+   * another transaction. Raised before any I/O.
+   */
+  | "invalid_transaction"
+  /** A write transaction's encoded request exceeds the protocol frame cap. */
+  | "transaction_too_large"
+  /**
+   * The server predates write transactions: it answered the `Transaction`
+   * frame with its "unknown request type" error. Nothing was applied.
+   */
+  | "transactions_unsupported"
   /** A prepared statement was used with a different client than prepared it. */
   | "foreign_statement"
   /**
