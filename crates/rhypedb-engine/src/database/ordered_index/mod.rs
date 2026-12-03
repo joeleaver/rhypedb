@@ -235,16 +235,8 @@ impl DatabaseCore {
         arena: &mut TombstoneArena,
     ) {
         for index in self.ordered_indexes_of(type_name) {
-            arena.push_raw(&index.key(type_id, fields, object_id));
+            arena.push_ordered_index_entry(&index.key(type_id, fields, object_id));
         }
-    }
-}
-
-impl TombstoneArena {
-    fn push_raw(&mut self, key: &[u8]) {
-        let start = self.buf.len() as u32;
-        self.buf.extend_from_slice(key);
-        self.ranges.push((start, self.buf.len() as u32));
     }
 }
 

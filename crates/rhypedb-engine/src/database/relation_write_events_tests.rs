@@ -9,6 +9,7 @@
 use std::sync::mpsc::Receiver;
 
 use super::*;
+use std::path::Path;
 use rhypedb_schema::parser::parse_schema;
 use rhypedb_subscribe::{ChangeEvent, ChangeKind, EdgeChange, EdgeOp, SubscriptionFilter};
 
