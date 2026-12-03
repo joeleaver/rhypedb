@@ -18,10 +18,12 @@ mod relation_field;
 mod search;
 mod source;
 mod step;
+mod txn;
 use mutate::WriteGuard;
 use search::{run_matches, run_similar};
 use source::execute_source;
 use step::execute_step;
+pub use txn::{execute_statement, execute_transaction, TxnOpOutput, TxnOutput};
 
 /// Result of executing a query (intermediate or terminal).
 ///
@@ -104,6 +106,10 @@ pub enum QueryOutput {
         objects: Vec<Object>,
         next_cursor: Option<String>,
     },
+
+    /// A committed `transaction { ... }` (see [`execute_statement`]): its
+    /// version and one result per operation. Never produced by [`execute`].
+    Transaction(TxnOutput),
 }
 
 /// Context for query execution.
@@ -386,6 +392,8 @@ fn output_type_name(output: &QueryOutput, source: &Source) -> Option<String> {
             .map(|o| o.type_name.clone())
             .or_else(|| source_type_name(source)),
         QueryOutput::Done => source_type_name(source),
+        // A transaction is a whole statement, never a pipeline stage.
+        QueryOutput::Transaction(_) => None,
     }
 }
 
@@ -427,6 +435,9 @@ fn ids_from_output(
             let t = source_type_name(source).unwrap_or_default();
             Ok((t, Vec::new()))
         }
+        QueryOutput::Transaction(_) => Err(QueryError::Type(
+            "internal: a transaction result is not a pipeline stage".into(),
+        )),
     }
 }
 
@@ -458,6 +469,9 @@ fn extract_objects(output: QueryOutput) -> QueryResult<Vec<Object>> {
         QueryOutput::Scored(rows) => Ok(rows.into_iter().map(|(o, _)| o).collect()),
         QueryOutput::Single(obj) => Ok(vec![obj]),
         QueryOutput::Done => Ok(Vec::new()),
+        QueryOutput::Transaction(_) => Err(QueryError::Type(
+            "internal: a transaction result is not a pipeline stage".into(),
+        )),
         QueryOutput::IdSet { .. } | QueryOutput::IdSetWithFields { .. } => {
             Err(QueryError::Type(
                 "internal: extract_objects called on IdSet variant — should have \

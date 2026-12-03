@@ -1,4 +1,4 @@
-//! The `Page` reply (`0x8D`): one page of an ordered query and the cursor of
+//! The `Page` reply (`0x8E`): one page of an ordered query and the cursor of
 //! the next — a port of `rhypedb_wire::protocol::page`.
 //!
 //! ```text

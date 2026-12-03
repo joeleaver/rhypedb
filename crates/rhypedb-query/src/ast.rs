@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 
+mod txn;
+pub use txn::{IdRef, MAX_TXN_OPS, Statement, Transaction, TxnOp, TxnValue};
+
 /// A complete query — a chain of operations starting from a type source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {

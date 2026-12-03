@@ -1,6 +1,7 @@
-//! Parsed query cache.
+//! Parsed statement cache.
 //!
-//! Avoids re-parsing the same query string repeatedly. Bounded by entry count;
+//! Avoids re-parsing the same statement (a query or a `transaction { ... }`
+//! block) repeatedly. Bounded by entry count;
 //! when full, the cache clears all entries on the next insert (generation-based
 //! eviction). Adequate for the typical workload of a small set of repeated
 //! queries; degrades gracefully under high-cardinality query strings.
@@ -10,14 +11,14 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use rhypedb_query::ast::Query;
+use rhypedb_query::ast::Statement;
 use rhypedb_query::error::QueryError;
-use rhypedb_query::parser::parse_query;
+use rhypedb_query::parser::parse_statement;
 
 pub const DEFAULT_CACHE_SIZE: usize = 256;
 
 pub struct QueryCache {
-    inner: RwLock<HashMap<String, Arc<Query>>>,
+    inner: RwLock<HashMap<String, Arc<Statement>>>,
     max_size: usize,
 }
 
@@ -31,7 +32,7 @@ impl QueryCache {
 
     /// Look up or parse a query. Returns a shared reference to the parsed AST.
     /// On parse error, the error is returned and nothing is cached.
-    pub fn get_or_parse(&self, query_text: &str) -> Result<Arc<Query>, QueryError> {
+    pub fn get_or_parse(&self, query_text: &str) -> Result<Arc<Statement>, QueryError> {
         // Fast path: read lock, return cached.
         {
             let cache = self.inner.read();
@@ -42,7 +43,7 @@ impl QueryCache {
 
         // Slow path: parse before acquiring the write lock to avoid holding it
         // across the parse.
-        let parsed = parse_query(query_text)?;
+        let parsed = parse_statement(query_text)?;
         let arc = Arc::new(parsed);
 
         {

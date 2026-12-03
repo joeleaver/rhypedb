@@ -1,4 +1,4 @@
-//! The `Page` response (`0x8D`): one page of an ordered query
+//! The `Page` response (`0x8E`): one page of an ordered query
 //! (`.order_by(...)`), with the cursor of the next page.
 //!
 //! ```text
@@ -18,7 +18,7 @@ use super::objects::{decode_objects_payload, encode_objects_payload_into};
 use crate::object::Object;
 
 /// A page of an ordered query: the rows, then the next page's cursor.
-pub const RESP_PAGE: u8 = 0x8D;
+pub const RESP_PAGE: u8 = 0x8E;
 
 /// Encode a `Page` payload into `out`.
 ///

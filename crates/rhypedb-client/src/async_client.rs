@@ -220,8 +220,9 @@ impl AsyncClient {
         self.query(query.as_str()).await?.into_typed_page()
     }
 
-    /// Run a typed write that returns the affected object (`create` / `update`),
-    /// materializing it into `T`.
+    /// Run a typed write that returns the affected object (`create` / `update`,
+    /// or a `transaction { ... }` block whose creates and updates return exactly
+    /// one object), materializing it into `T`.
     pub async fn create<T: DeserializeOwned>(&self, query: &Query<T>) -> Result<Row<T>> {
         self.query(query.as_str()).await?.into_typed_single()
     }

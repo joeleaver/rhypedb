@@ -15,6 +15,13 @@ import { decodePagePayload } from "./page.ts";
 import { type Page, type Query, type Row } from "./query.ts";
 import { type Origin, executeRequest, queryRequest } from "./origin.ts";
 import { isValidHeartbeatRequest } from "./subscribe-wire.ts";
+import {
+  type Transaction,
+  type TransactionResult,
+  decodeTransactionResult,
+  isLegacyTransactionRejection,
+  transactionRequest,
+} from "./txn.ts";
 import { AsyncSubscription, type SubscriptionConnectOptions, type SubscriptionFilter } from "./subscription.ts";
 import {
   FrameParser,
@@ -100,7 +107,18 @@ export type QueryResult =
   /** One page of an ordered query (`.order_by`), with the next page's cursor (`null` = last page). */
   | { kind: "page"; objects: DecodedObject[]; nextCursor: string | null }
   | { kind: "single"; object: DecodedObject }
+  /** A `transaction { ... }` block: its commit version and per-operation results. */
+  | { kind: "transaction"; result: TransactionResult }
   | { kind: "done" };
+
+/** Options for [`AsyncClient#transaction`]. */
+export interface TransactionOptions {
+  /**
+   * A write origin stamped on every change event the transaction produces
+   * (see the write-origin methods). `null`/`undefined` = untagged.
+   */
+  origin?: Origin;
+}
 
 interface Pending {
   resolve: (frame: Frame) => void;
@@ -263,7 +281,11 @@ export class AsyncClient {
     return { rows: result.objects.map((o) => objectToRow<T>(o)), nextCursor: result.nextCursor };
   }
 
-  /** Run a typed write that returns the affected object (`create`/`update`). */
+
+  /**
+   * Run a typed write that returns the affected object (`create`/`update`, or a
+   * `transaction { ... }` block whose creates and updates return exactly one).
+   */
   async create<T>(query: Query<T>): Promise<Row<T>> {
     return singleRow<T>(await this.query(query.text));
   }
@@ -345,6 +367,31 @@ export class AsyncClient {
    */
   subscribe(filter: SubscriptionFilter): Promise<AsyncSubscription> {
     return AsyncSubscription.open(this.#peerHost, this.#peerPort, this.#subOpts, filter);
+  }
+
+  /**
+   * Commit `tx` atomically: every operation or none, at one commit version,
+   * with one change event per changed object (see `txn.ts`). If any
+   * operation fails (a unique field taken, an object missing, a guard that
+   * does not hold, a rules denial) nothing is applied and this rejects with
+   * a `server` error. Rejects before any I/O with `transaction_too_large`
+   * past the frame cap, and with `transactions_unsupported` when the server
+   * predates transactions.
+   */
+  async transaction(tx: Transaction, opts: TransactionOptions = {}): Promise<TransactionResult> {
+    const frame = await this.#roundTrip(Req.Transaction, transactionRequest(tx, opts.origin));
+    if (frame.kind === Resp.Transaction) return decode(() => decodeTransactionResult(frame.payload, tx));
+    if (frame.kind === Resp.Error) {
+      const err = serverError(frame.payload);
+      if (isLegacyTransactionRejection(err.message)) {
+        throw new RhypedbError(
+          "transactions_unsupported",
+          `the server predates write transactions (it answered: ${err.message})`,
+        );
+      }
+      throw err;
+    }
+    throw unexpected(frame.kind);
   }
 
   // --- write origins ------------------------------------------------------
@@ -481,6 +528,8 @@ function decodeQueryFrame(frame: Frame): QueryResult {
       return { kind: "page", ...decode(() => decodePagePayload(frame.payload)) };
     case Resp.Single:
       return { kind: "single", object: decode(() => decodeSinglePayload(frame.payload)) };
+    case Resp.Transaction:
+      return { kind: "transaction", result: decode(() => decodeTransactionResult(frame.payload)) };
     case Resp.Done:
       return { kind: "done" };
     case Resp.Error:
@@ -506,7 +555,10 @@ function objectToRow<T>(obj: DecodedObject, score?: number, rerankScore?: number
   return row;
 }
 
-/** `objects`/`page` → rows; `scored` → rows with `score`; `single` → one row; `done` → empty. */
+/**
+ * `objects`/`page` → rows; `scored` → rows with `score`; `single` → one row;
+ * `transaction` → the objects its creates and updates return; `done` → empty.
+ */
 function flattenRows<T>(result: QueryResult): Row<T>[] {
   switch (result.kind) {
     case "objects":
@@ -516,6 +568,8 @@ function flattenRows<T>(result: QueryResult): Row<T>[] {
       return result.rows.map((r) => objectToRow<T>(r.object, r.score, r.rerankScore));
     case "single":
       return [objectToRow<T>(result.object)];
+    case "transaction":
+      return result.result.objects().map((o) => objectToRow<T>(o));
     case "done":
       return [];
   }
@@ -529,6 +583,10 @@ function singleRow<T>(result: QueryResult): Row<T> {
   }
   if (result.kind === "scored" && result.rows.length === 1) {
     return objectToRow<T>(result.rows[0]!.object, result.rows[0]!.score, result.rows[0]!.rerankScore);
+  }
+  if (result.kind === "transaction") {
+    const objects = result.result.objects();
+    if (objects.length === 1) return objectToRow<T>(objects[0]!);
   }
   throw new RhypedbError("unexpected_shape", `expected a single object, got ${result.kind}`);
 }

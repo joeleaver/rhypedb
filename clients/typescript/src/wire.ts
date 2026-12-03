@@ -3,7 +3,7 @@
 //! `rhypedb-wire` crate (the single source of truth for the protocol), so this
 //! client interoperates with the same server. The subscription frames (filter,
 //! ack, events, heartbeats) live in `subscribe-wire.ts`; the head-version frames
-//! in `head.ts`.
+//! in `head.ts`; the write-transaction frames in `txn.ts`.
 //!
 //! Everything is big-endian except the per-component f32s in a vector batch,
 //! which are little-endian (matching the engine's vector storage).
@@ -27,6 +27,8 @@ export const Req = {
   ExecuteWithOrigin: 0x0a,
   /** Read the latest committed version (see `head.ts`). Empty payload. */
   HeadVersion: 0x0b,
+  /** Commit a write transaction (see `txn.ts`): `[flags:u8][origin:u64?][ops JSON]`. */
+  Transaction: 0x0c,
 } as const;
 
 /** Response opcodes. */
@@ -55,10 +57,16 @@ export const Resp = {
    */
   Heartbeat: 0x8c,
   /**
-   * One page of an ordered query: `[cursor_len:u16][cursor utf8]` (length 0 =
+   * A committed transaction (the `Transaction` frame or a `transaction { ... }`
+   * query block): `[version:u64][count:u32]` then one tagged result per
+   * operation (see `txn.ts`).
+   */
+  Transaction: 0x8d,
+  /**
+   * One page of an ordered query: `[cursor_len:u32][cursor utf8]` (length 0 =
    * no next page) then an Objects payload (see `page.ts`).
    */
-  Page: 0x8d,
+  Page: 0x8e,
 } as const;
 
 /** Value serialization tags (the `ValueTag` enum on the Rust side). */
@@ -197,9 +205,10 @@ export class FrameParser {
 }
 
 // ---------------------------------------------------------------------------
-// A bounds-checked cursor reader over a payload buffer.
+// A bounds-checked cursor reader over a payload buffer (shared with the
+// payload codecs in other modules, e.g. `txn.ts`).
 // ---------------------------------------------------------------------------
-class Reader {
+export class Reader {
   #buf: Buffer;
   pos: number;
   constructor(buf: Buffer, pos = 0) {
@@ -317,7 +326,7 @@ function decodeFields(r: Reader): Record<string, DecodedValue> {
 }
 
 /** Decode one object at the reader's cursor: `[type_len:u16][type][id:u64][fields]`. */
-function decodeObjectAt(r: Reader): DecodedObject {
+export function decodeObjectAt(r: Reader): DecodedObject {
   const typeName = r.utf8(r.u16("type len"), "type name");
   const id = r.u64("object id");
   const fields = decodeFields(r);

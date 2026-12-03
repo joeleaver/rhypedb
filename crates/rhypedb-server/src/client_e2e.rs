@@ -65,6 +65,11 @@ mod rules;
 #[path = "client_e2e_vectorize.rs"]
 mod vectorize;
 
+// Write transactions over the wire (GH #87): the `Transaction` frame through
+// both clients, query-text blocks and `POST /query`.
+#[path = "client_e2e_txn.rs"]
+mod txn;
+
 // Subscription heartbeats between the real clients and server (GH #71).
 #[path = "client_e2e_heartbeat.rs"]
 mod heartbeat;
