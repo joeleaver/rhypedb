@@ -39,69 +39,12 @@ fn prefix_is_prefix_of_full_key() {
 }
 
 #[test]
-fn fulltext_keys_layout_prefixes_and_arena_parity() {
-    let term = b"invoice\x00\x00"; // engine-encoded term carries its terminator
-    let posting = KeyBuilder::fulltext_posting(7, 3, 2, term, 99);
-    // f : type(8) : field(8) : gen(4) : term obj(8)
-    assert_eq!(posting[0], b'f');
-    assert_eq!(posting.len(), 1 + 1 + 8 + 1 + 8 + 1 + 4 + 1 + term.len() + 8);
-    assert_eq!(&posting[2..10], &7u64.to_be_bytes());
-    assert_eq!(&posting[11..19], &3u64.to_be_bytes());
-    assert_eq!(&posting[20..24], &2u32.to_be_bytes());
-    assert_eq!(KeyBuilder::fulltext_object_id(&posting), Some(99));
-
-    let term_prefix = KeyBuilder::fulltext_term_prefix(7, 3, 2, term);
-    assert!(posting.starts_with(&term_prefix));
-    // A longer term sharing the bytes does NOT match the exact-term prefix.
-    let longer = KeyBuilder::fulltext_posting(7, 3, 2, b"invoices\x00\x00", 99);
-    assert!(!longer.starts_with(&term_prefix));
-    let field_prefix = KeyBuilder::fulltext_field_prefix(7, 3, 2);
-    assert!(posting.starts_with(&field_prefix));
-    assert!(term_prefix.starts_with(&field_prefix));
-    // A different generation is a different namespace.
-    assert!(!KeyBuilder::fulltext_posting(7, 3, 3, term, 99).starts_with(&field_prefix));
-    let all = KeyBuilder::fulltext_field_all_generations_prefix(7, 3);
-    assert!(KeyBuilder::fulltext_posting(7, 3, 3, term, 99).starts_with(&all));
-    assert!(field_prefix.starts_with(&all));
-
-    let doc = KeyBuilder::fulltext_doc(7, 3, 2, 99);
-    assert_eq!(doc[0], b'l');
-    assert_eq!(KeyBuilder::fulltext_object_id(&doc), Some(99));
-    assert!(doc.starts_with(&KeyBuilder::fulltext_doc_prefix(7, 3, 2)));
-    assert!(doc.starts_with(&KeyBuilder::fulltext_doc_all_generations_prefix(7, 3)));
-    assert!(!KeyBuilder::fulltext_doc(7, 3, 1, 99).starts_with(&KeyBuilder::fulltext_doc_prefix(7, 3, 2)));
-    assert_eq!(KeyBuilder::fulltext_object_id(b"short"), None);
-
-    // The encoded term (with its terminator) slices back out of a posting
-    // key; an unterminated prefix scan key is not a posting.
-    assert_eq!(KeyBuilder::fulltext_posting_term(&posting), Some(&term[..]));
-    assert_eq!(KeyBuilder::fulltext_posting_term(&longer), Some(&b"invoices\x00\x00"[..]));
-    let escaped = KeyBuilder::fulltext_posting(7, 3, 2, b"a\x00\x01b\x00\x00", 5);
-    assert_eq!(KeyBuilder::fulltext_posting_term(&escaped), Some(&b"a\x00\x01b\x00\x00"[..]));
-    assert_eq!(KeyBuilder::fulltext_posting_term(&KeyBuilder::fulltext_term_prefix(7, 3, 2, b"inv")), None);
-    assert_eq!(KeyBuilder::fulltext_posting_term(&KeyBuilder::fulltext_posting(7, 3, 2, b"x", 5)), None);
-    assert_eq!(KeyBuilder::fulltext_posting_term(&doc), None);
-    // The unterminated prefix `inv` covers every term starting with it.
-    let scan = KeyBuilder::fulltext_term_prefix(7, 3, 2, b"inv");
-    assert!(posting.starts_with(&scan) && longer.starts_with(&scan));
-    assert!(!KeyBuilder::fulltext_posting(7, 3, 2, b"in\x00\x00", 1).starts_with(&scan));
-
-    // Generation decodes from either key shape; marker ids round-trip.
-    assert_eq!(KeyBuilder::fulltext_generation(&posting), Some(2));
-    assert_eq!(KeyBuilder::fulltext_generation(&doc), Some(2));
-    assert_eq!(KeyBuilder::fulltext_generation(b"short"), None);
+fn fulltext_marker_key_round_trips() {
     let marker = KeyBuilder::catalog_fulltext_marker(7, 3);
     assert!(marker.starts_with(&KeyBuilder::catalog_fulltext_marker_prefix()));
     assert!(marker.starts_with(&KeyBuilder::catalog_prefix_all()));
     assert_eq!(KeyBuilder::catalog_fulltext_marker_ids(&marker), Some((7, 3)));
     assert_eq!(KeyBuilder::catalog_fulltext_marker_ids(&marker[..10]), None);
-
-    // Arena builders produce byte-identical keys.
-    let mut buf = Vec::new();
-    let (s, e) = KeyBuilder::fulltext_posting_into(&mut buf, 7, 3, 2, term, 99);
-    assert_eq!(&buf[s as usize..e as usize], &posting[..]);
-    let (s, e) = KeyBuilder::fulltext_doc_into(&mut buf, 7, 3, 2, 99);
-    assert_eq!(&buf[s as usize..e as usize], &doc[..]);
 }
 
 #[test]

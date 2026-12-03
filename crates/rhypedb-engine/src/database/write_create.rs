@@ -321,16 +321,16 @@ impl DatabaseCore {
         }
 
         // Secondary index entries — covering payload = serialized scalars,
-        // or empty past `cover_max_bytes` (the read then probes `o:`).
+        // or empty for `@indexed(cover: false)` and past `cover_max_bytes`
+        // (the read then probes `o:`).
         if let Some(idx_fields) = self.indexed_fields.get(type_name) {
-            let payload = self.index_cover_payload(&serialized);
             for ifd in idx_fields {
                 if let Some(value) = scalar_fields.get(&ifd.name)
                     && !matches!(value, Value::Null)
                     && let Some(key) =
                         build_field_index_key(type_id, ifd.field_id, ifd.kind, value, object_id)
                 {
-                    puts.push((key, payload.clone()));
+                    puts.push((key, self.index_cover_payload(ifd, &serialized)));
                 }
             }
         }
@@ -346,7 +346,7 @@ impl DatabaseCore {
             for ff in ft_fields {
                 if let Some(Value::String(text)) = scalar_fields.get(&ff.name) {
                     let doc = tokenize_for_index(ff, text);
-                    crate::fulltext::stage_doc_puts(type_id, ff, object_id, &doc, puts);
+                    crate::fulltext::stage_doc_puts(ff, object_id, &doc, puts);
                     ft_delta.add(type_id, ff.field_id, 1, doc.doc_len as i64);
                 }
             }

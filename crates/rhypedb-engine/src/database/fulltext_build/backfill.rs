@@ -96,13 +96,12 @@ pub(super) fn run_build(
                     };
                     // Already indexed (a live write got there first, or a prior
                     // pass of this chunk committed before a torn tail).
-                    let doc_key =
-                        KeyBuilder::fulltext_doc(type_id, field.field_id, field.generation, obj.id);
+                    let doc_key = field.keys.doc(obj.id);
                     if db.storage.get(&txn, &doc_key)?.is_some() {
                         return Ok(());
                     }
                     let doc = tokenize_for_index(field, text);
-                    crate::fulltext::stage_doc_puts(type_id, field, obj.id, &doc, puts);
+                    crate::fulltext::stage_doc_puts(field, obj.id, &doc, puts);
                     delta.add(type_id, field.field_id, 1, doc.doc_len as i64);
                     Ok(())
                 },
@@ -127,6 +126,7 @@ pub(super) fn run_build(
                 cursor: next_cursor,
                 positions: field.positions,
                 stale_generations: stale,
+                layout: field.keys.layout(),
                 analyzer: field.analyzer.definition().to_string(),
             };
             puts.push((marker_key.clone(), marker.encode()));

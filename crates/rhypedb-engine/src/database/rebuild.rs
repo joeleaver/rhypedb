@@ -302,6 +302,7 @@ impl Database {
                         name: field.name.clone(),
                         field_id,
                         kind,
+                        cover: field.indexed().is_some_and(|d| d.cover),
                     });
                 }
             }

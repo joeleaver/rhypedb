@@ -37,7 +37,7 @@ pub(super) fn scalar_indexed(name: &str, st: ScalarType) -> FieldDef {
     FieldDef {
         name: name.into(),
         field_type: FieldType::Scalar(st),
-        directives: vec![Directive::Indexed],
+        directives: vec![Directive::Indexed(Default::default())],
     }
 }
 pub(super) fn relation(name: &str, target: &str, is_many: bool) -> FieldDef {

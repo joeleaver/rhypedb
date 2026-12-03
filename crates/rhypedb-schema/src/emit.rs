@@ -99,7 +99,13 @@ fn emit_field_type(out: &mut String, ft: &FieldType) {
 fn emit_directive(out: &mut String, d: &Directive) {
     match d {
         Directive::Unique => out.push_str("@unique"),
-        Directive::Indexed => out.push_str("@indexed"),
+        Directive::Indexed(def) => {
+            if def.cover {
+                out.push_str("@indexed");
+            } else {
+                out.push_str("@indexed(cover: false)");
+            }
+        }
         Directive::OnDelete(policy) => {
             let name = match policy {
                 OnDeletePolicy::Remove => "remove",
@@ -272,6 +278,14 @@ mod tests {
         );
         assert_round_trips(r#"type T { t: String @fulltext(positions: false) }"#);
         assert_round_trips(r#"type T { t: String @unique @fulltext(analyzer: "simple") @indexed }"#);
+    }
+
+    #[test]
+    fn indexed_cover_round_trips() {
+        let s = assert_round_trips(r#"type T { a: Bool @indexed(cover: false)  b: Bool @indexed(cover: true) }"#);
+        let emitted = emit_schema(&s);
+        assert!(emitted.contains("a: Bool @indexed(cover: false)"), "{emitted}");
+        assert!(emitted.contains("b: Bool @indexed\n"), "{emitted}");
     }
 
     #[test]
