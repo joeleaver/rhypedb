@@ -52,6 +52,8 @@ mod inverse_link_tests;
 mod link_events_tests;
 #[cfg(test)]
 mod relation_write_events_tests;
+#[cfg(test)]
+mod txn_relation_event_tests;
 pub(crate) use versions::VersionCounters;
 pub use guard_view::GuardView;
 pub use guarded::ObjectGuard;
