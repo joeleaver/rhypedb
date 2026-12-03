@@ -31,7 +31,7 @@ use rhypedb_engine::EngineError;
 use rhypedb_engine::database::{Database, GuardView};
 use rhypedb_engine::object::{FieldMap, Object};
 
-use super::evaluate_predicate;
+use super::predicate::evaluate_predicate;
 use crate::ast::{Predicate, Source, Step};
 use crate::authz::WriteGate;
 use crate::error::QueryResult;
