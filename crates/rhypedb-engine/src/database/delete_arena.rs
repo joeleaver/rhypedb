@@ -96,25 +96,16 @@ impl TombstoneArena {
 
     pub(super) fn push_fulltext_posting(
         &mut self,
-        type_id: u64,
-        field_id: u64,
-        generation: u32,
+        keys: &rhypedb_storage::key::FulltextKeys,
         encoded_term: &[u8],
         object_id: u64,
     ) {
-        let r = KeyBuilder::fulltext_posting_into(
-            &mut self.buf,
-            type_id,
-            field_id,
-            generation,
-            encoded_term,
-            object_id,
-        );
+        let r = keys.posting_into(&mut self.buf, encoded_term, object_id);
         self.ranges.push(r);
     }
 
-    pub(super) fn push_fulltext_doc(&mut self, type_id: u64, field_id: u64, generation: u32, object_id: u64) {
-        let r = KeyBuilder::fulltext_doc_into(&mut self.buf, type_id, field_id, generation, object_id);
+    pub(super) fn push_fulltext_doc(&mut self, keys: &rhypedb_storage::key::FulltextKeys, object_id: u64) {
+        let r = keys.doc_into(&mut self.buf, object_id);
         self.ranges.push(r);
     }
 

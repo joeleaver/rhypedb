@@ -43,6 +43,9 @@ mod export;
 mod filter_scan;
 mod filter_scan_typed;
 mod fulltext_build;
+/// Test seam: pin the full-text key layout new index generations use.
+#[cfg(test)]
+pub(crate) use fulltext_build::test_layout as fulltext_test_layout;
 mod fulltext_index;
 mod guard_view;
 mod guarded;
@@ -110,6 +113,8 @@ mod consuming_tests;
 mod cover_refresh_tests;
 #[cfg(test)]
 mod cover_tests;
+#[cfg(test)]
+mod cover_opt_out_tests;
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
@@ -491,6 +496,8 @@ struct IndexedField {
     name: String,
     field_id: u64,
     kind: IndexedKind,
+    /// `@indexed(cover: …)`: whether entries carry a copy of the object.
+    cover: bool,
 }
 
 impl DatabaseCore {

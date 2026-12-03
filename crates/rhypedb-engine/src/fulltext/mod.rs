@@ -10,11 +10,13 @@
 //! * [`query`] — the `.matches` query mini-language (`+term`, `"phrase"`).
 //! * [`search`] — BM25 scoring over decoded postings.
 //!
-//! The inverted index itself lives in the LSM under the `f:` (postings) and
-//! `l:` (per-document token count) prefixes and is maintained synchronously
-//! inside each object's transaction by the create / update / delete paths in
-//! `database.rs` — exactly like `@unique` and `@indexed`. See
-//! `rhypedb_storage::key::KeyPrefix::Fulltext` for the key layout.
+//! The inverted index itself lives in the LSM as one posting row per
+//! (term, document) and one per-document row (its token count), maintained
+//! synchronously inside each object's transaction by the create / update /
+//! delete paths in `database.rs` — exactly like `@unique` and `@indexed`.
+//! Each field's build marker records the key layout of its current
+//! generation; [`FulltextField::keys`] builds and parses those keys (see
+//! `rhypedb_storage::key::fulltext` for both layouts).
 //!
 //! ## Corpus statistics live in memory, deliberately
 //!
@@ -110,6 +112,9 @@ pub struct FulltextField {
     pub field_id: u64,
     /// Index generation namespacing this build's keys.
     pub generation: u32,
+    /// Builds and parses this generation's posting and document keys, in the
+    /// layout its build marker records.
+    pub keys: rhypedb_storage::key::FulltextKeys,
     pub analyzer: Analyzer,
     /// Whether postings store positions (phrase queries need them).
     pub positions: bool,
@@ -218,7 +223,6 @@ pub fn decode_doc_len(bytes: &[u8]) -> Result<u32, posting::PostingError> {
 /// distinct term plus the `l:` doc row. Appends to `puts` (flushed by the
 /// caller's `put_batch`, committed with the object).
 pub fn stage_doc_puts(
-    type_id: u64,
     ff: &FulltextField,
     object_id: u64,
     doc: &IndexedDoc,
@@ -226,19 +230,10 @@ pub fn stage_doc_puts(
 ) {
     puts.reserve(doc.terms.len() + 1);
     for (term, positions) in &doc.terms {
-        let key = rhypedb_storage::key::KeyBuilder::fulltext_posting(
-            type_id,
-            ff.field_id,
-            ff.generation,
-            &encode_term(term),
-            object_id,
-        );
+        let key = ff.keys.posting(&encode_term(term), object_id);
         puts.push((key, posting::encode_posting(doc.doc_len, positions, ff.positions)));
     }
-    puts.push((
-        rhypedb_storage::key::KeyBuilder::fulltext_doc(type_id, ff.field_id, ff.generation, object_id),
-        encode_doc_len(doc.doc_len),
-    ));
+    puts.push((ff.keys.doc(object_id), encode_doc_len(doc.doc_len)));
 }
 
 /// Work limits for collecting a query's postings

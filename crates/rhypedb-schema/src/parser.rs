@@ -274,7 +274,24 @@ impl<'a> Parser<'a> {
         match name.as_str() {
             "unique" => Ok(Directive::Unique),
 
-            "indexed" => Ok(Directive::Indexed),
+            "indexed" => {
+                let mut def = IndexedDef::default();
+                self.skip_whitespace();
+                // Bare `@indexed` takes the default; `@indexed(cover: false)`
+                // sets it.
+                if self.peek() != Some('(') {
+                    return Ok(Directive::Indexed(def));
+                }
+                self.advance();
+                let key = self.parse_ident()?;
+                if key != "cover" {
+                    return Err(self.error(format!("unknown @indexed parameter: {key}")));
+                }
+                self.expect(':')?;
+                def.cover = self.parse_bool_value()?;
+                self.expect(')')?;
+                Ok(Directive::Indexed(def))
+            }
 
             "on_delete" => {
                 self.expect('(')?;
@@ -532,3 +549,5 @@ fn parse_scalar_type(name: &str) -> Option<ScalarType> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod indexed_tests;

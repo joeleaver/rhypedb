@@ -5,15 +5,23 @@
 //! recording the field's live index identity and build state:
 //!
 //! ```text
-//! [format u8 = 1][state u8][generation u32 BE][cursor u64 BE]
-//! [positions u8][stale_generations u8][analyzer_len u16 BE][analyzer utf-8]
+//! [format u8 = 2][state u8][generation u32 BE][cursor u64 BE]
+//! [positions u8][stale_generations u8][layout u8]
+//! [analyzer_len u16 BE][analyzer utf-8]
 //! ```
 //!
-//! * `generation` namespaces the field's `f:`/`l:` keys. It is bumped when
-//!   the analyzer or `positions` setting changes, so the live writers and the
-//!   rebuild write fresh keys while the previous generation's rows are
-//!   dropped in the background — no reader ever sees a mix of two token
-//!   streams.
+//! Format 1 (before GH #98) is the same without the `layout` byte, and is
+//! read as layout 1 ([`FulltextLayout::Fixed`]).
+//!
+//! * `generation` namespaces the field's posting and document keys. It is
+//!   bumped when the analyzer, the `positions` setting or the key `layout`
+//!   changes, so the live writers and the rebuild write fresh keys while the
+//!   previous generation's rows are dropped in the background — no reader
+//!   ever sees a mix of two token streams.
+//! * `layout` — the [`FulltextLayout`] of the current generation's keys. A
+//!   store whose marker records an older layout is rebuilt into
+//!   [`FulltextLayout::CURRENT`] at open, through the same generation bump
+//!   as an analyzer change (see `plan_fulltext_open`).
 //! * `state` — `Building` (the backfill has not covered every object yet;
 //!   `.matches` refuses with progress), `Built`, or `Dropping` (the directive
 //!   was removed / the field or type dropped; every row of every generation
@@ -30,6 +38,7 @@
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use bytes::Bytes;
+use rhypedb_storage::key::FulltextLayout;
 
 /// Build state of one field's index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +68,10 @@ impl BuildState {
     }
 }
 
-const MARKER_FORMAT: u8 = 1;
+/// Marker format written by this build (adds the `layout` byte).
+const MARKER_FORMAT: u8 = 2;
+/// The pre-GH #98 format: no `layout` byte, keys in [`FulltextLayout::Fixed`].
+const MARKER_FORMAT_V1: u8 = 1;
 
 /// The persisted build marker of one `@fulltext` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,18 +81,21 @@ pub struct BuildMarker {
     pub cursor: u64,
     pub positions: bool,
     pub stale_generations: bool,
+    /// Key layout of the current generation's rows.
+    pub layout: FulltextLayout,
     pub analyzer: String,
 }
 
 impl BuildMarker {
     pub fn encode(&self) -> Bytes {
-        let mut out = Vec::with_capacity(1 + 1 + 4 + 8 + 1 + 1 + 2 + self.analyzer.len());
+        let mut out = Vec::with_capacity(1 + 1 + 4 + 8 + 1 + 1 + 1 + 2 + self.analyzer.len());
         out.push(MARKER_FORMAT);
         out.push(self.state as u8);
         out.extend_from_slice(&self.generation.to_be_bytes());
         out.extend_from_slice(&self.cursor.to_be_bytes());
         out.push(self.positions as u8);
         out.push(self.stale_generations as u8);
+        out.push(self.layout.as_byte());
         out.extend_from_slice(&(self.analyzer.len() as u16).to_be_bytes());
         out.extend_from_slice(self.analyzer.as_bytes());
         Bytes::from(out)
@@ -90,7 +105,12 @@ impl BuildMarker {
     /// "absent": a fresh build, which is always safe — the rows are
     /// re-derivable and the backfill skips already-indexed objects).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 18 || bytes[0] != MARKER_FORMAT {
+        let header = match *bytes.first()? {
+            MARKER_FORMAT_V1 => 18,
+            MARKER_FORMAT => 19,
+            _ => return None,
+        };
+        if bytes.len() < header {
             return None;
         }
         let state = BuildState::from_byte(bytes[1])?;
@@ -106,26 +126,34 @@ impl BuildMarker {
             1 => true,
             _ => return None,
         };
-        let len = u16::from_be_bytes(bytes[16..18].try_into().ok()?) as usize;
-        if bytes.len() != 18 + len {
+        let layout = if header == 18 {
+            FulltextLayout::Fixed
+        } else {
+            FulltextLayout::from_byte(bytes[16])?
+        };
+        let len = u16::from_be_bytes(bytes[header - 2..header].try_into().ok()?) as usize;
+        if bytes.len() != header + len {
             return None;
         }
-        let analyzer = std::str::from_utf8(&bytes[18..]).ok()?.to_string();
+        let analyzer = std::str::from_utf8(&bytes[header..]).ok()?.to_string();
         Some(Self {
             state,
             generation,
             cursor,
             positions,
             stale_generations,
+            layout,
             analyzer,
         })
     }
 
-    /// Whether this marker describes the same index identity as the schema's
-    /// directive (same analyzer DEFINITION — `Analyzer::definition`, which
-    /// changes when an analyzer's behaviour does — and positions setting).
-    pub fn matches_config(&self, analyzer: &str, positions: bool) -> bool {
-        self.analyzer == analyzer && self.positions == positions
+    /// Whether this marker describes the index the schema's directive asks
+    /// for: the same analyzer DEFINITION (`Analyzer::definition`, which
+    /// changes when an analyzer's behaviour does), the same positions
+    /// setting, and keys in `layout` (the layout this build writes,
+    /// [`FulltextLayout::CURRENT`]).
+    pub fn matches_config(&self, analyzer: &str, positions: bool, layout: FulltextLayout) -> bool {
+        self.analyzer == analyzer && self.positions == positions && self.layout == layout
     }
 }
 
@@ -202,13 +230,15 @@ mod tests {
             cursor: 123_456,
             positions: false,
             stale_generations: true,
+            layout: FulltextLayout::CURRENT,
             analyzer: "simple".into(),
         };
         let enc = m.encode();
         assert_eq!(BuildMarker::decode(&enc), Some(m.clone()));
-        assert!(m.matches_config("simple", false));
-        assert!(!m.matches_config("simple", true));
-        assert!(!m.matches_config("english", false));
+        let current = FulltextLayout::CURRENT;
+        assert!(m.matches_config("simple", false, current));
+        assert!(!m.matches_config("simple", true, current));
+        assert!(!m.matches_config("english", false, current));
         // Every state.
         for st in [BuildState::Building, BuildState::Built, BuildState::Dropping] {
             let m2 = BuildMarker { state: st, ..m.clone() };
@@ -226,6 +256,47 @@ mod tests {
         let mut trailing = enc.to_vec();
         trailing.push(0);
         assert_eq!(BuildMarker::decode(&trailing), None);
+        let mut bad_layout = enc.to_vec();
+        bad_layout[16] = 9;
+        assert_eq!(BuildMarker::decode(&bad_layout), None);
+        // A marker of any other layout is a different identity.
+        let fixed = BuildMarker { layout: FulltextLayout::Fixed, ..m.clone() };
+        assert_eq!(BuildMarker::decode(&fixed.encode()), Some(fixed.clone()));
+        assert!(!fixed.matches_config("simple", false, current));
+        assert!(fixed.matches_config("simple", false, FulltextLayout::Fixed));
+    }
+
+    /// A marker written before GH #98 (format 1, no layout byte) still
+    /// decodes, as an index in the fixed layout — which no longer matches the
+    /// configuration, so the next open rebuilds it in the compact layout.
+    #[test]
+    fn format_1_markers_decode_as_the_fixed_layout() {
+        let mut v1 = vec![1u8, BuildState::Built as u8];
+        v1.extend_from_slice(&3u32.to_be_bytes());
+        v1.extend_from_slice(&u64::MAX.to_be_bytes());
+        v1.push(1); // positions
+        v1.push(0); // stale_generations
+        v1.extend_from_slice(&9u16.to_be_bytes());
+        v1.extend_from_slice(b"english/2");
+        let m = BuildMarker::decode(&v1).expect("format 1 decodes");
+        assert_eq!(
+            m,
+            BuildMarker {
+                state: BuildState::Built,
+                generation: 3,
+                cursor: u64::MAX,
+                positions: true,
+                stale_generations: false,
+                layout: FulltextLayout::Fixed,
+                analyzer: "english/2".into(),
+            }
+        );
+        assert!(!m.matches_config("english/2", true, FulltextLayout::CURRENT));
+        // Re-encoding writes the current format, and that round-trips.
+        assert_eq!(m.encode()[0], MARKER_FORMAT);
+        assert_eq!(BuildMarker::decode(&m.encode()), Some(m));
+        // Truncated format-1 markers are still rejected.
+        assert_eq!(BuildMarker::decode(&v1[..17]), None);
     }
 
     #[test]

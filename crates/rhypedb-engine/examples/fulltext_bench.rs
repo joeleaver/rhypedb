@@ -6,21 +6,25 @@
 //! ingests them through the normal write path (the index is maintained in
 //! each object's transaction), then measures `Database::fulltext_search`
 //! latency for: a rare term, a mid-frequency term, the most common term,
-//! a two-term OR, a required-term pair, and a phrase. Also reports index row
-//! counts and the ingest rate.
+//! a two-term OR, a required-term pair, a prefix, and a phrase. Also reports
+//! the ingest rate, the index's row counts and key bytes, and the store's
+//! size on disk after a flush.
 //!
-//! Run with: `cargo run --release -p rhypedb-engine --example fulltext_bench [-- N]`
-//! (release matters — debug tokenization/decoding is ~10× slower).
+//! Run with:
+//! `cargo run --release -p rhypedb-engine --example fulltext_bench [-- N [WORDS]]`
+//! (release matters — debug tokenization/decoding is ~10× slower). `WORDS`
+//! (default 12) sets the words per document: ~150 is the shape of mail
+//! bodies, where the posting keys dominate the store (GH #98).
 
 use std::time::{Duration, Instant};
 
 use rhypedb_engine::database::{Database, OpenOptions};
 use rhypedb_engine::object::{FieldMap, Value};
 use rhypedb_schema::parser::parse_schema;
-use rhypedb_storage::key::KeyBuilder;
+use rhypedb_storage::key::FulltextLayout;
 
 const VOCAB: usize = 20_000;
-const WORDS_PER_DOC: usize = 12;
+const DEFAULT_WORDS_PER_DOC: usize = 12;
 const QUERY_ITERS: usize = 200;
 
 /// splitmix64
@@ -94,12 +98,49 @@ fn bench_query(db: &Database, label: &str, q: &str, k: usize) -> Duration {
     p50
 }
 
+/// `(rows, key bytes, value bytes)` under `prefix`, counted in bounded
+/// chunks (a mail-sized index has millions of rows).
+fn rows_and_bytes(db: &Database, prefix: &[u8]) -> (usize, usize, usize) {
+    let snap = db.storage().read_snapshot();
+    let (mut rows, mut keys, mut values) = (0, 0, 0);
+    let mut start = prefix.to_vec();
+    loop {
+        let chunk = db.storage().scan_chunk_raw(snap, prefix, &start, 65_536).unwrap();
+        rows += chunk.live.len();
+        keys += chunk.live.iter().map(|(k, _)| k.len()).sum::<usize>();
+        values += chunk.live.iter().map(|(_, v)| v.len()).sum::<usize>();
+        match chunk.high_water {
+            Some(hw) if chunk.more => {
+                start = hw.to_vec();
+                start.push(0);
+            }
+            _ => return (rows, keys, values),
+        }
+    }
+}
+
+/// Total size of the files under `path`.
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let meta = e.metadata().unwrap();
+            if meta.is_dir() { dir_bytes(&e.path()) } else { meta.len() }
+        })
+        .sum()
+}
+
 fn main() {
     let n: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(100_000);
-    println!("== rhypedb full-text benchmark: {n} docs × ~{WORDS_PER_DOC} words, vocab {VOCAB} (Zipf) ==");
+    let words_per_doc: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_WORDS_PER_DOC);
+    println!("== rhypedb full-text benchmark: {n} docs × ~{words_per_doc} words, vocab {VOCAB} (Zipf) ==");
 
     let dir = tempfile::tempdir().unwrap();
     let schema = parse_schema("type Doc { body: String @fulltext  n: u32 }").unwrap();
@@ -118,7 +159,7 @@ fn main() {
     let mut rng = Rng(0x5EED_F00D);
     let mut docs: Vec<String> = Vec::with_capacity(n);
     for _ in 0..n {
-        let words: Vec<String> = (0..WORDS_PER_DOC).map(|_| word(zipf.sample(rng.f64()))).collect();
+        let words: Vec<String> = (0..words_per_doc).map(|_| word(zipf.sample(rng.f64()))).collect();
         docs.push(words.join(" "));
     }
     // Plant one phrase + one rare word for the phrase / rare-term queries.
@@ -148,19 +189,22 @@ fn main() {
     );
     let type_id = db.type_ids()["Doc"];
     let field_id = db.field_ids()["Doc.body"];
-    let snap = db.storage().read_snapshot();
-    let postings = db
-        .storage()
-        .count_prefix_at(snap, &KeyBuilder::fulltext_field_prefix(type_id, field_id, 0))
-        .unwrap();
+    let [postings_prefix, docs_prefix] = FulltextLayout::CURRENT.all_generations_prefixes(type_id, field_id);
+    let (postings, posting_key_bytes, posting_value_bytes) = rows_and_bytes(&db, &postings_prefix);
+    let (docs, doc_key_bytes, _) = rows_and_bytes(&db, &docs_prefix);
     let stats = db.fulltext_field("Doc", "body").unwrap().stats.snapshot();
     println!(
-        "index: {postings} posting rows, {} docs, avg {:.2} tokens/doc",
-        stats.doc_count,
+        "index ({:?} layout): {postings} posting rows ({:.1} B key, {:.1} B value avg), \
+         {docs} document rows ({:.1} B key avg), avg {:.2} tokens/doc",
+        FulltextLayout::CURRENT,
+        posting_key_bytes as f64 / postings.max(1) as f64,
+        posting_value_bytes as f64 / postings.max(1) as f64,
+        doc_key_bytes as f64 / docs.max(1) as f64,
         stats.total_tokens as f64 / stats.doc_count.max(1) as f64
     );
     // Flush so the queries read a realistic SST-resident index (not just memtable).
     db.storage().flush().unwrap();
+    println!("store on disk after flush: {:.1} MB", dir_bytes(dir.path()) as f64 / 1e6);
 
     // ---- Queries ----
     println!("queries (k=20, {QUERY_ITERS} iterations each, after flush):");
@@ -170,6 +214,7 @@ fn main() {
     let common = bench_query(&db, "most common term (rank 0)", &word(0), 20);
     bench_query(&db, "two-term OR", &format!("{} {}", word(199), word(3000)), 20);
     bench_query(&db, "two required terms", &format!("+{} +{}", word(5), word(40)), 20);
+    bench_query(&db, "prefix", "w1999*", 20);
     bench_query(&db, "phrase", "\"distributed consensus\"", 20);
     bench_query(&db, "phrase (3 words)", "\"distributed consensus protocol\"", 20);
 

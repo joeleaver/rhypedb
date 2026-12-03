@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use rhypedb_storage::key::KeyBuilder;
+use rhypedb_storage::key::{FulltextLayout, KeyBuilder};
 
 use crate::database::DatabaseCore;
 use crate::error::EngineResult;
 
-use super::{FULLTEXT_DROP_CHUNK, FulltextBuilder, FulltextTask, commit_writes, read_marker};
+use super::{FULLTEXT_DROP_CHUNK, FulltextBuilder, FulltextTask, KeptGeneration, commit_writes, read_marker};
 use super::backfill::run_build;
 
 /// Thread body: run every task in order; stop between chunks when asked.
@@ -60,19 +60,22 @@ pub(super) fn fulltext_builder_main(weak: std::sync::Weak<DatabaseCore>, builder
     }
 }
 
-/// Sweep index rows of `(type_id, field_id)` whose generation is not `keep`
-/// (all of them when `None`), then clear the stale flag / delete the marker.
+/// Sweep index rows of `(type_id, field_id)`, in every key layout, that are
+/// not of the generation `keep` (all of them when `None`), then clear the
+/// stale flag / delete the marker.
 fn run_drop(
     weak: &std::sync::Weak<DatabaseCore>,
     builder: &FulltextBuilder,
     type_id: u64,
     field_id: u64,
-    keep: Option<u32>,
+    keep: Option<KeptGeneration>,
 ) -> EngineResult<bool> {
-    for prefix in [
-        KeyBuilder::fulltext_field_all_generations_prefix(type_id, field_id),
-        KeyBuilder::fulltext_doc_all_generations_prefix(type_id, field_id),
-    ] {
+    let families = FulltextLayout::ALL
+        .into_iter()
+        .flat_map(|layout| layout.all_generations_prefixes(type_id, field_id).map(|p| (layout, p)));
+    for (layout, prefix) in families {
+        // Rows of the kept generation, if it is in this layout.
+        let kept = keep.and_then(|(l, g)| (l == layout).then_some(g));
         let mut start = prefix.clone();
         loop {
             if builder.stop.load(Ordering::Acquire) {
@@ -91,7 +94,7 @@ fn run_drop(
             let deletes: Vec<Bytes> = chunk
                 .live
                 .iter()
-                .filter(|(k, _)| keep.is_none_or(|g| KeyBuilder::fulltext_generation(k) != Some(g)))
+                .filter(|(k, _)| kept.is_none_or(|g| layout.generation(k) != Some(g)))
                 .map(|(k, _)| k.clone())
                 .collect();
             if !deletes.is_empty() {

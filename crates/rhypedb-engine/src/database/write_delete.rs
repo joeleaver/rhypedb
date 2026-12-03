@@ -374,29 +374,18 @@ impl DatabaseCore {
                             // posting tombstones and the stats delta, though, are
                             // gated on the row's presence (the witness that the
                             // object was indexed and counted).
-                            let doc_key = KeyBuilder::fulltext_doc(
-                                type_id,
-                                ff.field_id,
-                                ff.generation,
-                                object_id,
-                            );
+                            let doc_key = ff.keys.doc(object_id);
                             let was_indexed = self.storage.get(txn, &doc_key)?.is_some();
                             if !was_indexed {
-                                arena.push_fulltext_doc(type_id, ff.field_id, ff.generation, object_id);
+                                arena.push_fulltext_doc(&ff.keys, object_id);
                                 continue;
                             }
                             let doc = tokenize_for_index(ff, text);
                             arena.reserve(doc.terms.len() + 1);
                             for (term, _) in &doc.terms {
-                                arena.push_fulltext_posting(
-                                    type_id,
-                                    ff.field_id,
-                                    ff.generation,
-                                    &encode_term(term),
-                                    object_id,
-                                );
+                                arena.push_fulltext_posting(&ff.keys, &encode_term(term), object_id);
                             }
-                            arena.push_fulltext_doc(type_id, ff.field_id, ff.generation, object_id);
+                            arena.push_fulltext_doc(&ff.keys, object_id);
                             ft_delta.add(type_id, ff.field_id, -1, -(doc.doc_len as i64));
                         }
                     }

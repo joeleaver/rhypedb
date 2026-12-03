@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::{
@@ -71,12 +70,11 @@ impl DatabaseCore {
         if ffs.is_empty() {
             return Ok(0);
         }
-        let type_id = self.resolve_type_id(type_name)?;
         let snapshot = self.storage.read_snapshot();
         let mut total = 0u64;
         for &id in ids {
             for ff in &ffs {
-                let key = KeyBuilder::fulltext_doc(type_id, ff.field_id, ff.generation, id);
+                let key = ff.keys.doc(id);
                 if let Some(v) = self.storage.get_at(snapshot, &key)? {
                     total = total.saturating_add(crate::fulltext::decode_doc_len(&v).unwrap_or(0) as u64);
                 }
@@ -119,7 +117,7 @@ impl DatabaseCore {
         ft_delta: &mut StatsDelta,
     ) -> EngineResult<()> {
         use std::collections::BTreeMap;
-        let doc_key = KeyBuilder::fulltext_doc(type_id, ff.field_id, ff.generation, object_id);
+        let doc_key = ff.keys.doc(object_id);
         // The old value is only "indexed" if its `l:` row exists. An object
         // written before `@fulltext` was added (not yet backfilled) has a
         // value but no rows: diffing against its text would skip the terms it
@@ -148,13 +146,7 @@ impl DatabaseCore {
             if !new_terms.contains_key(term) {
                 self.storage.delete(
                     txn,
-                    &KeyBuilder::fulltext_posting(
-                        type_id,
-                        ff.field_id,
-                        ff.generation,
-                        &encode_term(term),
-                        object_id,
-                    ),
+                    &ff.keys.posting(&encode_term(term), object_id),
                 )?;
             }
         }
@@ -167,13 +159,7 @@ impl DatabaseCore {
                 }
                 self.storage.put(
                     txn,
-                    &KeyBuilder::fulltext_posting(
-                        type_id,
-                        ff.field_id,
-                        ff.generation,
-                        &encode_term(term),
-                        object_id,
-                    ),
+                    &ff.keys.posting(&encode_term(term), object_id),
                     crate::fulltext::posting::encode_posting(
                         new_doc.doc_len,
                         positions,
@@ -266,7 +252,8 @@ impl DatabaseCore {
         limits: crate::fulltext::FulltextLimits,
     ) -> EngineResult<crate::fulltext::FulltextCandidates> {
         self.check_not_migrated()?;
-        let type_id = self.resolve_type_id(type_name)?;
+        // Resolves first so an unknown type reports TypeNotFound.
+        self.resolve_type_id(type_name)?;
         let Some(ff) = self.fulltext_field(type_name, field_name) else {
             // Distinguish "no such field" from "field without the directive".
             let type_def = self
@@ -338,12 +325,7 @@ impl DatabaseCore {
                 // with the prefix (the escaping is prefix-preserving, see
                 // `encode_term_prefix`), grouped by term. Prefixes never take
                 // part in a phrase, so header-only decode.
-                let range = KeyBuilder::fulltext_term_prefix(
-                    type_id,
-                    ff.field_id,
-                    ff.generation,
-                    &crate::fulltext::encode_term_prefix(prefix),
-                );
+                let range = ff.keys.term_prefix(&crate::fulltext::encode_term_prefix(prefix));
                 let mut per_term: Vec<crate::fulltext::search::PostingList> = Vec::new();
                 let mut current_term: Option<Bytes> = None;
                 self.scan_fulltext_postings(
@@ -354,7 +336,7 @@ impl DatabaseCore {
                     type_name,
                     field_name,
                     |key_bytes, value, _scanned| {
-                        let term = KeyBuilder::fulltext_posting_term(&key_bytes)
+                        let term = ff.keys.posting_term(&key_bytes)
                             .ok_or_else(|| corrupt(format!("posting key without a terminated term ({} bytes)", key_bytes.len())))?;
                         if current_term.as_deref() != Some(term) {
                             // Undeferred, the cap is enforced here so a short
@@ -374,7 +356,7 @@ impl DatabaseCore {
                             per_term.push(Vec::new());
                             current_term = Some(key_bytes.slice_ref(term));
                         }
-                        let object_id = KeyBuilder::fulltext_object_id(&key_bytes)
+                        let object_id = ff.keys.posting_object_id(&key_bytes)
                             .ok_or_else(|| corrupt(format!("posting key too short ({} bytes)", key_bytes.len())))?;
                         let (doc_len, tf) = crate::fulltext::posting::decode_posting_header(&value)
                             .map_err(|e| corrupt(format!("posting for prefix {prefix:?}*, object {object_id}: {e}")))?;
@@ -387,12 +369,7 @@ impl DatabaseCore {
                 )?;
                 prefix_terms.insert(key.to_string(), per_term);
             } else {
-                let prefix = KeyBuilder::fulltext_term_prefix(
-                    type_id,
-                    ff.field_id,
-                    ff.generation,
-                    &encode_term(key),
-                );
+                let prefix = ff.keys.term_prefix(&encode_term(key));
                 let with_positions = phrase_terms.contains(key);
                 let mut list = Vec::new();
                 // Positions decoded for a phrase word are charged as rows too, BEFORE they
@@ -405,7 +382,7 @@ impl DatabaseCore {
                     type_name,
                     field_name,
                     |key_bytes, value, scanned| {
-                        let object_id = KeyBuilder::fulltext_object_id(&key_bytes)
+                        let object_id = ff.keys.posting_object_id(&key_bytes)
                             .ok_or_else(|| corrupt(format!("posting key too short ({} bytes)", key_bytes.len())))?;
                         let posting = if with_positions {
                             let (_, tf) = crate::fulltext::posting::decode_posting_header(&value)

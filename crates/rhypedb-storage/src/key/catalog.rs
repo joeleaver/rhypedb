@@ -364,16 +364,6 @@ impl KeyBuilder {
         Some((u64::from_be_bytes(t), u64::from_be_bytes(f)))
     }
 
-    /// The index generation carried by a `fulltext_posting` / `fulltext_doc`
-    /// key (bytes 20..24 of the common head).
-    pub fn fulltext_generation(key: &[u8]) -> Option<u32> {
-        if key.len() < FULLTEXT_PREFIX_LEN {
-            return None;
-        }
-        let g: [u8; 4] = key[20..24].try_into().ok()?;
-        Some(u32::from_be_bytes(g))
-    }
-
     /// Quarantine sidecar row: `c:Q:<u64 BE plan_id><u64 BE object_id>`
     /// (shadow-field card 4/5). Records a row whose converter failed under the
     /// Quarantine policy so the operator can triage + retry. Like `c:P:`/`c:S:`,

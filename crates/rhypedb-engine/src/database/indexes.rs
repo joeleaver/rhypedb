@@ -14,7 +14,7 @@ use super::index_encoding::{
     encode_bool_for_index, encode_bytes_for_index, encode_float_for_index, encode_int_for_zone,
     encode_str_for_index, value_to_index_bytes,
 };
-use super::{DatabaseCore, IndexedKind};
+use super::{DatabaseCore, IndexedField, IndexedKind};
 
 impl DatabaseCore {
     /// True if `type_name.field_name` has a secondary (`@indexed`) index — i.e.
@@ -159,10 +159,10 @@ impl DatabaseCore {
     ///   * `Integer` → fixed-width `i:<type>:<field>:<8-byte encoded>:<id>`.
     ///   * `String`  → variable-length `i:<type>:<field>:<escaped>\x00\x00<id>`.
     ///
-    /// The `covering` bytes get stored as the entry value — when non-empty,
-    /// this is the source object's serialized FieldMap, which lets
-    /// `filter_scan_via_index` reconstruct Objects without an extra `get_many`
-    /// probe per match. Pass `Bytes::new()` for legacy / non-covering mode.
+    /// `covering` is the source object's serialized FieldMap; the entry
+    /// stores it (see [`index_cover_payload`](Self::index_cover_payload)) so
+    /// `filter_scan_via_index` can reconstruct Objects without an extra
+    /// `get_many` probe per match.
     ///
     /// Caller must hold a write txn. Silently no-ops on value-kind mismatches
     /// (e.g. null, or wrong scalar type) — there's nothing to index.
@@ -171,14 +171,13 @@ impl DatabaseCore {
         &self,
         txn: &mut rhypedb_storage::mvcc::Transaction,
         type_id: u64,
-        field_id: u64,
-        kind: IndexedKind,
+        field: &IndexedField,
         value: &Value,
         object_id: u64,
-        covering: Bytes,
+        covering: &Bytes,
     ) -> EngineResult<()> {
-        if let Some(key) = build_field_index_key(type_id, field_id, kind, value, object_id) {
-            self.storage.put(txn, &key, self.index_cover_payload(&covering))?;
+        if let Some(key) = build_field_index_key(type_id, field.field_id, field.kind, value, object_id) {
+            self.storage.put(txn, &key, self.index_cover_payload(field, covering))?;
         }
         Ok(())
     }
@@ -232,14 +231,15 @@ impl DatabaseCore {
         Ok(out)
     }
 
-    /// The value stored in an `i:` entry for an object serialized as
+    /// The value stored in `field`'s `i:` entry for an object serialized as
     /// `serialized`: the object itself (a covering index — the read builds
-    /// the row straight from the entry), or nothing once the object is larger
-    /// than [`OpenOptions::cover_max_bytes`](super::OpenOptions::cover_max_bytes). An empty value is the
+    /// the row straight from the entry), or nothing when the field is
+    /// `@indexed(cover: false)` or the object is larger than
+    /// [`OpenOptions::cover_max_bytes`](super::OpenOptions::cover_max_bytes). An empty value is the
     /// long-standing "not covering" form every index reader already handles
-    /// by fetching the row from `o:` (GH #26).
-    pub(super) fn index_cover_payload(&self, serialized: &Bytes) -> Bytes {
-        if serialized.len() > self.opts.cover_max_bytes {
+    /// by fetching the row from `o:` (GH #26, GH #98).
+    pub(super) fn index_cover_payload(&self, field: &IndexedField, serialized: &Bytes) -> Bytes {
+        if !field.cover || serialized.len() > self.opts.cover_max_bytes {
             Bytes::new()
         } else {
             serialized.clone()
