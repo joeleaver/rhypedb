@@ -343,3 +343,31 @@ fn results_the_read_rule_hides_carry_the_id_only() {
     assert_eq!(id, updated);
     assert_eq!(field(&db, "Message", *id, "ownerUid"), Some(Value::String("bob".into())));
 }
+
+/// Every write naming a missing object aborts the transaction with
+/// `ObjectNotFound`, with rules on or off: an unlink too, though a single
+/// unlink statement of a missing source is a no-op.
+#[test]
+fn a_missing_object_aborts_with_or_without_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let plain = ExecContext::new(&db, None);
+    let ann = ruled(&db, "ann");
+    let label = created_id(&run(&plain, r#"transaction { Label.create({ name: "l" }) }"#).unwrap().results[0]);
+    for write in [
+        "Message.get(424242).update({ step: 1 })".to_string(),
+        "Message.get(424242).delete()".to_string(),
+        format!("Message.get(424242).link(Label.get({label}))"),
+        format!("Message.get(424242).unlink(Label.get({label}))"),
+    ] {
+        let text = format!(r#"transaction {{ Label.create({{ name: "new" }}); {write} }}"#);
+        for (mode, ctx) in [("rules off", &plain), ("rules on", &ann)] {
+            let err = run(ctx, &text).unwrap_err();
+            assert!(
+                matches!(err, QueryError::Engine(EngineError::ObjectNotFound { object_id: 424242, .. })),
+                "{write} ({mode}): {err}"
+            );
+        }
+    }
+    assert_eq!(ids(&db, "Label"), vec![label], "nothing applied");
+}

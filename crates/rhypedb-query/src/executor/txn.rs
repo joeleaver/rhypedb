@@ -136,9 +136,14 @@ struct Plan<'t> {
 }
 
 impl Plan<'_> {
-    /// Whether the engine call takes a guard.
+    /// Whether the engine call takes a guard. An unlink always does: the engine's
+    /// unguarded unlink is a no-op on a missing source, and a guard (which a missing
+    /// object never passes) makes it fail as every other operation on a missing object
+    /// does, whether or not a rules program adds its own guard.
     fn guarded(&self) -> bool {
-        self.rule_op.is_some() || !self.predicates.is_empty()
+        self.rule_op.is_some()
+            || !self.predicates.is_empty()
+            || matches!(self.op, TxnOp::Unlink { .. })
     }
 }
 
