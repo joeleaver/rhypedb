@@ -119,7 +119,7 @@ fn index_plan<'q>(
             _ => return Ok(None),
         }
     }
-    let Some(type_def) = ctx.db.schema().get_type(type_name).cloned() else {
+    let Some(type_def) = ctx.db.schema().get_type(type_name) else {
         return Ok(None);
     };
     if type_def.indexes.is_empty() {

@@ -139,7 +139,8 @@ pub(crate) fn classify_engine(e: &EngineError) -> ErrorClass {
         | E::MigrationCancelledCannotCutover { .. }
         | E::MigrationCannotCancelInCutover { .. }
         | E::MigrationCannotCancelSettled { .. }
-        | E::ReloadBlockedByActiveMigration { .. } => ErrorClass::Conflict,
+        | E::ReloadBlockedByActiveMigration { .. }
+        | E::OrderedIndexOverMigratingField { .. } => ErrorClass::Conflict,
 
         E::ModelUnavailable(_) | E::FulltextIndexBuilding { .. } => ErrorClass::Unavailable,
 

@@ -149,3 +149,32 @@ fn a_field_named_by_an_index_cannot_change_type() {
         .unwrap_err();
     assert!(err.to_string().contains("@index"), "{err}");
 }
+
+/// A schema that adds an index over a field a type-change plan is still
+/// rewriting is refused at open: the plan would leave the index stale. An
+/// index over the type's other fields is fine.
+#[test]
+fn an_index_over_a_migrating_field_is_refused_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = open_at(PLAIN, dir.path());
+        populate(&db);
+        // A plan persisted Running and not driven, as after a crash.
+        crate::database::test_support::persist_running_plan(&db, "Msg", "at");
+    }
+    let over_at = r#"type Msg @index(place, at desc) { place: String at: f64 score: f64 n: u32 body: Json }"#;
+    let Err(err) = Database::open(parse_schema(over_at).unwrap(), dir.path()) else {
+        panic!("an index over a migrating field must be refused at open");
+    };
+    assert!(
+        matches!(&err, crate::error::EngineError::OrderedIndexOverMigratingField { qualified, .. } if qualified == "Msg.at"),
+        "{err}"
+    );
+
+    let over_n = r#"type Msg @index(place, n) { place: String at: f64 score: f64 n: u32 body: Json }"#;
+    let db = Database::open(parse_schema(over_n).unwrap(), dir.path()).unwrap();
+    let eq = eq_a();
+    let request =
+        OrderedPageRequest { eq: &eq, order_field: "n", descending: false, after: None, limit: 1_000 };
+    assert_eq!(db.ordered_page("Msg", &request).unwrap().objects.len(), 100);
+}

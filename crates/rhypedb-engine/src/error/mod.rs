@@ -161,6 +161,16 @@ pub enum EngineError {
     #[error("cannot order by '{type_name}.{field}': only scalar fields other than Json have an order")]
     NotOrderable { type_name: String, field: String },
 
+    /// The schema declares an ordered index over a field that an unsettled
+    /// type-change migration is rewriting. The migration rewrites objects but
+    /// not index entries, so the index would go stale. Open with the index
+    /// left out until the migration settles, then add it.
+    #[error(
+        "'{qualified}' is in an @index but type-change migration {plan_id} on it has not settled; \
+         add the index after the migration completes or is cancelled"
+    )]
+    OrderedIndexOverMigratingField { qualified: String, plan_id: u64 },
+
     /// An ordered index disagrees with the objects it indexes: on-disk
     /// corruption, or a bug.
     #[error("ordered index corrupt for '{type_name}': {detail}")]

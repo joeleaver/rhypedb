@@ -54,6 +54,7 @@ impl DatabaseCore {
     pub(crate) fn reconcile_ordered_indexes(&self) -> EngineResult<ReconcileReport> {
         let mut report = ReconcileReport::default();
         let snapshot = self.storage.read_snapshot();
+        self.refuse_indexes_over_migrating_fields(snapshot)?;
         let mut states: HashMap<(u64, u64), u8> = HashMap::new();
         for (key, value) in self
             .storage
@@ -107,6 +108,32 @@ impl DatabaseCore {
             report.built += pending.len();
         }
         Ok(report)
+    }
+
+    /// Refuse a declared index over a field an unsettled type-change plan is
+    /// rewriting. Creating such a plan is refused while the index exists
+    /// (`validate_field_type_change`), but a schema can add the index while a
+    /// plan is in flight. The plan's chunks and cutover rewrite objects
+    /// without touching index entries, and the field's value changes kind,
+    /// which changes its component. Indexes over the type's other fields are
+    /// unaffected: their components don't change.
+    fn refuse_indexes_over_migrating_fields(&self, snapshot: u64) -> EngineResult<()> {
+        if self.ordered_indexes.is_empty() {
+            return Ok(());
+        }
+        for plan in crate::catalog::scan_migration_plans(&self.storage, snapshot)? {
+            if !plan.status.quiesces() {
+                continue;
+            }
+            let Some(list) = self.ordered_indexes.get(&plan.type_name) else { continue };
+            if list.iter().any(|index| index.def.fields().any(|f| f == plan.field_name)) {
+                return Err(EngineError::OrderedIndexOverMigratingField {
+                    qualified: format!("{}.{}", plan.type_name, plan.field_name),
+                    plan_id: plan.plan_id,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Delete every entry of one index. Returns how many it deleted.

@@ -156,9 +156,6 @@ impl DatabaseCore {
                 encode::component(value)
             })
             .collect();
-        if request.limit == 0 {
-            return Ok(OrderedPage { objects: Vec::new(), next_cursor: None, entries_read: 0 });
-        }
         let group = index.group_prefix(type_id, &eq_components);
         let mut start = group.to_vec();
         if let Some(after) = request.after {
