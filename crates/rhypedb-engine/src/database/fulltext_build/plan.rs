@@ -255,10 +255,10 @@ fn next_generation(
     let layout = build_layout();
     let mut highest = prior;
     let all = layout.all_generations_prefixes(type_id, field_id);
-    for family in 0..all.len() {
-        let mut start = all[family].clone();
+    for (family, family_prefix) in all.iter().enumerate() {
+        let mut start = family_prefix.clone();
         loop {
-            let probe = storage.scan_chunk_raw(snapshot, &all[family], &start, 1)?;
+            let probe = storage.scan_chunk_raw(snapshot, family_prefix, &start, 1)?;
             let Some(key) = probe.high_water else {
                 break;
             };

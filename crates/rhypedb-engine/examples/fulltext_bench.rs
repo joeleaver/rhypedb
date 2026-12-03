@@ -119,6 +119,17 @@ fn rows_and_bytes(db: &Database, prefix: &[u8]) -> (usize, usize, usize) {
     }
 }
 
+/// Number of files under `path`.
+fn file_count(path: &std::path::Path) -> usize {
+    std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            if e.metadata().unwrap().is_dir() { file_count(&e.path()) } else { 1 }
+        })
+        .sum()
+}
+
 /// Total size of the files under `path`.
 fn dir_bytes(path: &std::path::Path) -> u64 {
     std::fs::read_dir(path)
@@ -202,9 +213,17 @@ fn main() {
         doc_key_bytes as f64 / docs.max(1) as f64,
         stats.total_tokens as f64 / stats.doc_count.max(1) as f64
     );
-    // Flush so the queries read a realistic SST-resident index (not just memtable).
+    // Flush and compact, so the queries read an SST-resident index in a
+    // steady state: without the compaction, how many overlapping files a
+    // scan merges depends on where the flushes happened to fall.
     db.storage().flush().unwrap();
     println!("store on disk after flush: {:.1} MB", dir_bytes(dir.path()) as f64 / 1e6);
+    db.storage().compact().unwrap();
+    println!(
+        "store on disk after compaction: {:.1} MB in {} files",
+        dir_bytes(dir.path()) as f64 / 1e6,
+        file_count(dir.path())
+    );
 
     // ---- Queries ----
     println!("queries (k=20, {QUERY_ITERS} iterations each, after flush):");
