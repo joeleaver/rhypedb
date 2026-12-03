@@ -2,10 +2,13 @@
 //! binary protocol, graceful shutdown, schema introspection and subscriptions.
 //! This module holds their shared fixtures.
 
+mod error_status_table;
 mod http;
+mod http_status;
 mod introspection;
 mod serve;
 mod subscriptions;
+mod heartbeats;
 mod tcp;
 
 use std::collections::HashMap;

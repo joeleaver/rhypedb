@@ -129,5 +129,7 @@ mod tests {
             RESP_SUBSCRIBED, RESP_EVENT, RESP_SUBLAGGED, RESP_SCORED, RESP_RERANKED,
         ];
         assert!(!responses.contains(&RESP_HEAD_VERSION));
+        assert!(!responses.contains(&RESP_HEARTBEAT));
+        assert_ne!(RESP_HEARTBEAT, RESP_HEAD_VERSION);
     }
 }

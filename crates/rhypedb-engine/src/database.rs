@@ -35,6 +35,8 @@ mod write_update;
 #[cfg(test)]
 mod cover_peer_tests;
 #[cfg(test)]
+mod cascade_to_many_tests;
+#[cfg(test)]
 mod txn_event_tests;
 #[cfg(test)]
 mod txn_tests;
@@ -8747,8 +8749,8 @@ impl DatabaseCore {
     /// prefix (one range scan) and is scored as a single term over the
     /// merged postings; more than
     /// [`MAX_PREFIX_EXPANSION`](crate::fulltext::MAX_PREFIX_EXPANSION)
-    /// distinct terms is an [`EngineError::FulltextQuery`] asking for a
-    /// longer prefix — raised during the scan, or at scoring when
+    /// distinct terms is an [`EngineError::FulltextPrefixTooBroad`] asking
+    /// for a longer prefix — raised during the scan, or at scoring when
     /// `limits.defer_prefix_cap` is set. Its rows count against
     /// `max_postings` like any other.
     ///
@@ -8874,9 +8876,10 @@ impl DatabaseCore {
                                 crate::fulltext::MAX_PREFIX_EXPANSION
                             };
                             if per_term.len() >= cap {
-                                return Err(EngineError::FulltextQuery(
-                                    crate::fulltext::candidates::prefix_cap_message(key, cap),
-                                ));
+                                return Err(EngineError::FulltextPrefixTooBroad {
+                                    term: key.to_string(),
+                                    cap,
+                                });
                             }
                             per_term.push(Vec::new());
                             current_term = Some(key_bytes.slice_ref(term));

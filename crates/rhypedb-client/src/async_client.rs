@@ -15,28 +15,27 @@ use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rhypedb_subscribe::SubscriptionFilter;
-use rhypedb_wire::protocol::{self, FrameReader};
+use rhypedb_wire::protocol;
 use serde::de::DeserializeOwned;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::Mutex;
-use tokio_stream::Stream;
 
+use crate::async_subscription::AsyncSubscription;
+use crate::config::configure_socket;
 use crate::{
-    decode_query_frame, server_error, ChangeNotification, ClientConfig, Error, Notification,
-    Prepared, Query, QueryResult, Result, Row, NEXT_CLIENT_ID,
+    decode_query_frame, server_error, ClientConfig, Error, Prepared, Query, QueryResult, Result,
+    Row, NEXT_CLIENT_ID,
 };
 
 /// Run `fut`, failing with a `TimedOut` I/O error if `dur` elapses first. `None`
 /// means no deadline (await to completion). On timeout the caller treats it like
 /// any other I/O error — i.e. it latches the connection dead (a partial
 /// read/write may have desynced framing).
-async fn with_timeout<F, T>(dur: Option<Duration>, fut: F) -> io::Result<T>
+pub(crate) async fn with_timeout<F, T>(dur: Option<Duration>, fut: F) -> io::Result<T>
 where
     F: Future<Output = io::Result<T>>,
 {
@@ -52,10 +51,11 @@ where
     }
 }
 
-/// Connect a tokio [`TcpStream`], honoring an optional connect deadline.
-async fn dial<A: ToSocketAddrs>(addr: A, connect_timeout: Option<Duration>) -> Result<TcpStream> {
+/// Connect a tokio [`TcpStream`], honoring the connect deadline, and apply the
+/// socket options every client connection shares (`TCP_NODELAY`, keepalive).
+pub(crate) async fn dial<A: ToSocketAddrs>(addr: A, config: &ClientConfig) -> Result<TcpStream> {
     let connect = TcpStream::connect(addr);
-    let stream = match connect_timeout {
+    let stream = match config.connect_timeout {
         Some(d) => tokio::time::timeout(d, connect)
             .await
             .map_err(|_elapsed| {
@@ -67,7 +67,7 @@ async fn dial<A: ToSocketAddrs>(addr: A, connect_timeout: Option<Duration>) -> R
             .map_err(Error::Connect)?,
         None => connect.await.map_err(Error::Connect)?,
     };
-    stream.set_nodelay(true).map_err(Error::Connect)?;
+    configure_socket(&stream, config)?;
     Ok(stream)
 }
 
@@ -160,9 +160,9 @@ pub struct AsyncClient {
     /// The resolved server address, so [`subscribe`](Self::subscribe) can dial a
     /// fresh dedicated connection.
     peer_addr: SocketAddr,
-    connect_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-    write_timeout: Option<Duration>,
+    /// The options this client was built with, reused for its subscription
+    /// connections.
+    config: ClientConfig,
 }
 
 impl AsyncClient {
@@ -175,7 +175,7 @@ impl AsyncClient {
     /// `read_timeout`/`write_timeout` per round-trip via [`tokio::time::timeout`]
     /// rather than as socket options.)
     pub async fn connect_with<A: ToSocketAddrs>(addr: A, config: &ClientConfig) -> Result<Self> {
-        let stream = dial(addr, config.connect_timeout).await?;
+        let stream = dial(addr, config).await?;
         let peer_addr = stream.peer_addr().map_err(Error::Connect)?;
         Ok(AsyncClient {
             conn: Mutex::new(AsyncConnection {
@@ -185,9 +185,7 @@ impl AsyncClient {
             }),
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             peer_addr,
-            connect_timeout: config.connect_timeout,
-            read_timeout: config.read_timeout,
-            write_timeout: config.write_timeout,
+            config: config.clone(),
         })
     }
 
@@ -310,22 +308,19 @@ impl AsyncClient {
     /// Open a change-event [`AsyncSubscription`] on a **dedicated** connection to
     /// the same server (independent of this client's query connection — the server
     /// makes a subscribed connection refuse queries). It is a `Stream` of
-    /// [`Notification`]s; reconcile a [`Notification::Lagged`] by re-querying.
+    /// [`Notification`](crate::Notification)s; reconcile a
+    /// [`Notification::Lagged`](crate::Notification::Lagged) by re-querying.
     ///
     /// The subscription connection is dialed to the address this client resolved
-    /// to and honors the configured `connect_timeout`. The configured
-    /// `read_timeout` is intentionally NOT applied to the event read — a
-    /// subscription waits for sparse events; to stop it, stop polling / drop the
-    /// stream (drop closes the connection, which the server treats as an implicit
-    /// unsubscribe) or call [`AsyncSubscription::unsubscribe`].
+    /// to and uses this client's [`ClientConfig`]: the `connect_timeout`, the
+    /// `keepalive`, the `write_timeout` for its sends, and the `read_timeout` for
+    /// the `SUBSCRIBE` handshake only. Event reads wait for sparse pushes instead,
+    /// bounded by the negotiated heartbeat (see
+    /// [`ClientConfig::subscription_heartbeat`]). To stop it, stop polling / drop
+    /// the stream (drop closes the connection, which the server treats as an
+    /// implicit unsubscribe) or call [`AsyncSubscription::unsubscribe`].
     pub async fn subscribe(&self, filter: SubscriptionFilter) -> Result<AsyncSubscription> {
-        AsyncSubscription::open(
-            self.peer_addr,
-            self.connect_timeout,
-            self.write_timeout,
-            &filter,
-        )
-        .await
+        AsyncSubscription::open(self.peer_addr, &self.config, &filter).await
     }
 
     /// Round-trip a query, tagged with `origin` when there is one (a plain
@@ -353,216 +348,7 @@ impl AsyncClient {
 
     pub(crate) async fn round_trip(&self, kind: u8, payload: &[u8]) -> Result<protocol::Frame> {
         let mut conn = self.conn.lock().await;
-        conn.round_trip(kind, payload, self.read_timeout, self.write_timeout)
+        conn.round_trip(kind, payload, self.config.read_timeout, self.config.write_timeout)
             .await
-    }
-}
-
-/// A live change-event subscription on a dedicated connection, as an async
-/// [`Stream`] of `Result<Notification>`.
-///
-/// Poll it with `tokio_stream::StreamExt::next` (or any `futures` `StreamExt`), or
-/// call [`next_event`](Self::next_event) directly. The first stream error or
-/// end-of-stream surfaces once as `Some(Err(..))`, after which the stream yields
-/// `None`; a malformed *event payload* surfaces as an error but does NOT end the
-/// stream (the framing is intact), mirroring the sync [`Subscription`].
-///
-/// To cancel, stop polling and drop it: dropping the `AsyncSubscription` closes
-/// its connection, which the server treats as an implicit unsubscribe. The read
-/// is cancel-safe (it goes through the wire crate's [`FrameReader`]), so dropping
-/// a `next()` future mid-frame is safe. For an explicit, acknowledged teardown,
-/// [`unsubscribe`](Self::unsubscribe).
-///
-/// [`Subscription`]: crate::Subscription
-#[derive(Debug)]
-pub struct AsyncSubscription {
-    stream: TcpStream,
-    /// Cancel-safe inbound reader; retains partially-read bytes across a dropped
-    /// poll, so racing this stream in a `select!` never desyncs the framing.
-    reader: FrameReader,
-    /// The subscription handle (the `SUBSCRIBE` frame's `req_id`); the server tags
-    /// every pushed frame with it and it is the `UNSUBSCRIBE` target.
-    handle: u32,
-    /// Reused for the `UNSUBSCRIBE` write (the event read deliberately has no
-    /// deadline — see [`AsyncClient::subscribe`]).
-    write_timeout: Option<Duration>,
-    /// The filter's `exclude_origin`, applied CLIENT-SIDE (the wire subscribe
-    /// filter can't carry it): `Change` events whose `origin` matches are dropped
-    /// by both [`next_event`](Self::next_event) and the [`Stream`] impl, so
-    /// [`SubscriptionFilter::excluding_origin`] works over the network too.
-    exclude_origin: Option<u64>,
-    /// Latches once the stream ends (EOF or a terminal frame) so it stops after
-    /// surfacing the cause exactly once.
-    ended: bool,
-}
-
-impl AsyncSubscription {
-    /// Dial a fresh connection, run the `SUBSCRIBE → RESP_SUBSCRIBED` handshake
-    /// (the ack precedes any event, as in the sync path), and return the live
-    /// subscription. (Crate-internal; reached via [`AsyncClient::subscribe`].)
-    pub(crate) async fn open(
-        addr: SocketAddr,
-        connect_timeout: Option<Duration>,
-        write_timeout: Option<Duration>,
-        filter: &SubscriptionFilter,
-    ) -> Result<Self> {
-        let mut stream = dial(addr, connect_timeout).await?;
-
-        // One subscription per connection, so a fixed handle of 1 is sufficient.
-        const HANDLE: u32 = 1;
-        let payload = protocol::encode_subscribe_filter(filter);
-        let mut buf = Vec::with_capacity(9 + payload.len());
-        with_timeout(
-            write_timeout,
-            protocol::write_frame_buffered(&mut stream, &mut buf, HANDLE, protocol::REQ_SUBSCRIBE, |b| {
-                b.extend_from_slice(&payload)
-            }),
-        )
-        .await
-        .map_err(Error::Io)?;
-
-        // Read the ack through the FrameReader from the start, so any bytes read
-        // ahead of the ack stay buffered for the event stream.
-        let mut reader = FrameReader::new();
-        let frame = reader.next_frame(&mut stream).await.map_err(Error::Io)?;
-        match frame.kind {
-            protocol::RESP_SUBSCRIBED => Ok(AsyncSubscription {
-                stream,
-                reader,
-                handle: HANDLE,
-                write_timeout,
-                exclude_origin: filter.exclude_origin,
-                ended: false,
-            }),
-            // An old server replies ERROR to an unknown SUBSCRIBE kind ⇒
-            // "subscriptions unsupported"; cap/validation failures land here too.
-            protocol::RESP_ERROR => Err(server_error(&frame.payload)),
-            other => Err(Error::UnexpectedResponse(other)),
-        }
-    }
-
-    /// Await the next [`Notification`]. Cancel-safe (the only await is the
-    /// cancel-safe [`FrameReader`] read). Returns [`Error::Io`] on EOF / socket
-    /// error (latching the subscription ended); a malformed event payload errors
-    /// but leaves the subscription live. After it has ended, returns
-    /// [`Error::Closed`].
-    pub async fn next_event(&mut self) -> Result<Notification> {
-        if self.ended {
-            return Err(Error::Closed);
-        }
-        loop {
-            let frame = match self.reader.next_frame(&mut self.stream).await {
-                Ok(f) => f,
-                Err(e) => {
-                    self.ended = true;
-                    return Err(Error::Io(e));
-                }
-            };
-            let notification = self.classify(frame)?;
-            // Client-side loop-breaker: skip our OWN-origin events and await the
-            // next (the wire subscribe filter can't carry exclude_origin).
-            if self.is_excluded(&notification) {
-                continue;
-            }
-            return Ok(notification);
-        }
-    }
-
-    /// Whether a notification is an own-origin `Change` to drop under the filter's
-    /// client-side [`exclude_origin`](AsyncSubscription::exclude_origin).
-    fn is_excluded(&self, n: &Notification) -> bool {
-        match self.exclude_origin {
-            Some(ex) => matches!(n, Notification::Change(c) if c.origin == Some(ex)),
-            None => false,
-        }
-    }
-
-    /// Map a pushed frame to a [`Notification`] (or an error). Sets `ended` for a
-    /// terminal frame; a malformed *event payload* (framing intact) errors but
-    /// leaves the subscription live. Shared by [`next_event`](Self::next_event)
-    /// and the [`Stream`] impl.
-    fn classify(&mut self, frame: protocol::Frame) -> Result<Notification> {
-        match frame.kind {
-            protocol::RESP_EVENT => {
-                let wire = protocol::decode_event_payload(&frame.payload).map_err(Error::Io)?;
-                Ok(Notification::Change(ChangeNotification::from_wire(wire)?))
-            }
-            protocol::RESP_SUBLAGGED => Ok(Notification::Lagged),
-            // Neither is part of the post-subscribe push protocol; treat as terminal.
-            protocol::RESP_ERROR => {
-                self.ended = true;
-                Err(server_error(&frame.payload))
-            }
-            other => {
-                self.ended = true;
-                Err(Error::UnexpectedResponse(other))
-            }
-        }
-    }
-
-    /// Cleanly close the subscription: send `UNSUBSCRIBE`, drain any events the
-    /// server had already pushed ahead of the ack, and await the `DONE`
-    /// acknowledgement. (Dropping the subscription instead just closes the
-    /// connection, which the server also treats as an unsubscribe — without the
-    /// explicit ack.)
-    pub async fn unsubscribe(mut self) -> Result<()> {
-        let payload = protocol::encode_unsubscribe_payload(self.handle);
-        let mut buf = Vec::with_capacity(9 + payload.len());
-        with_timeout(
-            self.write_timeout,
-            protocol::write_frame_buffered(
-                &mut self.stream,
-                &mut buf,
-                self.handle,
-                protocol::REQ_UNSUBSCRIBE,
-                |b| b.extend_from_slice(&payload),
-            ),
-        )
-        .await
-        .map_err(Error::Io)?;
-        // Events queued before the server processed the UNSUBSCRIBE arrive ahead
-        // of the DONE ack — discard them until the ack (or an error).
-        loop {
-            let frame = self.reader.next_frame(&mut self.stream).await.map_err(Error::Io)?;
-            match frame.kind {
-                protocol::RESP_DONE => return Ok(()),
-                protocol::RESP_EVENT | protocol::RESP_SUBLAGGED => continue,
-                protocol::RESP_ERROR => return Err(server_error(&frame.payload)),
-                other => return Err(Error::UnexpectedResponse(other)),
-            }
-        }
-    }
-}
-
-impl Stream for AsyncSubscription {
-    type Item = Result<Notification>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // `AsyncSubscription` is `Unpin` (TcpStream + FrameReader are), so we can
-        // take a plain `&mut`.
-        let this = self.get_mut();
-        if this.ended {
-            return Poll::Ready(None);
-        }
-        loop {
-            match this.reader.poll_next_frame(cx, &mut this.stream) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(frame)) => {
-                    let n = this.classify(frame);
-                    // Skip our OWN-origin events (client-side exclude_origin) and
-                    // poll the next frame; a buffered frame yields Ready again.
-                    if let Ok(ref notif) = n
-                        && this.is_excluded(notif)
-                    {
-                        continue;
-                    }
-                    return Poll::Ready(Some(n));
-                }
-                Poll::Ready(Err(e)) => {
-                    this.ended = true;
-                    return Poll::Ready(Some(Err(Error::Io(e))));
-                }
-            }
-        }
     }
 }

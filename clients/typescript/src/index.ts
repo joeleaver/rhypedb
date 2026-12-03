@@ -23,4 +23,5 @@ export { RhypedbError } from "./errors.ts";
 export type { ErrorCode } from "./errors.ts";
 export { AsyncSubscription, SubscriptionFilter } from "./subscription.ts";
 export type { ChangeNotification, EdgeChange, Notification } from "./subscription.ts";
-export type { ChangeKind, DecodedObject, DecodedValue, Frame, ScoredObject } from "./wire.ts";
+export type { ChangeKind } from "./subscribe-wire.ts";
+export type { DecodedObject, DecodedValue, Frame, ScoredObject } from "./wire.ts";

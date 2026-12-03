@@ -1,16 +1,15 @@
 //! The rhypedb binary wire format — frame framing, the value/object codec, and
 //! the request/response payload codecs. A byte-for-byte port of the Rust
 //! `rhypedb-wire` crate (the single source of truth for the protocol), so this
-//! client interoperates with the same server.
+//! client interoperates with the same server. The subscription frames (filter,
+//! ack, events, heartbeats) live in `subscribe-wire.ts`; the head-version frames
+//! in `head.ts`.
 //!
 //! Everything is big-endian except the per-component f32s in a vector batch,
 //! which are little-endian (matching the engine's vector storage).
 
 /** Maximum payload size per frame (16 MiB). Mirrors `MAX_FRAME_PAYLOAD`. */
 export const MAX_FRAME_PAYLOAD = 16 * 1024 * 1024;
-
-/** Format tag stamped into every change-event envelope. */
-export const EVENT_FORMAT_TAG = "rhypedb-event-v1";
 
 /** Request opcodes. */
 export const Req = {
@@ -50,6 +49,11 @@ export const Resp = {
   Reranked: 0x8a,
   /** Reply to `HeadVersion`: `[version:u64]`. */
   HeadVersion: 0x8b,
+  /**
+   * Server-pushed liveness frame on a subscription connection that asked for
+   * heartbeats: `req_id = 0`, empty payload (see `subscribe-wire.ts`).
+   */
+  Heartbeat: 0x8c,
 } as const;
 
 /** Value serialization tags (the `ValueTag` enum on the Rust side). */
@@ -67,13 +71,6 @@ const Tag = {
   DateTime: 10,
   Json: 11,
 } as const;
-
-/** A change-event kind. Matches the lowercase wire form. */
-export type ChangeKind = "create" | "update" | "delete";
-
-const KIND_BIT: Record<ChangeKind, number> = { create: 0x01, update: 0x02, delete: 0x04 };
-const FILTER_FLAG_TYPE = 0x01;
-const FILTER_FLAG_OBJECT = 0x02;
 
 /** An error decoding malformed wire bytes (framing or payload). */
 export class WireError extends Error {
@@ -445,102 +442,6 @@ export function encodeVectorBatchPayload(
     }
   }
   return out;
-}
-
-/** The structural shape `encodeSubscribeFilter` reads (the `SubscriptionFilter`). */
-export interface SubscribeFilterParts {
-  typeName?: string | undefined;
-  objectId?: bigint | undefined;
-  kinds: readonly ChangeKind[];
-}
-
-/**
- * Encode a `Subscribe` filter payload: `[flags:u8 bit0=has_type bit1=has_object]`
- * then (if set) `[type_len:u16][type]` and `[object_id:u64]`, then a
- * `[kinds:u8 bitmask]` (bit0 Create / bit1 Update / bit2 Delete; 0 = all kinds).
- * An empty type name is treated as "no type filter" (the server rejects a
- * zero-length name), keeping encode round-trippable.
- */
-export function encodeSubscribeFilter(filter: SubscribeFilterParts): Buffer {
-  const typeName = filter.typeName && filter.typeName.length > 0 ? filter.typeName : undefined;
-  const parts: Buffer[] = [];
-  let flags = 0;
-  if (typeName !== undefined) flags |= FILTER_FLAG_TYPE;
-  if (filter.objectId !== undefined) flags |= FILTER_FLAG_OBJECT;
-  parts.push(Buffer.from([flags]));
-  if (typeName !== undefined) {
-    const b = Buffer.from(typeName, "utf8");
-    const lh = Buffer.allocUnsafe(2);
-    lh.writeUInt16BE(b.length, 0);
-    parts.push(lh, b);
-  }
-  if (filter.objectId !== undefined) {
-    const o = Buffer.allocUnsafe(8);
-    o.writeBigUInt64BE(filter.objectId, 0);
-    parts.push(o);
-  }
-  let kinds = 0;
-  for (const k of filter.kinds) kinds |= KIND_BIT[k];
-  parts.push(Buffer.from([kinds]));
-  return Buffer.concat(parts);
-}
-
-/** Encode an `Unsubscribe` request payload: `[sub_req_id:u32]`. */
-export function encodeUnsubscribePayload(handle: number): Buffer {
-  const out = Buffer.allocUnsafe(4);
-  out.writeUInt32BE(handle, 0);
-  return out;
-}
-
-/**
- * The wire form of a change event (the `RESP_EVENT` JSON). `id`/`version` are
- * decimal strings (lossless past 2^53 through JSON), `type` is the type name,
- * `v` is the format tag, `fields` is best-effort scalars in the `/query` form.
- */
-export interface WireEvent {
-  v: string;
-  kind: string;
-  type: string;
-  id: string;
-  version: string;
-  /**
-   * The write origin as a decimal string (lossless past 2^53), or absent for an
-   * untagged write. An opaque, caller-defined token a subscriber that also writes
-   * uses to recognise and skip its own changes.
-   */
-  origin?: string;
-  fields?: Record<string, unknown>;
-  /**
-   * Present only on a relationship change (a committed link or unlink), an
-   * `"update"` carrying the object's `fields` as of that commit. Additive:
-   * older clients ignore the key.
-   */
-  edge?: WireEdge;
-}
-
-/** The wire form of a relationship change on the event's object. */
-export interface WireEdge {
-  op: string;
-  /** The relation field on the event's object (forward, or an `@inverse`). */
-  field: string;
-  /** The type of the object at the other end of the edge. */
-  peer_type: string;
-  /** The other end's id, as a decimal string (lossless past 2^53). */
-  peer_id: string;
-}
-
-/** Decode a `RESP_EVENT` payload (JSON). Throws `WireError` if it isn't an object. */
-export function decodeEventPayload(payload: Buffer): WireEvent {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payload.toString("utf8"));
-  } catch (e) {
-    throw new WireError(`event json: ${(e as Error).message}`);
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new WireError("event json: not an object");
-  }
-  return parsed as WireEvent;
 }
 
 // ---------------------------------------------------------------------------

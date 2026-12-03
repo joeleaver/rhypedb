@@ -13,7 +13,8 @@ import { RhypedbError } from "./errors.ts";
 import { decodeHeadVersionPayload } from "./head.ts";
 import { type Query, type Row } from "./query.ts";
 import { type Origin, executeRequest, queryRequest } from "./origin.ts";
-import { AsyncSubscription, type SubscriptionFilter } from "./subscription.ts";
+import { isValidHeartbeatRequest } from "./subscribe-wire.ts";
+import { AsyncSubscription, type SubscriptionConnectOptions, type SubscriptionFilter } from "./subscription.ts";
 import {
   FrameParser,
   MAX_FRAME_PAYLOAD,
@@ -35,8 +36,59 @@ import {
 
 /** Connection options. */
 export interface ClientOptions {
-  /** Bound on the initial TCP connect, in milliseconds. Omit for no bound. */
+  /**
+   * Bound on each TCP connect (the client's own and every subscription's), in
+   * milliseconds. Omit for no bound.
+   */
   connectTimeoutMs?: number;
+  /**
+   * TCP keepalive on every socket the client opens (its request connection and
+   * each subscription connection): the OS probes a connection idle for this
+   * many milliseconds, so a peer that vanished without a FIN or RST is
+   * eventually reported as a socket error. Applied with Node's
+   * `socket.setKeepAlive(true, delay)`, which works in whole seconds (a value
+   * under 1000 behaves like `0`, the OS's own idle time). Probe interval and
+   * count stay the OS's. Omitted or `null` leaves keepalive off (the OS
+   * default), matching the Rust client's `ClientConfig::keepalive`. A
+   * non-negative integer, otherwise `connect` throws a `RangeError`.
+   */
+  keepAliveInitialDelayMs?: number | null;
+  /**
+   * The heartbeat interval each subscription asks the server for, in
+   * milliseconds. The server clamps it to 100..=600 000 and pushes a heartbeat
+   * frame every granted interval; a subscription that then hears nothing for
+   * three intervals ends with a `heartbeat_timeout` error instead of waiting
+   * forever on a half-open connection. A server that predates heartbeats is
+   * detected and the subscription runs without them (see
+   * [`AsyncSubscription#heartbeatIntervalMs`]). Default `30_000`; `null`
+   * subscribes without heartbeats. An integer in 1..=2^32-1, otherwise
+   * `connect` throws a `RangeError`.
+   */
+  subscriptionHeartbeatMs?: number | null;
+}
+
+/** Default for [`ClientOptions.subscriptionHeartbeatMs`]. */
+const DEFAULT_SUBSCRIPTION_HEARTBEAT_MS = 30_000;
+
+/**
+ * Fill in defaults and validate [`ClientOptions`] into the settings every
+ * connection of the client uses. Throws `RangeError` for an invalid value.
+ */
+function resolveOptions(opts: ClientOptions): SubscriptionConnectOptions {
+  const keepAlive = opts.keepAliveInitialDelayMs ?? null;
+  if (keepAlive !== null && !(Number.isSafeInteger(keepAlive) && keepAlive >= 0)) {
+    throw new RangeError(`keepAliveInitialDelayMs must be a non-negative integer or null, got ${keepAlive}`);
+  }
+  const heartbeat =
+    opts.subscriptionHeartbeatMs === undefined ? DEFAULT_SUBSCRIPTION_HEARTBEAT_MS : opts.subscriptionHeartbeatMs;
+  if (heartbeat !== null && !isValidHeartbeatRequest(heartbeat)) {
+    throw new RangeError(`subscriptionHeartbeatMs must be an integer in 1..=4294967295 or null, got ${heartbeat}`);
+  }
+  return {
+    connectTimeoutMs: opts.connectTimeoutMs,
+    keepAliveInitialDelayMs: keepAlive,
+    heartbeatMs: heartbeat ?? undefined,
+  };
 }
 
 /** The decoded result of a query, before typing. */
@@ -113,16 +165,17 @@ export class AsyncClient {
   readonly #clientId = nextClientId++;
   readonly #peerHost: string;
   readonly #peerPort: number;
-  readonly #connectTimeoutMs: number | undefined;
+  /** Settings for each subscription connection (and the dial of this one). */
+  readonly #subOpts: SubscriptionConnectOptions;
   #pending: Pending[] = [];
   #dead = false;
   #nextReqId = 1;
 
-  private constructor(socket: Socket, peerHost: string, peerPort: number, connectTimeoutMs: number | undefined) {
+  private constructor(socket: Socket, peerHost: string, peerPort: number, subOpts: SubscriptionConnectOptions) {
     this.#socket = socket;
     this.#peerHost = peerHost;
     this.#peerPort = peerPort;
-    this.#connectTimeoutMs = connectTimeoutMs;
+    this.#subOpts = subOpts;
     socket.on("data", (chunk: Buffer) => this.#onData(chunk));
     socket.on("error", (e: Error) => this.#fail(new RhypedbError("io", e.message)));
     socket.on("close", () => {
@@ -138,12 +191,13 @@ export class AsyncClient {
     opts: ClientOptions = {},
   ): Promise<AsyncClient> {
     const { host, port } = parseAddr(addr);
-    const socket = await dialSocket(host, port, opts.connectTimeoutMs);
+    const resolved = resolveOptions(opts);
+    const socket = await dialSocket(host, port, resolved);
     // Prefer the RESOLVED peer address for subscription dials, so a subscription
     // hits the same server even if `host` was a multi-record DNS name.
     const peerHost = socket.remoteAddress ?? host;
     const peerPort = socket.remotePort ?? port;
-    return new AsyncClient(socket, peerHost, peerPort, opts.connectTimeoutMs);
+    return new AsyncClient(socket, peerHost, peerPort, resolved);
   }
 
   // --- request/response surface ------------------------------------------
@@ -270,10 +324,11 @@ export class AsyncClient {
    * makes a subscribed connection reject queries). It is an async iterable of
    * [`Notification`](./subscription.ts)s; reconcile a `lagged` notification by
    * re-querying with this client. The subscription dials the resolved peer the
-   * client connected to and honors the configured `connectTimeoutMs`.
+   * client connected to and honors the configured `connectTimeoutMs`,
+   * `keepAliveInitialDelayMs` and `subscriptionHeartbeatMs`.
    */
   subscribe(filter: SubscriptionFilter): Promise<AsyncSubscription> {
-    return AsyncSubscription.open(this.#peerHost, this.#peerPort, this.#connectTimeoutMs, filter);
+    return AsyncSubscription.open(this.#peerHost, this.#peerPort, this.#subOpts, filter);
   }
 
   // --- write origins ------------------------------------------------------

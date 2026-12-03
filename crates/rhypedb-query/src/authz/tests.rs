@@ -646,9 +646,10 @@ fn building_index_error_hides_progress_counts_under_rules() {
     .unwrap();
     let q = r#"Doc.matches(.body, "text", k: 5)"#;
     let r = rules(FT_RULES, &db);
-    let err = run(&ctx_with(&db, &r, user("u2")), q)
-        .unwrap_err()
-        .to_string();
+    let err = run(&ctx_with(&db, &r, user("u2")), q).unwrap_err();
+    // Still "retry later" (a server answers 503), never a malformed query.
+    assert!(matches!(err, QueryError::Unavailable(_)), "{err:?}");
+    let err = err.to_string();
     assert!(
         err.contains("still building") && !err.contains("objects indexed"),
         "{err}"

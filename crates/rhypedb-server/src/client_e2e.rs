@@ -65,6 +65,10 @@ mod rules;
 #[path = "client_e2e_vectorize.rs"]
 mod vectorize;
 
+// Subscription heartbeats between the real clients and server (GH #71).
+#[path = "client_e2e_heartbeat.rs"]
+mod heartbeat;
+
 /// The schema the fixture was generated from. Kept byte-identical to the SDL fed
 /// to `rhypedb-codegen` (asserted by `generated_fixture_is_in_sync`). `Thing`
 /// exercises DateTime/Bytes/Json round-trips; `Tag` is relation-only (its

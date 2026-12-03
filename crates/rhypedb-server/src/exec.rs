@@ -21,20 +21,38 @@ pub(crate) async fn run_query(
     query: Arc<rhypedb_query::ast::Query>,
     principal: rhypedb_authz::Principal,
     origin: Option<u64>,
-) -> Result<QueryOutput, rhypedb_query::QueryError> {
-    use rhypedb_query::QueryError;
+) -> Result<QueryOutput, RunQueryError> {
     let permit = Arc::clone(&state.query_slots)
         .acquire_owned()
         .await
-        .map_err(|_| QueryError::Type("server shutting down".into()))?;
+        .map_err(|_| RunQueryError::ShuttingDown)?;
     let st = Arc::clone(state);
-    tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _epoch = st.reload_lock.blocking_read();
         execute_parsed(&st, &query, &principal, origin)
     })
     .await
-    .unwrap_or_else(|e| Err(QueryError::Type(format!("query task failed: {e}"))))
+    {
+        Ok(result) => result.map_err(RunQueryError::Query),
+        Err(join) => Err(RunQueryError::TaskFailed(join.to_string())),
+    }
+}
+
+/// Why [`run_query`] produced no output. The server's own failures are kept apart
+/// from the query's, so that neither is reported as the other: a shutdown is not a
+/// type error in the query, and a panicked executor is not the caller's fault.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RunQueryError {
+    /// The query ran and failed.
+    #[error(transparent)]
+    Query(#[from] rhypedb_query::QueryError),
+    /// The server is shutting down: the query slots are closed, so it never ran.
+    #[error("server shutting down")]
+    ShuttingDown,
+    /// The blocking task executing the query panicked or was cancelled.
+    #[error("query task failed: {0}")]
+    TaskFailed(String),
 }
 
 /// How many queries may execute at once on the blocking pool: the machine's core count

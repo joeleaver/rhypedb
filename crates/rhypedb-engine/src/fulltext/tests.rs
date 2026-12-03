@@ -1264,7 +1264,8 @@ fn prefix_expansion_cap_and_syntax_errors_are_clear() {
     note(&db, "tx999", "x", "last");
     let err = db.fulltext_search("Note", "title", "tx*", 1000, None, None).unwrap_err();
     assert!(
-        matches!(err, EngineError::FulltextQuery(ref m) if m.contains("\"tx*\"") && m.contains("more than 64") && m.contains("longer prefix")),
+        matches!(err, EngineError::FulltextPrefixTooBroad { ref term, cap: 64 } if term == "tx*")
+            && err.to_string().contains("\"tx*\"") && err.to_string().contains("longer prefix"),
         "{err}"
     );
     // A longer prefix under the cap works again; the cap counts DISTINCT
@@ -1340,11 +1341,11 @@ fn score_visible_ignores_invisible_documents_entirely() {
     note(&noisy, "zq999", "x", "pfx-last");
     assert!(matches!(
         noisy.fulltext_search("Note", "title", "zq*", 10, None, None),
-        Err(EngineError::FulltextQuery(_))
+        Err(EngineError::FulltextPrefixTooBroad { .. })
     ));
     // Visible terms still count toward the deferred cap.
     let every: HashSet<u64> = noisy.fulltext_candidates("Note", "title", "zq*", deferred).unwrap().candidate_ids().into_iter().collect();
-    assert!(matches!(visible_hits(&noisy, "zq*", &every, 10), Err(EngineError::FulltextQuery(_))));
+    assert!(matches!(visible_hits(&noisy, "zq*", &every, 10), Err(EngineError::FulltextPrefixTooBroad { .. })));
 }
 
 #[test]
@@ -1393,7 +1394,7 @@ fn deferred_prefix_cap_still_has_an_absolute_scan_ceiling() {
     let deferred = FulltextLimits { defer_prefix_cap: true, ..Default::default() };
     assert!(matches!(
         db.fulltext_candidates("Note", "title", "qq*", deferred),
-        Err(EngineError::FulltextQuery(ref m)) if m.contains("\"qq*\"")
+        Err(EngineError::FulltextPrefixTooBroad { ref term, cap }) if term == "qq*" && cap == MAX_PREFIX_EXPANSION_SCAN
     ));
     // A narrower prefix under the ceiling scans (100 terms: past the visible cap of 64).
     assert!(db.fulltext_candidates("Note", "title", "qq001*", deferred).is_ok());

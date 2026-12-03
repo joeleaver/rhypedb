@@ -15,8 +15,6 @@ import {
   encodeQueryPayload,
   encodeExecutePayload,
   encodeVectorBatchPayload,
-  encodeSubscribeFilter,
-  encodeUnsubscribePayload,
   decodeObjectsPayload,
   decodeScoredPayload,
   encodeScoredPayload,
@@ -28,6 +26,7 @@ import {
   decodeRerankedPayload,
   encodeRerankedPayload,
 } from "../src/wire.ts";
+import { encodeSubscribeFilter, encodeUnsubscribePayload } from "../src/subscribe-wire.ts";
 
 // ---- value round-trips (encode a single-field object, decode it back) -------
 
