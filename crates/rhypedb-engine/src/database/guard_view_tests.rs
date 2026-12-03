@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use super::*;
+use std::path::Path;
 use rhypedb_schema::parser::parse_schema;
 
 fn open(dir: &Path) -> Arc<Database> {
