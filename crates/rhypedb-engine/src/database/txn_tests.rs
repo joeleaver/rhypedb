@@ -7,6 +7,8 @@ use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 
 use super::*;
+use rhypedb_storage::key::KeyBuilder;
+use std::path::Path;
 use rhypedb_schema::parser::parse_schema;
 
 fn schema() -> Schema {
