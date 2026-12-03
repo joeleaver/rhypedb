@@ -35,6 +35,8 @@ mod write_update;
 #[cfg(test)]
 mod cover_peer_tests;
 #[cfg(test)]
+mod cascade_to_many_tests;
+#[cfg(test)]
 mod txn_event_tests;
 #[cfg(test)]
 mod txn_tests;

@@ -13,6 +13,20 @@ use super::link_events::CascadeEdge;
 use super::write_ctx::{DeletedFields, WriteCtx};
 use super::*;
 
+/// How a cascaded object was reached: the parent whose delete cascaded to it,
+/// the relation that links them, and the cover blob the parent's reverse-edge
+/// scan returned for it.
+pub(super) struct CascadeCtx {
+    /// The parent object: the target of this object's `rel_id` edge.
+    pub parent_id: u64,
+    /// This object's forward relation to the parent (e.g. `Rating.user` when
+    /// cascading from User → Rating).
+    pub rel_id: u64,
+    /// The rev_edge value of the parent's edge, carrying this object's
+    /// forward to-one peer ids.
+    pub cover: Bytes,
+}
+
 impl DatabaseCore {
     /// Delete an object, enforcing @on_delete policies on all inbound relationships.
     /// Cascades are recursive — if deleting A cascades to B, and B has its own
@@ -171,12 +185,16 @@ impl DatabaseCore {
     /// existence check. Cascade-recursive calls receive IDs from the
     /// reverse-edge scan we just did — those objects provably exist, so the
     /// LSM probe is pure waste.
-    /// `cascade_ctx` carries the (parent_rel_id, source_cover_bytes) pair
-    /// captured by the parent's inbound scan. When present:
-    ///   * `parent_rel_id` is the relation the parent used to find us
-    ///     (e.g. `Rating.user` when cascading from User → Rating). The
-    ///     parent already staged tombstones for both directions of that
-    ///     edge, so this call must NOT re-stage them.
+    /// `cascade_ctx` carries the [`CascadeCtx`] captured by the parent's
+    /// inbound scan. When present:
+    ///   * `rel_id` is the relation the parent used to find us (e.g.
+    ///     `Rating.user` when cascading from User → Rating). The parent
+    ///     already staged tombstones for both directions of the edge to
+    ///     itself, so this call must NOT re-stage that edge. For a to-one
+    ///     relation that edge is the relation's only one, so the outbound
+    ///     walk skips the relation. For a to-many relation it still scans it
+    ///     and skips only the edge to `parent_id`: the edges to every other
+    ///     target die with this object too (GH #85).
     ///   * The cover bytes are the rev_edge value the parent's scan
     ///     returned. With symmetric covers (inline-relations create or
     ///     update-time refresh), this blob carries every OTHER forward 1:1
@@ -202,7 +220,7 @@ impl DatabaseCore {
         deleted: &mut HashMap<(u64, u64), DeletedFields>,
         arena: &mut TombstoneArena,
         ft_delta: &mut StatsDelta,
-        cascade_ctx: Option<(u64, Bytes)>,
+        cascade_ctx: Option<CascadeCtx>,
         peer_losses: &mut Vec<PeerLoss>,
         removed: &mut Vec<CascadeEdge<'s>>,
     ) -> EngineResult<()> {
@@ -497,7 +515,11 @@ impl DatabaseCore {
                 deleted,
                 arena,
                 ft_delta,
-                Some((cascade_rel_id, cascade_cover)),
+                Some(CascadeCtx {
+                    parent_id: object_id,
+                    rel_id: cascade_rel_id,
+                    cover: cascade_cover,
+                }),
                 peer_losses,
                 removed,
             )?;
@@ -511,11 +533,30 @@ impl DatabaseCore {
         //   2) Fallback `scan_prefix_raw` for relations not covered
         //      (many-relations always; forward 1:1 with no peer at the
         //      cover-write time).
+        // The parent's own edge was tombstoned by the parent. A to-one
+        // parent relation holds nothing else, so it is covered outright; a
+        // to-many one is scanned like any other, skipping only the edge to
+        // the parent (`parent_edge`), so its edges to other targets don't
+        // dangle (GH #85).
         // Tiny Vec — typical type has ≤ 4 forward relations, linear-scan
         // `contains` is faster than a HashSet at that size.
         let mut covered_rel_ids: Vec<u64> = Vec::with_capacity(4);
-        if let Some((parent_rel_id, ref cover)) = cascade_ctx {
-            covered_rel_ids.push(parent_rel_id);
+        let mut parent_edge: Option<(u64, u64)> = None;
+        if let Some(CascadeCtx {
+            parent_id,
+            rel_id: parent_rel_id,
+            ref cover,
+        }) = cascade_ctx
+        {
+            let parent_rel_is_many = meta
+                .forward_relations
+                .iter()
+                .any(|rel| rel.rel_id == parent_rel_id && rel.is_many);
+            if parent_rel_is_many {
+                parent_edge = Some((parent_rel_id, parent_id));
+            } else {
+                covered_rel_ids.push(parent_rel_id);
+            }
             // Peer ids from an unsound store's cover may be stale: taking one
             // would tombstone an edge that is gone and leave the real one
             // dangling, so those stores scan the edge index instead.
@@ -549,6 +590,9 @@ impl DatabaseCore {
             let edge_prefix = KeyBuilder::edge_prefix(object_id, rel.rel_id);
             let outbound = self.scan_prefix_raw(txn, &edge_prefix)?;
             for (target_id, _) in &outbound {
+                if parent_edge == Some((rel.rel_id, *target_id)) {
+                    continue; // the parent's edge: tombstoned by the parent
+                }
                 arena.push_edge(object_id, rel.rel_id, *target_id);
                 arena.push_reverse_edge(*target_id, rel.rel_id, object_id);
                 removed.push(CascadeEdge {
