@@ -108,7 +108,7 @@ pub(crate) struct MigratingFieldHook {
 /// `<field>__shadow_cv`) — siblings written into the object blob during a
 /// migration that must never leak to callers. (The `__`-infix namespace is
 /// reserved, like the `__cover` covers.)
-pub(crate) fn is_shadow_sibling_key(key: &str) -> bool {
+pub(super) fn is_shadow_sibling_key(key: &str) -> bool {
     key.ends_with("__shadow") || key.ends_with("__shadow_cv")
 }
 

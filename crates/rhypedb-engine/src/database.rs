@@ -10,8 +10,8 @@
 //!   `migration_driver`, `migration_cutover`, `migration_cancel`,
 //!   `migration_resume`, `migration_status`;
 //! - writes: `write_ctx`, `write_create`, `write_update`, `write_delete`,
-//!   `write_link`, `txn`, `guarded`, `guard_view`, `link_events`,
-//!   `inverse_link`, `validate`;
+//!   `delete_arena`, `write_link`, `txn`, `guarded`, `guard_view`,
+//!   `link_events`, `inverse_link`, `validate`;
 //! - object generations: `versions`, `version_stamps`;
 //! - the head (latest committed) version: `head`;
 //! - covers: `cover_build`, `cover_rewrite`, `cover_refresh`;
@@ -38,6 +38,7 @@ use crate::object::{FieldMap, Value, deserialize_fields, serialize_fields};
 mod cover_build;
 mod cover_refresh;
 mod cover_rewrite;
+mod delete_arena;
 mod export;
 mod filter_scan;
 mod filter_scan_typed;
@@ -175,7 +176,7 @@ use index_encoding::{encode_bool_for_index, encode_float_for_index, value_to_ind
 use indexes::build_field_index_key;
 use link_events::EdgeWrite;
 use migration_types::MigrationDriver;
-use schema_catalog::TombstoneArena;
+use delete_arena::TombstoneArena;
 use validate::{validate_edge_value, validate_value};
 
 /// Pre-resolved per-type metadata the cascade hot path consults to avoid
