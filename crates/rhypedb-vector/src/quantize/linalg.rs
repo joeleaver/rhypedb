@@ -84,12 +84,12 @@ pub(super) fn mat_vec_mul_transpose(matrix: &[f32], vector: &[f32], dims: usize)
 /// multiple-accumulator fallback everywhere else. Both *reassociate* the
 /// summation (and the AVX2 path fuses each multiply-add), so the result is NOT
 /// bit-identical to a naive left-to-right `.sum()` — it differs by at most a
-/// few ULPs. That is fine for every caller here: this dot feeds the rotation /
-/// QJL projection matvecs, whose outputs are either quantized or handed to the
+/// few ULPs. That is fine for every caller here: this dot feeds the rotation
+/// matvecs, whose outputs are either quantized or handed to the
 /// already-approximate TurboQuant distance estimator, where a sub-ULP
 /// perturbation sits far below the quantization noise floor (recall is verified
 /// to be preserved within HNSW run-to-run variance). The distance kernel
-/// ([`mse_dot_fused`]/[`correction_dot_fused`]) likewise reassociates for ILP;
+/// ([`mse_dot_fused`]) likewise reassociates for ILP;
 /// the index *decode* there stays exact, only the accumulation order changes.
 ///
 /// [`mse_dot_fused`]: super::fused::mse_dot_fused
