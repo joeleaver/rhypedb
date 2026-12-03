@@ -2718,6 +2718,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "http-body",
  "libmimalloc-sys",
  "mimalloc",
  "parking_lot",

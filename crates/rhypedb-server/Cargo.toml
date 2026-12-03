@@ -68,6 +68,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 axum = { workspace = true }
+# `Frame`, to wrap a request body and see whether a handler read it to its end
+# (the lingering close in `http_conn`).
+http-body = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }

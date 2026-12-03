@@ -253,7 +253,9 @@ async fn http_transactions() {
     let app = data_plane_router().with_state(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Served as production serves it: the 413 below is sent before the body is
+    // read, and only the lingering close lets the client read it (GH #108).
+    let server = tokio::spawn(async move { crate::http_conn::serve_http(listener, app).await.unwrap() });
     let post = move |body: serde_json::Value| {
         let mut resp = ureq::post(&format!("http://{addr}/query"))
             .config()
