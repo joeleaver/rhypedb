@@ -1,6 +1,6 @@
 {
   "name": "@rhypedb/client",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Official TypeScript client for rhypedb: typed queries, prepared statements, vector ingest, and change-event subscriptions over the binary TCP protocol. Node/Bun/Deno (not browsers — it speaks raw TCP).",
   "license": "MIT OR Apache-2.0",
   "repository": {
