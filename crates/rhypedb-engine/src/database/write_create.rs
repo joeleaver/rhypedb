@@ -8,10 +8,11 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use rhypedb_schema::FieldType;
 use rhypedb_storage::key::KeyBuilder;
-use rhypedb_subscribe::ChangeKind;
+use rhypedb_subscribe::{ChangeKind, EdgeOp};
 
+use super::link_events::InlineEdge;
 use super::write_ctx::WriteCtx;
-use super::{DatabaseCore, build_field_index_key, build_inflight_cover, guard_view, validate_value};
+use super::{DatabaseCore, EdgeWrite, build_field_index_key, build_inflight_cover, guard_view, validate_value};
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::{StatsDelta, tokenize_for_index};
 use crate::object::{FieldMap, Object, Value, serialize_fields};
@@ -124,9 +125,10 @@ impl DatabaseCore {
             });
         }
         let mut puts: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut inline_edges: Vec<InlineEdge> = Vec::new();
         let scalar_fields = self.stage_create_writes(
             &mut cx.txn, type_name, type_def, type_id, object_id, fields, &mut puts,
-            staged_unique, &mut cx.ft_delta,
+            staged_unique, &mut cx.ft_delta, &mut inline_edges,
         )?;
         // `stage_create_writes` bumped this object's in-memory generation to 1
         // (born-at-1); `cx` undoes it unless the write lands.
@@ -147,6 +149,19 @@ impl DatabaseCore {
             Some(blob),
             None,
         );
+        // Each inline relation is an edge the create adds (GH #80): its
+        // targets' `@inverse` sides get the `Link` a `link` would give them.
+        // The new object's own side needs none (its end is `Created`).
+        for e in &inline_edges {
+            cx.edge_event(&EdgeWrite {
+                op: EdgeOp::Link,
+                source_type: type_name,
+                source_id: object_id,
+                field: &e.field,
+                target_type: &e.target_type,
+                target_id: e.target_id,
+            })?;
+        }
         Ok(scalar_fields)
     }
 
@@ -167,7 +182,9 @@ impl DatabaseCore {
     /// are caught via `staged`, which the caller threads across every row of a
     /// `create_batch` (a buffered put can't be seen by a later row's
     /// `storage.get`). All other writes accumulate into `puts` for the caller to
-    /// flush via `put_batch`. Returns the scalar-only `FieldMap` for the response.
+    /// flush via `put_batch`. Every edge staged from an inline relation is
+    /// appended to `inline_edges`, for the caller to record for its events.
+    /// Returns the scalar-only `FieldMap` for the response.
     #[allow(clippy::too_many_arguments)]
     fn stage_create_writes(
         &self,
@@ -180,6 +197,7 @@ impl DatabaseCore {
         puts: &mut Vec<(Bytes, Bytes)>,
         staged: &mut HashMap<Bytes, u64>,
         ft_delta: &mut StatsDelta,
+        inline_edges: &mut Vec<InlineEdge>,
     ) -> EngineResult<FieldMap> {
         // First pass: validate, split scalars from relations.
         let mut scalar_fields = FieldMap::new();
@@ -354,6 +372,9 @@ impl DatabaseCore {
                 rev_value,
             ));
         }
+        inline_edges.extend(links.into_iter().map(|(field, target_id, target_type, ..)| {
+            InlineEdge { field, target_type, target_id }
+        }));
 
         // Born at generation 1 — IN MEMORY ONLY, no persisted `g:` key.
         // Generation 0 means "absent": a live, never-updated object reads

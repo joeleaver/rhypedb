@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use rhypedb_schema::OnDeletePolicy;
 use rhypedb_storage::key::KeyBuilder;
-use rhypedb_subscribe::ChangeKind;
+use rhypedb_subscribe::{ChangeKind, EdgeOp};
 
+use super::link_events::CascadeEdge;
 use super::write_ctx::{DeletedFields, WriteCtx};
 use super::*;
 
@@ -96,6 +97,8 @@ impl DatabaseCore {
         // mallocs replaced by ONE.
         let mut arena = TombstoneArena::new();
         let mut peer_losses: Vec<PeerLoss> = Vec::new();
+        // The edges the cascade removes, for the survivors' `Unlink` events.
+        let mut removed: Vec<CascadeEdge<'_>> = Vec::new();
 
         // Top-level delete: verify existence (per public API contract).
         // Pass `None` for the cascade context — there's no parent rev_edge
@@ -110,6 +113,7 @@ impl DatabaseCore {
             &mut cx.ft_delta,
             None,
             &mut peer_losses,
+            &mut removed,
         )?;
 
         // Surviving objects that lost a to-one peer (an `@on_delete(remove)`
@@ -125,6 +129,28 @@ impl DatabaseCore {
 
         self.storage.delete_batch(&mut cx.txn, &arena.into_keys())?;
 
+        // An object that survives the cascade (the source of an
+        // `@on_delete(remove)` edge to a deleted object, or the target of a
+        // deleted object's edge) gets the `Unlink` an `unlink` of that edge
+        // would give it (GH #80). The deleted end gets none: the commit
+        // marks it `Deleted`, and its `Delete` event reports the change.
+        // Recorded before the Delete events, which consume `deleted`; the
+        // commit publishes object events first regardless.
+        let name = |t: u64| self.type_name_by_id.get(&t).map(String::as_str).unwrap_or_default();
+        let survives = |t: u64, id: u64| !deleted.contains_key(&(t, id));
+        for e in &removed {
+            if !survives(e.source_type_id, e.source_id) && !survives(e.target_type_id, e.target_id) {
+                continue; // both ends' `Delete` events report it
+            }
+            cx.edge_event(&EdgeWrite {
+                op: EdgeOp::Unlink,
+                source_type: name(e.source_type_id),
+                source_id: e.source_id,
+                field: e.field,
+                target_type: name(e.target_type_id),
+                target_id: e.target_id,
+            })?;
+        }
         // One Delete event per deleted object; the commit also drops their
         // in-memory generations (their `g:` keys were tombstoned above).
         for ((del_type_id, del_id), fields) in deleted {
@@ -158,12 +184,17 @@ impl DatabaseCore {
     ///     stage tombstones without a per-relation `scan_prefix`. At
     ///     K=100 cascading Ratings this drops 200 LSM scans per User
     ///     delete.
+    ///
+    /// `removed` collects every edge the walk tombstones between an object it
+    /// deletes and one it does not reach (an `@on_delete(remove)` source, or
+    /// an outbound target), for the survivors' `Unlink` events. It may also
+    /// hold edges whose ends both end up deleted; those get no event.
     // Internal staging helper: the args are cohesive (txn + identity +
     // delete-mode flags); grouping them into a struct would add indirection
     // without clarity.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn delete_inner(
-        &self,
+    pub(super) fn delete_inner<'s>(
+        &'s self,
         txn: &mut rhypedb_storage::mvcc::Transaction,
         type_id: u64,
         object_id: u64,
@@ -173,6 +204,7 @@ impl DatabaseCore {
         ft_delta: &mut StatsDelta,
         cascade_ctx: Option<(u64, Bytes)>,
         peer_losses: &mut Vec<PeerLoss>,
+        removed: &mut Vec<CascadeEdge<'s>>,
     ) -> EngineResult<()> {
         if deleted.contains_key(&(type_id, object_id)) {
             return Ok(()); // already deleted in this cascade chain
@@ -405,6 +437,13 @@ impl DatabaseCore {
                         for (source_id, _) in reverse_edges {
                             arena.push_edge(source_id, inc.rel_id, object_id);
                             arena.push_reverse_edge(object_id, inc.rel_id, source_id);
+                            removed.push(CascadeEdge {
+                                source_type_id: inc.source_type_id,
+                                source_id,
+                                field: &inc.source_field,
+                                target_type_id: type_id,
+                                target_id: object_id,
+                            });
                             if !inc.is_many {
                                 peer_losses.push(PeerLoss {
                                     source_type_id: inc.source_type_id,
@@ -460,6 +499,7 @@ impl DatabaseCore {
                 ft_delta,
                 Some((cascade_rel_id, cascade_cover)),
                 peer_losses,
+                removed,
             )?;
         }
 
@@ -490,6 +530,13 @@ impl DatabaseCore {
                         arena.push_edge(object_id, rel.rel_id, target_id);
                         arena.push_reverse_edge(target_id, rel.rel_id, object_id);
                         covered_rel_ids.push(rel.rel_id);
+                        removed.push(CascadeEdge {
+                            source_type_id: type_id,
+                            source_id: object_id,
+                            field: &rel.field_name,
+                            target_type_id: rel.target_type_id,
+                            target_id,
+                        });
                     }
                 }
             }
@@ -504,6 +551,13 @@ impl DatabaseCore {
             for (target_id, _) in &outbound {
                 arena.push_edge(object_id, rel.rel_id, *target_id);
                 arena.push_reverse_edge(*target_id, rel.rel_id, object_id);
+                removed.push(CascadeEdge {
+                    source_type_id: type_id,
+                    source_id: object_id,
+                    field: &rel.field_name,
+                    target_type_id: rel.target_type_id,
+                    target_id: *target_id,
+                });
             }
         }
 

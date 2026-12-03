@@ -50,6 +50,8 @@ mod guarded_tests;
 mod inverse_link_tests;
 #[cfg(test)]
 mod link_events_tests;
+#[cfg(test)]
+mod relation_write_events_tests;
 pub(crate) use versions::VersionCounters;
 pub use guard_view::GuardView;
 pub use guarded::ObjectGuard;
@@ -415,6 +417,8 @@ struct ForwardRelMeta {
     field_name: String,
     rel_id: u64,
     is_many: bool,
+    /// The relation's target type, for a cascade's `Unlink` events.
+    target_type_id: u64,
 }
 
 /// The rhypedb database engine.
@@ -1489,6 +1493,7 @@ impl Database {
                         field_name: field.name.clone(),
                         rel_id,
                         is_many: rel.is_many,
+                        target_type_id: type_ids[&rel.target_type],
                     });
                 }
             }
