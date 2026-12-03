@@ -19,7 +19,7 @@ use super::zone_fields::{ZoneFieldIdLookup, do_extract_zone_fields};
 const COVER_PEERS_FORMAT: u32 = 1;
 
 /// Whether this store's reverse-edge covers carry trustworthy to-one peer ids
-/// (see [`DatabaseCore::cover_peers_sound`]). The `c:C:` marker answers it;
+/// (see [`DatabaseCore::cover_peers_sound`](super::DatabaseCore::cover_peers_sound)). The `c:C:` marker answers it;
 /// without one, a store with no reverse edges at all — a new database, or one
 /// that never linked anything — is trivially sound, so the marker is written
 /// now. Any other unmarked store was written by a rhypedb that let peer ids

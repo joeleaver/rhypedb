@@ -112,7 +112,7 @@ pub(super) fn build_inflight_cover(
 
 /// Embed one peer target's serialized object under `<name>__cover` with its
 /// generation stamp under `<name>__cover_v` — unless the blob is larger than
-/// [`OpenOptions::cover_max_bytes`]. An oversized target is left uncovered:
+/// [`OpenOptions::cover_max_bytes`](super::OpenOptions::cover_max_bytes). An oversized target is left uncovered:
 /// the peer id (already in the map) still lets the executor's fusion path
 /// find it, and an absent `__cover` routes that id through the ordinary
 /// per-id probe — the same path a stale cover takes. Copying a large object
