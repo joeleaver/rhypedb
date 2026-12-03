@@ -204,9 +204,9 @@ impl DatabaseCore {
             };
 
         // `updates` is consumed by the merge below; the embedding jobs depend
-        // on which fields THIS update names, so stage them first and enqueue
-        // only once the commit has landed.
-        let vectorize = self.vectorize_jobs(type_name, [(object_id, &updates)]);
+        // on which fields THIS update names, so compute them first. The
+        // context stages them into the transaction when it commits.
+        let vectorize = self.vectorize_jobs(type_name, [(object_id, &updates)])?;
         let any_update = !updates.is_empty();
         for (k, v) in updates {
             fields.insert(k, v);

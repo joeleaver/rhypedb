@@ -9,9 +9,13 @@
 //!   same transaction read them). They go on an undo log, rolled back in
 //!   reverse order if the attempt does not commit, which `Drop` guarantees on
 //!   every way out (an error, a conflict, a rejected guard, a panic);
+//! * **embedding jobs**, collected step by step and staged into the
+//!   transaction just before it commits (see [`crate::auto_vectorize`]), so a
+//!   committed `@vectorize` object always has its queue entry and `Pending`
+//!   state, crash or not, and an attempt that does not commit owes nothing;
 //! * **deferred effects**, applied only once the commit has landed: full-text
-//!   statistics, embedding jobs, cover refreshes, forgetting the generations of
-//!   deleted objects, and the change events.
+//!   statistics, cover refreshes, forgetting the generations of deleted
+//!   objects, and the change events.
 //!
 //! Events are collected, not published inline, so that every event of a
 //! commit carries its version, and so that one object written by several
@@ -28,6 +32,7 @@ use rhypedb_subscribe::{ChangeKind, EdgeOp};
 use super::link_events::End;
 use super::{DatabaseCore, EdgeWrite, fields_to_json};
 use crate::auto_vectorize::PendingVectorize;
+use crate::vectorizer::StagedJob;
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::StatsDelta;
 use crate::object::deserialize_fields;
@@ -82,7 +87,7 @@ pub(super) struct WriteCtx<'a> {
     committed: bool,
     /// The full-text statistics delta, applied after the commit.
     pub(super) ft_delta: StatsDelta,
-    vectorize: Option<PendingVectorize>,
+    vectorize: PendingVectorize,
     cover_refresh: Vec<(u64, u64)>,
     /// `(type_id, object_id)` of objects created / deleted by this attempt.
     created: HashSet<(u64, u64)>,
@@ -106,7 +111,7 @@ impl<'a> WriteCtx<'a> {
             undo: Vec::new(),
             committed: false,
             ft_delta: StatsDelta::default(),
-            vectorize: None,
+            vectorize: PendingVectorize::default(),
             cover_refresh: Vec::new(),
             created: HashSet::new(),
             deleted: HashSet::new(),
@@ -127,13 +132,9 @@ impl<'a> WriteCtx<'a> {
         self.undo.push(Undo::Bump { type_id, object_id, generation });
     }
 
-    /// Embedding jobs to enqueue after the commit.
-    pub(super) fn vectorize(&mut self, pending: Option<PendingVectorize>) {
-        let Some(pending) = pending else { return };
-        match &mut self.vectorize {
-            Some(all) => all.absorb(pending),
-            None => self.vectorize = Some(pending),
-        }
+    /// Embedding jobs a step owes, staged into the transaction at commit.
+    pub(super) fn vectorize(&mut self, jobs: Vec<StagedJob>) {
+        self.vectorize.extend(jobs);
     }
 
     /// A cover refresh to enqueue after the commit (an object whose
@@ -232,20 +233,25 @@ impl<'a> WriteCtx<'a> {
         // version: it keeps both the commit version and the one before it
         // (where a deleted peer's fields are read) readable for the events.
         let pin = if self.edges.is_empty() { None } else { core.edge_event_pin() };
+        // Stage the embedding jobs in the transaction itself, so they commit
+        // (or not) with the writes that owe them. An object this attempt
+        // deleted owes none; one written by several steps owes one per field.
+        let deleted = &self.deleted;
+        let jobs = std::mem::take(&mut self.vectorize)
+            .into_owed(|type_id, id| deleted.contains(&(type_id, id)));
+        let staged = core.stage_vectorize(&mut self.txn, &jobs)?;
         let version = core.storage.commit(&mut self.txn).map_err(|e| match e {
             rhypedb_storage::Error::WriteConflict => EngineError::WriteConflict,
             other => EngineError::Storage(other),
         })?;
         self.committed = true;
+        staged.committed();
 
         core.apply_fulltext_delta(&self.ft_delta);
         let deleted = &self.deleted;
         let gone = |type_name: &str, id: u64| {
             core.type_ids.get(type_name).is_some_and(|t| deleted.contains(&(*t, id)))
         };
-        if let Some(pending) = self.vectorize.take() {
-            core.enqueue_vectorize(pending.without(gone));
-        }
         let mut refreshed = HashSet::new();
         for &(type_id, object_id) in &self.cover_refresh {
             if !deleted.contains(&(type_id, object_id)) && refreshed.insert((type_id, object_id)) {

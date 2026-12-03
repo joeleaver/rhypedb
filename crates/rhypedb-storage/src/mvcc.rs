@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A committed transaction's written keys, for conflict detection: the SORTED,
 /// de-duplicated 64-bit fingerprints of the keys (8 bytes per key, binary
@@ -169,6 +169,7 @@ impl TransactionManager {
             index: HashMap::default(),
             read_guards: Vec::new(),
             conflict_tokens: Vec::new(),
+            unchecked: HashSet::default(),
             statements: None,
             hold: Some(Arc::clone(&self.active_snapshots)),
         }
@@ -213,6 +214,25 @@ impl TransactionManager {
             .collect();
         write_set.sort_unstable();
         write_set.dedup();
+        // The keys this transaction checks for conflicts: every logged key
+        // except its unchecked puts (see `record_put_unchecked`), which are
+        // logged so later transactions conflict with them, but never make
+        // this one fail.
+        let check_set: std::borrow::Cow<'_, [u64]> = if txn.unchecked.is_empty() {
+            std::borrow::Cow::Borrowed(&write_set)
+        } else {
+            let mut checked: Vec<u64> = txn
+                .writes
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|k| !txn.unchecked.contains(*k))
+                .chain(txn.conflict_tokens.iter())
+                .map(|k| self.key_hasher.hash_one(k))
+                .collect();
+            checked.sort_unstable();
+            checked.dedup();
+            std::borrow::Cow::Owned(checked)
+        };
         // Read guards join the conflict check but are not logged: they are not
         // writes, so no later transaction can conflict with them.
         let mut guard_set: Vec<u64> = txn
@@ -238,7 +258,7 @@ impl TransactionManager {
             if committed.commit_version <= txn.snapshot {
                 continue;
             }
-            if sorted_intersect(&write_set, &committed.write_set)
+            if sorted_intersect(&check_set, &committed.write_set)
                 || sorted_intersect(&guard_set, &committed.write_set)
             {
                 // Conflict: return WITHOUT applying or consuming a version.
@@ -261,6 +281,7 @@ impl TransactionManager {
         // aborts.
         apply(commit_version, &txn.writes)?;
 
+        drop(check_set);
         state.logged_keys += write_set.len();
         state.committed_log.push_back(CommittedTxn {
             commit_version,
@@ -362,6 +383,10 @@ pub struct Transaction {
     /// [`record_conflict_token`](Self::record_conflict_token)): fingerprinted
     /// into the committed write set, never applied, logged or persisted.
     conflict_tokens: Vec<Bytes>,
+    /// Keys whose buffered write is an unchecked put (see
+    /// [`record_put_unchecked`](Self::record_put_unchecked)): logged in the
+    /// committed write set, left out of this transaction's own conflict check.
+    unchecked: HashSet<Bytes, ahash::RandomState>,
     /// Statement-level read-your-own-writes, `None` until the first
     /// [`end_statement`](Self::end_statement) (so a single-statement
     /// transaction pays nothing and reads exactly as before).
@@ -390,11 +415,37 @@ impl Transaction {
 
     /// Buffer a put for `key` (last write per key wins).
     pub fn record_put(&mut self, key: Bytes, value: Bytes) {
+        if !self.unchecked.is_empty() {
+            self.unchecked.remove(&key);
+        }
+        self.upsert(key, Some(value));
+    }
+
+    /// Buffer a put for `key` that never makes THIS transaction fail its
+    /// commit, while still making later conflicting transactions fail.
+    ///
+    /// The key joins the committed write set like any write, so a transaction
+    /// with an older snapshot that wrote (or read-guarded) `key` fails its
+    /// commit with `WriteConflict` once this one commits. But this
+    /// transaction's own conflict check skips it: a write to `key` committed
+    /// after this snapshot does not fail this commit, and the value committed
+    /// LAST (by commit version) is the one readers see. Use it only for a key
+    /// whose value this transaction means to assert over whatever any
+    /// concurrent writer stored, such as a "work is owed" marker that a
+    /// background worker also writes: the foreground write must not fail
+    /// because the worker touched the marker, and the worker must notice that
+    /// the foreground re-asserted it. A later `record_put` or `record_delete`
+    /// of the same key in this transaction makes the key checked again.
+    pub fn record_put_unchecked(&mut self, key: Bytes, value: Bytes) {
+        self.unchecked.insert(key.clone());
         self.upsert(key, Some(value));
     }
 
     /// Buffer a delete (tombstone) for `key` (last write per key wins).
     pub fn record_delete(&mut self, key: Bytes) {
+        if !self.unchecked.is_empty() {
+            self.unchecked.remove(&key);
+        }
         self.upsert(key, None);
     }
 

@@ -141,7 +141,7 @@ impl DatabaseCore {
             .expect("stage_create_writes stages the object's blob");
         self.storage.put_batch(&mut cx.txn, &puts)?;
         if kind == CreateKind::New {
-            cx.vectorize(self.vectorize_jobs(type_name, [(object_id, &scalar_fields)]));
+            cx.vectorize(self.vectorize_jobs(type_name, [(object_id, &scalar_fields)])?);
         }
         cx.object_event(
             ChangeKind::Create,

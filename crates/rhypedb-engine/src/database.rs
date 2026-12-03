@@ -1694,7 +1694,7 @@ impl Database {
             },
             vectorizer: match &carry {
                 Some(c) => Arc::clone(&c.vectorizer),
-                None => Arc::new(arc_swap::ArcSwapOption::empty()),
+                None => Arc::new(crate::auto_vectorize::AttachedVectorizer::empty()),
             },
             opts: options.clone(),
             migrated: std::sync::atomic::AtomicBool::new(false),

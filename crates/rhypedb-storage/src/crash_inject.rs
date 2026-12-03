@@ -99,9 +99,9 @@ pub enum Site {
     /// at `vector_state == Pending` with no `v:` vector yet — the orphan window
     /// recovery (`reconcile_pending_jobs`) must re-enqueue them on reopen.
     VectorizeAfterClaimCommit,
-    /// `Vectorizer::store_and_index`: after the in-RAM HNSW `index.insert` and
-    /// `begin_txn`, before the `v:`/state put+commit. The HNSW (in-RAM, discarded
-    /// on crash) is ahead of the LSM; nothing durable for this object yet.
+    /// `Vectorizer::store_and_index`: inside the settling transaction, after
+    /// the superseded check, before the `v:`/state put+commit. Nothing durable
+    /// for this object yet (the in-RAM HNSW insert follows the commit).
     /// (`store_and_index` is shared with the BYO `ingest_vector` path, so this site
     /// also covers a crash there; the vectorize harness arms it via the queue.)
     VectorizeBeforeStoreCommit,
