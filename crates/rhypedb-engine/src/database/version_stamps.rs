@@ -58,7 +58,7 @@ impl DatabaseCore {
     }
 
     /// Undo a create's born-at-1 bump whose write didn't land (see
-    /// [`VersionCounters::rollback_create`]).
+    /// [`VersionCounters::rollback_create`](super::VersionCounters::rollback_create)).
     pub(super) fn rollback_create_version(&self, type_id: u64, object_id: u64) {
         let mut counters = self.version_counters.write();
         counters.rollback_create(type_id, object_id);
@@ -66,7 +66,7 @@ impl DatabaseCore {
             .store(counters.updated_len(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Undo the bump that returned `bumped` (see [`VersionCounters::rollback`]:
+    /// Undo the bump that returned `bumped` (see [`VersionCounters::rollback`](super::VersionCounters::rollback):
     /// a no-op once another writer bumped past it).
     pub(super) fn rollback_version(&self, type_id: u64, object_id: u64, bumped: u64) {
         let mut counters = self.version_counters.write();

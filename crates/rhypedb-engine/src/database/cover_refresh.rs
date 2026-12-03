@@ -36,7 +36,7 @@ const COVER_REFRESH_COALESCE_MAX: usize = 4096;
 
 impl DatabaseCore {
     /// Run, on the calling thread, the work a database opened with
-    /// [`Database::open_in_memory`] defers instead of handing to
+    /// [`Database::open_in_memory`](super::Database::open_in_memory) defers instead of handing to
     /// background threads: every queued cover refresh (coalesced per target)
     /// and every pending full-text backfill or sweep. Returns how many units
     /// ran (refreshed targets plus finished full-text tasks); `0` means there

@@ -235,7 +235,7 @@ impl DatabaseCore {
     /// The value stored in an `i:` entry for an object serialized as
     /// `serialized`: the object itself (a covering index — the read builds
     /// the row straight from the entry), or nothing once the object is larger
-    /// than [`OpenOptions::cover_max_bytes`]. An empty value is the
+    /// than [`OpenOptions::cover_max_bytes`](super::OpenOptions::cover_max_bytes). An empty value is the
     /// long-standing "not covering" form every index reader already handles
     /// by fetching the row from `o:` (GH #26).
     pub(super) fn index_cover_payload(&self, serialized: &Bytes) -> Bytes {

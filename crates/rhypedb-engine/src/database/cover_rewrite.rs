@@ -156,7 +156,7 @@ impl DatabaseCore {
     /// fields and recomputes each of its non-empty reverse-edge values as the
     /// current cover writer builds it (peer ids and capped peer covers, never
     /// the source's own fields; stale peer covers refreshed), and each index
-    /// payload under [`OpenOptions::cover_max_bytes`]. Only entries whose
+    /// payload under [`OpenOptions::cover_max_bytes`](super::OpenOptions::cover_max_bytes). Only entries whose
     /// content differs are written. Run a compaction afterwards
     /// (`storage().compact()`) to reclaim the space.
     ///

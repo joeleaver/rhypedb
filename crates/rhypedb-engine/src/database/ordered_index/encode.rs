@@ -27,7 +27,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 
-use crate::database::{encode_bytes_for_index, encode_f64_for_index, encode_int_for_zone};
+use crate::database::index_encoding::encode_f64_for_index;
+use crate::database::{encode_bytes_for_index, encode_int_for_zone};
 use crate::error::{EngineError, EngineResult};
 use crate::object::Value;
 

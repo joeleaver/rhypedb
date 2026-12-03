@@ -81,7 +81,7 @@ pub(crate) fn encode_str_for_index(s: &str) -> Vec<u8> {
 /// their bit pattern and sort at one end — fine for our index (we don't
 /// distinguish NaN from itself for Eq), but the exact NaN position isn't a
 /// stable API guarantee.
-pub(crate) fn encode_f64_for_index(v: f64) -> [u8; 8] {
+pub(super) fn encode_f64_for_index(v: f64) -> [u8; 8] {
     let bits = v.to_bits();
     let xform = if bits & 0x8000_0000_0000_0000 != 0 {
         !bits

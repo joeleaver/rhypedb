@@ -78,7 +78,7 @@ impl DatabaseCore {
     /// Through an `@inverse` field whose copies are trusted
     /// ([`cover_peers_sound`](Self::cover_peers_sound)), each reverse edge holds
     /// the peer's id and, for a peer up to
-    /// [`OpenOptions::cover_max_bytes`], a copy of it stamped with the peer's
+    /// [`OpenOptions::cover_max_bytes`](super::OpenOptions::cover_max_bytes), a copy of it stamped with the peer's
     /// generation. A copy whose stamp matches the peer's current generation is
     /// read in place; only peers without a current copy are looked up, in one
     /// batched read at the scan's snapshot. Otherwise every peer resolves

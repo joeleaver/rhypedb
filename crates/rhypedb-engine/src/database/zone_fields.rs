@@ -24,7 +24,7 @@ pub(crate) type ZoneFieldIdLookup = HashMap<u64, Vec<(String, u32)>>;
 /// type that has at least one zone-eligible scalar field (the integer scalars
 /// plus `DateTime`); the engine never enrolls the others in zone maps
 /// (`encode_int_for_zone` returns `None` for them).
-pub(crate) fn build_zone_field_id_lookup(
+pub(super) fn build_zone_field_id_lookup(
     schema: &Schema,
     type_ids: &HashMap<String, u64>,
     field_ids: &HashMap<String, u64>,
@@ -80,7 +80,7 @@ fn field_is_zone_eligible(field: &rhypedb_schema::FieldDef) -> bool {
 /// unique-index entries, etc.) since their values aren't FieldMaps. Object
 /// keys are `o:<type>:<id>` so the prefix check is a 2-byte compare;
 /// `type_id` lives at bytes 2..10 (big-endian u64, per `KeyBuilder::object`).
-pub(crate) fn do_extract_zone_fields(
+pub(super) fn do_extract_zone_fields(
     lookup: &ZoneFieldIdLookup,
     internal_key: &[u8],
     value: &[u8],
@@ -109,7 +109,7 @@ pub(crate) fn do_extract_zone_fields(
 /// predicate. Takes the single predicate-field `Value` (extracted via
 /// `extract_field` — no full deserialize) and re-applies the integer compare.
 /// A non-integer / absent value never matches.
-pub(crate) fn value_passes_int_predicate(
+pub(super) fn value_passes_int_predicate(
     value: &Value,
     op: rhypedb_storage::zone::CompareOp,
     target_u64: u64,
