@@ -32,10 +32,8 @@ thiserror = { workspace = true }
 # tokio). When the feature is on, these are also available to the async tests.
 tokio = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
-# TCP keepalive (idle / interval / retries) on every client socket.
-socket2 = "0.6"
-
-[dev-dependencies]
-# The keepalive getters (`keepalive_time` / `_interval` / `_retries`) live behind
-# socket2's `all` feature; the tests read them back to prove the config applied.
+# TCP keepalive (idle / interval / retries) on every client socket. The
+# interval / retries setters (`TcpKeepalive::with_interval` / `with_retries`)
+# and their getters live behind socket2's `all` feature, so it must be on for
+# the library itself, not only for the tests.
 socket2 = { version = "0.6", features = ["all"] }

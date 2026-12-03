@@ -63,6 +63,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (onnx-dynamic)
         run: cargo clippy -p rhypedb-embed --no-default-features --features onnx-dynamic --all-targets -- -D warnings
+      - name: Each crate builds as a dependency
+        # `--all-targets` and the tests pull in dev-dependencies, whose features
+        # unify into the library build. A crate that only compiles because a
+        # dev-dependency turned a feature on then breaks for every downstream
+        # user (v0.3.0's rhypedb-client needed socket2's `all`). Checking each
+        # package alone, without test targets, builds it the way a dependent does.
+        run: |
+          set -e
+          for p in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name'); do
+            echo "::group::cargo check -p $p"
+            cargo check -p "$p"
+            echo "::endgroup::"
+          done
+          cargo check -p rhypedb-client --features async
 
   test:
     # Slow: batch PRs, master and manual runs only (see the header).
