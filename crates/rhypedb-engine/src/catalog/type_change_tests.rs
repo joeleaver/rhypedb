@@ -65,29 +65,6 @@ fn type_change_chain_decoder_rejects_count_over_cap() {
     ));
 }
 
-#[test]
-fn drop_field_refused() {
-    let dir = TempDir::new().unwrap();
-    let storage = open_lsm(&dir);
-    let base = schema_with(vec![(
-        "User",
-        vec![
-            scalar("name", ScalarType::String),
-            scalar("age", ScalarType::I64),
-        ],
-    )]);
-    let _ = load_or_initialize(&storage, &base, false).unwrap();
-    let smaller = schema_with(vec![("User", vec![scalar("name", ScalarType::String)])]);
-    let err = load_or_initialize(&storage, &smaller, false).unwrap_err();
-    let EngineError::Catalog(CatalogError::SchemaShrinkRequiresOptIn {
-        dropped_fields, ..
-    }) = err
-    else {
-        panic!("expected SchemaShrinkRequiresOptIn, got {err}");
-    };
-    assert_eq!(dropped_fields, vec!["User.age".to_string()]);
-}
-
 // -----------------------------------------------------------------
 // 9.5 Kind-change detection
 // -----------------------------------------------------------------

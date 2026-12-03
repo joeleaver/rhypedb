@@ -79,7 +79,7 @@ pub(crate) fn read_partition_progress(
 /// `partition_range` is empty (`lo>=hi`, immediately complete). The counts sum
 /// over partitions regardless of `all_done` (so the cap-exceed/dry-run paths can
 /// roll them up, and a resume can seed the soft cap counter from them).
-pub(crate) fn sum_partition_counts(
+fn sum_partition_counts(
     storage: &LsmTree,
     plan_id: u64,
     parallel_degree: u8,

@@ -227,3 +227,28 @@ fn add_indexed_directive_does_not_renumber_existing() {
     let after = load_or_initialize(&storage, &with_index, false).unwrap();
     assert_eq!(after.field_ids["User.age"], age_id);
 }
+
+#[test]
+fn add_fulltext_directive_does_not_renumber_existing() {
+    // Adding @fulltext to a populated catalog is a pure directive change:
+    // reconcile runs (digest changed) but allocates nothing.
+    let dir = TempDir::new().unwrap();
+    let storage = open_lsm(&dir);
+    let before = schema_with(vec![(
+        "Post",
+        vec![scalar("title", ScalarType::String), scalar("body", ScalarType::String)],
+    )]);
+    let cat1 = load_or_initialize(&storage, &before, false).unwrap();
+    let title_id = cat1.field_ids["Post.title"];
+    let body_id = cat1.field_ids["Post.body"];
+
+    let after = schema_with(vec![(
+        "Post",
+        vec![scalar("title", ScalarType::String), scalar_fulltext("body", true)],
+    )]);
+    let cat2 = load_or_initialize(&storage, &after, false).unwrap();
+    assert_eq!(cat2.field_ids["Post.title"], title_id);
+    assert_eq!(cat2.field_ids["Post.body"], body_id);
+    assert_eq!(cat2.type_ids["Post"], cat1.type_ids["Post"]);
+    assert_eq!(cat2.next_field, cat1.next_field);
+}

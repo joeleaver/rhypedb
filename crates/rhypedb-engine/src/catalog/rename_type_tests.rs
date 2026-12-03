@@ -346,3 +346,27 @@ fn old_name_is_free_after_rename_and_allocates_fresh_id_if_readded() {
     // No tombstone — rename doesn't tombstone.
     assert!(!cat_after.tombstoned_type_names.contains("User"));
 }
+
+#[test]
+fn rename_type_new_name_with_double_underscore_refused() {
+    let dir = TempDir::new().unwrap();
+    let storage = open_lsm(&dir);
+    let schema = schema_with(vec![(
+        "User",
+        vec![scalar("name", ScalarType::String)],
+    )]);
+    let _ = load_or_initialize(&storage, &schema, false).unwrap();
+    let err = apply_migration(
+        &storage,
+        &schema,
+        &[RenameVerb::Type {
+            old: "User".into(),
+            new: "User__internal".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        EngineError::Catalog(CatalogError::ReservedDoubleUnderscoreInIdentifier { .. })
+    ));
+}

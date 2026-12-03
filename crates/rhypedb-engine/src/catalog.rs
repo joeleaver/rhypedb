@@ -72,6 +72,8 @@
 //!   online field-type migration's plan lifecycle, chunked and partitioned
 //!   backfill, and quarantine sidecar.
 //! - `helpers`: kind-byte mappings and small shared helpers.
+//! - The tests are split by topic into the `*_tests` modules, with the shared
+//!   schema and storage builders in `test_support`.
 
 use parking_lot::Mutex;
 

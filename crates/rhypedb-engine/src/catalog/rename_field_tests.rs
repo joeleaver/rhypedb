@@ -236,30 +236,6 @@ fn rename_field_new_name_with_double_underscore_refused() {
     ));
 }
 
-#[test]
-fn rename_type_new_name_with_double_underscore_refused() {
-    let dir = TempDir::new().unwrap();
-    let storage = open_lsm(&dir);
-    let schema = schema_with(vec![(
-        "User",
-        vec![scalar("name", ScalarType::String)],
-    )]);
-    let _ = load_or_initialize(&storage, &schema, false).unwrap();
-    let err = apply_migration(
-        &storage,
-        &schema,
-        &[RenameVerb::Type {
-            old: "User".into(),
-            new: "User__internal".into(),
-        }],
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err,
-        EngineError::Catalog(CatalogError::ReservedDoubleUnderscoreInIdentifier { .. })
-    ));
-}
-
 /// Chain of field renames in a single `apply_migration` plan must
 /// refuse the entire plan up front if the underlying field carries
 /// `@indexed` — even when the schema only shows the CHAIN-TERMINAL
