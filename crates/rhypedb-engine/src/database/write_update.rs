@@ -244,7 +244,9 @@ impl DatabaseCore {
         )?;
 
         cx.undo_bump(type_id, object_id, bumped);
-        self.storage.put(&mut cx.txn, &key, serialized)?;
+        // The event is built from the stored blob (a refcount clone), at
+        // publish time and only if someone is subscribed then.
+        self.storage.put(&mut cx.txn, &key, serialized.clone())?;
         cx.vectorize(vectorize);
         // Every other rev_edge that embedded this object as `<name>__cover`
         // (under a different source) now has a stale snapshot; once the commit
@@ -254,7 +256,7 @@ impl DatabaseCore {
         cx.object_event(
             ChangeKind::Update,
             (type_name, type_id, object_id),
-            Some(&fields),
+            Some(serialized),
             None,
         );
         Ok(Some(Object {

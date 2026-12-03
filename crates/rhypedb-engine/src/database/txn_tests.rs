@@ -332,6 +332,37 @@ fn a_rerun_whose_guard_no_longer_holds_aborts() {
     assert_eq!(field(&db, "Message", m, "step"), Some(Value::U64(5)));
 }
 
+/// A conflict on every attempt exhausts the retries: the commit itself
+/// fails, and still nothing of any attempt is left behind.
+#[test]
+fn exhausted_conflict_retries_apply_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let m = db.create("Message", fields(&[("step", Value::U64(0))])).unwrap().id;
+    let other = db.create("Message", fields(&[("step", Value::U64(0))])).unwrap().id;
+    // Every attempt, after its snapshot, a competing write lands on `other`,
+    // which the transaction also writes.
+    let calls = Cell::new(0u64);
+    let racing = |_: &GuardView<'_>| {
+        calls.set(calls.get() + 1);
+        db.update("Message", other, fields(&[("subject", s(&calls.get().to_string()))])).unwrap();
+        true
+    };
+    let mut tx = db.write_txn();
+    let created = tx.create("Label", fields(&[("name", s("never"))]));
+    tx.update("Message", other, fields(&[("step", Value::U64(1))]));
+    tx.update_if("Message", m, fields(&[("step", Value::U64(1))]), &racing);
+    assert!(matches!(tx.commit(), Err(EngineError::WriteConflict)));
+
+    assert_eq!(calls.get(), 64, "every attempt ran, then the conflict surfaced");
+    assert!(!exists(&db, "Label", created));
+    assert_eq!(db.object_version("Label", created), 0, "the creates' births were undone");
+    assert!(db.find_by_unique("Label", "name", &s("never")).unwrap().is_none());
+    assert_eq!(field(&db, "Message", m, "step"), Some(Value::U64(0)));
+    assert_eq!(field(&db, "Message", other, "step"), Some(Value::U64(0)));
+    assert_eq!(field(&db, "Message", other, "subject"), Some(s("64")));
+}
+
 #[test]
 fn concurrent_transactions_are_never_seen_half_done() {
     let dir = tempfile::tempdir().unwrap();

@@ -144,10 +144,23 @@ pub(crate) struct PendingVectorize {
 impl PendingVectorize {
     /// Add `other`'s jobs (a later write of the same transaction) after these.
     /// Both were computed against the vectorizer attached at the time; the
-    /// later one is kept, as the one a single write would have used.
+    /// later one is kept, as the one a single write would have used. A job
+    /// already queued for the same object and vector field is not queued
+    /// again: a job embeds the source text current when it runs, so one
+    /// covers both writes.
     pub(crate) fn absorb(&mut self, other: PendingVectorize) {
         self.vectorizer = other.vectorizer;
-        self.jobs.extend(other.jobs);
+        for job in other.jobs {
+            let queued = self.jobs.iter().any(|j| {
+                j.object_id == job.object_id
+                    && j.type_name == job.type_name
+                    && j.vector_field == job.vector_field
+                    && j.model == job.model
+            });
+            if !queued {
+                self.jobs.push(job);
+            }
+        }
     }
 
     /// Drop the jobs of objects `gone` says no longer exist (deleted later in

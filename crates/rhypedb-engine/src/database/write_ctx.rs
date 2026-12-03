@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bytes::Bytes;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::mvcc::Transaction;
 use rhypedb_subscribe::{ChangeKind, EdgeOp};
@@ -29,7 +30,7 @@ use super::{DatabaseCore, EdgeWrite, fields_to_json};
 use crate::auto_vectorize::PendingVectorize;
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::StatsDelta;
-use crate::object::FieldMap;
+use crate::object::deserialize_fields;
 
 /// The scalar fields a Delete event carries (captured as JSON by the delete
 /// staging only while someone is subscribed).
@@ -44,10 +45,12 @@ enum Undo {
 }
 
 /// An object's pending change event: its net change so far in this attempt.
+/// A Create or Update holds the object's stored blob (shared, not copied);
+/// its fields are decoded at publish time, only if someone is subscribed
+/// then.
 enum ObjectEvent {
-    /// `None`: staged while nobody was subscribed, so not published.
-    Create(Option<FieldMap>),
-    Update(Option<FieldMap>),
+    Create(Bytes),
+    Update(Bytes),
     Delete(DeletedFields),
     /// Created and deleted in the same commit: no reader can ever see it, so
     /// there is nothing to report.
@@ -88,9 +91,9 @@ pub(super) struct WriteCtx<'a> {
     objects: Vec<((u64, u64), String, ObjectEvent)>,
     object_slot: HashMap<(u64, u64), usize>,
     /// Edge events in first-touch order, with each edge's slot, keyed by
-    /// `(source_id, field, target_id)`.
+    /// `(source_type, source_id, field, target_id)`.
     edges: Vec<PendingEdge>,
-    edge_slot: HashMap<(u64, String, u64), usize>,
+    edge_slot: HashMap<(String, u64, String, u64), usize>,
 }
 
 impl<'a> WriteCtx<'a> {
@@ -145,39 +148,30 @@ impl<'a> WriteCtx<'a> {
     /// fields; anything followed by a delete is one `Delete`, except that an
     /// object created and deleted in the same commit gets no event at all.
     ///
-    /// `fields` (a create's or update's scalar fields) is copied only while
-    /// someone is subscribed; a Create/Update staged while nobody was is not
-    /// published (a subscription opening concurrently with a write may or may
-    /// not see it). `deleted` is what a delete captured for its event.
+    /// `blob` is a create's or update's stored object blob. Whether anyone
+    /// is subscribed is decided at publish time, not now: a subscriber that
+    /// arrives while the write stages has read state from before it, and must
+    /// get its event. `deleted` is what a delete captured for its event.
     pub(super) fn object_event(
         &mut self,
         kind: ChangeKind,
         (type_name, type_id, object_id): (&str, u64, u64),
-        fields: Option<&FieldMap>,
+        blob: Option<Bytes>,
         deleted: DeletedFields,
     ) {
         let key = (type_id, object_id);
-        let copy = || {
-            self.core
-                .subscriptions
-                .has_subscribers()
-                .then(|| fields.cloned())
-                .flatten()
-        };
-        let next = match kind {
-            ChangeKind::Create => ObjectEvent::Create(copy()),
-            ChangeKind::Update => ObjectEvent::Update(copy()),
-            ChangeKind::Delete => ObjectEvent::Delete(deleted),
-        };
-        match kind {
-            ChangeKind::Create => {
+        let next = match (kind, blob) {
+            (ChangeKind::Create, Some(b)) => {
                 self.created.insert(key);
+                ObjectEvent::Create(b)
             }
-            ChangeKind::Delete => {
+            (ChangeKind::Update, Some(b)) => ObjectEvent::Update(b),
+            (ChangeKind::Delete, _) => {
                 self.deleted.insert(key);
+                ObjectEvent::Delete(deleted)
             }
-            ChangeKind::Update => {}
-        }
+            (kind, None) => unreachable!("a {kind:?} event records its object's blob"),
+        };
         let Some(&slot) = self.object_slot.get(&key) else {
             self.object_slot.insert(key, self.objects.len());
             self.objects.push((key, type_name.to_string(), next));
@@ -185,7 +179,7 @@ impl<'a> WriteCtx<'a> {
         };
         let event = &mut self.objects[slot].2;
         *event = match (std::mem::replace(event, ObjectEvent::Vanished), next) {
-            (ObjectEvent::Create(_), ObjectEvent::Update(f)) => ObjectEvent::Create(f),
+            (ObjectEvent::Create(_), ObjectEvent::Update(b)) => ObjectEvent::Create(b),
             (ObjectEvent::Create(_), ObjectEvent::Delete(_)) => ObjectEvent::Vanished,
             (ObjectEvent::Vanished, _) => ObjectEvent::Vanished,
             (_, next) => next,
@@ -197,7 +191,7 @@ impl<'a> WriteCtx<'a> {
     /// nothing at all for an edge that neither existed before nor exists after
     /// (linked, then unlinked).
     pub(super) fn edge_event(&mut self, e: &EdgeWrite<'_>) -> EngineResult<()> {
-        let key = (e.source_id, e.field.to_string(), e.target_id);
+        let key = (e.source_type.to_string(), e.source_id, e.field.to_string(), e.target_id);
         if let Some(&slot) = self.edge_slot.get(&key) {
             if self.edges[slot].existed_before.is_none() {
                 let existed = self.edge_existed_before(e)?;
@@ -266,17 +260,21 @@ impl<'a> WriteCtx<'a> {
 
         let origin = self.origin;
         for ((_, object_id), type_name, event) in std::mem::take(&mut self.objects) {
-            let (kind, fields) = match event {
-                ObjectEvent::Create(Some(f)) => (ChangeKind::Create, Ok(f)),
-                ObjectEvent::Update(Some(f)) => (ChangeKind::Update, Ok(f)),
+            let (kind, payload) = match event {
+                ObjectEvent::Create(b) => (ChangeKind::Create, Ok(b)),
+                ObjectEvent::Update(b) => (ChangeKind::Update, Ok(b)),
                 ObjectEvent::Delete(d) => (ChangeKind::Delete, Err(d)),
-                ObjectEvent::Create(None) | ObjectEvent::Update(None) | ObjectEvent::Vanished => {
-                    continue;
-                }
+                ObjectEvent::Vanished => continue,
             };
             core.subscriptions
-                .publish_with(version, kind, &type_name, object_id, origin, || match fields {
-                    Ok(f) => Some(fields_to_json(&f)),
+                .publish_with(version, kind, &type_name, object_id, origin, || match payload {
+                    Ok(blob) => {
+                        // As a read returns it: no migration shadow siblings,
+                        // no retired fields.
+                        let mut fields = deserialize_fields(&blob);
+                        core.strip_tombstoned_fields(&type_name, &mut fields);
+                        Some(fields_to_json(&fields))
+                    }
                     Err(d) => d,
                 });
         }

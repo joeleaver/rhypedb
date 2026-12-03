@@ -427,13 +427,13 @@ impl DatabaseCore {
         Ok(Some(existed))
     }
 
-
     /// Rebuild, inside `txn`, the reverse-edge cover of every outbound edge
     /// of `(source_type, source_id)` EXCEPT those of the relations named in
     /// `overrides` — the to-one relations this transaction is relinking or
     /// unlinking (their own entries are written or tombstoned by the caller).
     /// Each rebuilt cover takes those relations' peers from `overrides`, since
-    /// the transaction cannot read its own buffered edge writes.
+    /// a write cannot read its own buffered edge writes (a step of a
+    /// `WriteTxn` sees only the steps before it, not its own).
     ///
     /// A reverse edge's cover lists the source's to-one peer ids, which the
     /// query executor's fusion path and cascade delete read as the truth; a

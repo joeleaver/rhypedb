@@ -131,6 +131,12 @@ impl DatabaseCore {
         // `stage_create_writes` bumped this object's in-memory generation to 1
         // (born-at-1); `cx` undoes it unless the write lands.
         cx.undo_create(type_id, object_id);
+        let object_key = KeyBuilder::object(type_id, object_id);
+        let blob = puts
+            .iter()
+            .find(|(key, _)| *key == object_key)
+            .map(|(_, blob)| blob.clone())
+            .expect("stage_create_writes stages the object's blob");
         self.storage.put_batch(&mut cx.txn, &puts)?;
         if kind == CreateKind::New {
             cx.vectorize(self.vectorize_jobs(type_name, [(object_id, &scalar_fields)]));
@@ -138,7 +144,7 @@ impl DatabaseCore {
         cx.object_event(
             ChangeKind::Create,
             (type_name, type_id, object_id),
-            Some(&scalar_fields),
+            Some(blob),
             None,
         );
         Ok(scalar_fields)
