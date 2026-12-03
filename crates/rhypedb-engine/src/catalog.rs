@@ -6645,6 +6645,7 @@ mod tests {
                 TypeDef {
                     name: name.to_string(),
                     fields,
+                    indexes: Vec::new(),
                 },
             );
         }

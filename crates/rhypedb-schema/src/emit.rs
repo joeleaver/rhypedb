@@ -36,7 +36,21 @@ pub fn emit_schema(schema: &Schema) -> String {
 }
 
 fn emit_type(out: &mut String, td: &TypeDef) {
-    let _ = writeln!(out, "type {} {{", td.name);
+    let _ = write!(out, "type {}", td.name);
+    for index in &td.indexes {
+        out.push_str(" @index(");
+        for (i, name) in index.fields().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+        }
+        if index.descending {
+            out.push_str(" desc");
+        }
+        out.push(')');
+    }
+    out.push_str(" {\n");
     for field in &td.fields {
         out.push_str("    ");
         emit_field(out, field);
@@ -183,6 +197,20 @@ mod tests {
             .unwrap_or_else(|e| panic!("emitted SDL must re-parse, got {e:?}\n---\n{emitted}\n---"));
         assert_eq!(original, reparsed, "emitted SDL:\n{emitted}");
         reparsed
+    }
+
+    #[test]
+    fn ordered_indexes_round_trip() {
+        let s = assert_round_trips(
+            r#"
+            type Message @index(place, created desc) @index(created) @index(place, kind, created asc) {
+                place: String
+                kind: u32
+                created: DateTime
+            }
+            "#,
+        );
+        assert_eq!(s.types["Message"].indexes.len(), 3);
     }
 
     #[test]
