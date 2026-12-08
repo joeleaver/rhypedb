@@ -225,6 +225,10 @@ impl DatabaseCore {
                 "export_version": snapshot,
                 "vectors": vectors_tag,
                 "types": type_names,
+                // Every object id this store handed out is below it, deleted
+                // objects' included; import reserves ids up to it so none is
+                // handed out again (GH #115).
+                "next_object_id": self.next_object_id(),
             }),
         )?;
 
