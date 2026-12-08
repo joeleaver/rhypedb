@@ -523,4 +523,47 @@ impl DatabaseCore {
         self.next_object_id.fetch_max(max_id + 1, Ordering::SeqCst);
         Ok(())
     }
+
+    /// The id the next create will take (ids already taken by creates still
+    /// in flight included): every object id this database has handed out is
+    /// below it. A logical export records it so an import can
+    /// [`reserve_object_ids`](Self::reserve_object_ids) up to it.
+    pub fn next_object_id(&self) -> u64 {
+        self.next_object_id.load(Ordering::SeqCst)
+    }
+
+    /// Make sure no create hands out an object id below `next`, now or after
+    /// any reopen: an import uses it to carry over the source's id
+    /// high-water, so an id the source used for an object it then deleted is
+    /// not handed out again here either.
+    ///
+    /// The reservation is stored the way the store remembers any used id
+    /// whose object is gone: as a tombstone, here of the object key
+    /// `o:<RESERVATION_TYPE_ID>:<next - 1>`. Type id 0 is never allocated
+    /// (the catalog numbers types from 1), so the tombstone can shadow no
+    /// object. Open seeds the id counter past the highest object id any
+    /// tombstone or object names, and compaction keeps each type's highest
+    /// tombstone (GH #115).
+    pub fn reserve_object_ids(&self, next: u64) -> EngineResult<()> {
+        let Some(last) = next.checked_sub(1).filter(|&id| id > 0) else {
+            return Ok(());
+        };
+        let _migration_guard = self.migration_lock.read();
+        let _maintenance_guard = self.maintenance_lock.read();
+        self.next_object_id.fetch_max(next, Ordering::SeqCst);
+        let mut txn = self.storage.begin_txn();
+        let committed = self
+            .storage
+            .delete(&mut txn, &KeyBuilder::object(RESERVATION_TYPE_ID, last))
+            .and_then(|()| self.storage.commit(&mut txn));
+        if committed.is_err() {
+            self.storage.abort(&mut txn);
+        }
+        committed?;
+        Ok(())
+    }
 }
+
+/// The type id of [`reserve_object_ids`](DatabaseCore::reserve_object_ids)'s
+/// tombstones. No type ever gets it: the catalog numbers types from 1.
+pub(crate) const RESERVATION_TYPE_ID: u64 = 0;
