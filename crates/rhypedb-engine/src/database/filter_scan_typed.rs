@@ -162,8 +162,9 @@ impl DatabaseCore {
             // range by the zero that makes the walk match the value
             // comparison: `< 0` and `>= 0` by `-0.0`, `<= 0` and `> 0` by
             // `+0.0`. `== 0` is both keys; `!= 0` is everything outside them.
-            // Concatenated in key order, as one index walk returns its rows.
-            let pair = |first: (CompareOp, f64), second: (CompareOp, f64)| {
+            // `!= 0` concatenates its two walks in key order, as one index
+            // walk over a range returns its rows.
+            let concat = |first: (CompareOp, f64), second: (CompareOp, f64)| {
                 let mut rows = scan(first.0, first.1, limit)?;
                 let left = limit.map(|n| n.saturating_sub(rows.len()));
                 if left != Some(0) {
@@ -171,11 +172,33 @@ impl DatabaseCore {
                 }
                 Ok(rows)
             };
+            // `== 0` is one value, so its rows come in id order, as an
+            // equality walk over any other value returns them: merge the two
+            // id-ordered walks, each read to the limit, and cut to it.
+            let merge_by_id = || {
+                let neg = scan(CompareOp::Eq, -0.0, limit)?;
+                let pos = scan(CompareOp::Eq, 0.0, limit)?;
+                let mut rows = Vec::with_capacity(neg.len() + pos.len());
+                let (mut neg, mut pos) = (neg.into_iter().peekable(), pos.into_iter().peekable());
+                loop {
+                    let take_neg = match (neg.peek(), pos.peek()) {
+                        (Some(n), Some(p)) => n.id < p.id,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => break,
+                    };
+                    rows.extend(if take_neg { neg.next() } else { pos.next() });
+                }
+                if let Some(n) = limit {
+                    rows.truncate(n);
+                }
+                Ok(rows)
+            };
             return match op {
                 CompareOp::Lt | CompareOp::Ge => scan(op, -0.0, limit),
                 CompareOp::Le | CompareOp::Gt => scan(op, 0.0, limit),
-                CompareOp::Eq => pair((CompareOp::Eq, -0.0), (CompareOp::Eq, 0.0)),
-                CompareOp::Ne => pair((CompareOp::Lt, -0.0), (CompareOp::Gt, 0.0)),
+                CompareOp::Eq => merge_by_id(),
+                CompareOp::Ne => concat((CompareOp::Lt, -0.0), (CompareOp::Gt, 0.0)),
             };
         }
         // Per-row fallback: compare ANY numeric field value against the f64

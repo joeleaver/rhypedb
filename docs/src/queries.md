@@ -94,7 +94,7 @@ Post.filter(.published == true && .body.contains("4471"))
 
 For ranked keyword search that *does* use an index, see [Full-text search](#full-text-search--matchesfield-query-k-n).
 
-**Which index a filter uses.** A comparison (`==`, `<`, `<=`, `>`, `>=`) on a [`@unique`](schema.md#unique) or [`@indexed`](schema.md#indexed) field is read from its index; `!=`, `.contains`, a `null` literal and a comparison whose literal doesn't fit the field's type are checked row by row.
+**Which index a filter uses.** A comparison (`==`, `<`, `<=`, `>`, `>=`) on an [`@indexed`](schema.md#indexed) field is read from its index, and so is an `==` on a non-float [`@unique`](schema.md#unique) field; `!=`, `.contains`, a `null` literal and a comparison whose literal doesn't fit the field's type are checked row by row.
 
 - A `@unique` equality reads at most one row, and wins wherever it appears among the `&&` terms.
 - Otherwise, of the indexed `&&` terms, **only the one matching the fewest rows is read**, and every other term is checked on those rows. rhypedb keeps no statistics, so it measures: it counts every term's index entries side by side, 32 at first and twice as many each round, until one term's entries run out. That term is the smallest. Choosing reads about twice as many index keys per term as the smallest term matches, and decodes nothing, so `.owner == "ann" && .status == "active"` costs about the same whether `status == "active"` holds for ten rows or ten million. Which term is read never changes the result, only the cost.

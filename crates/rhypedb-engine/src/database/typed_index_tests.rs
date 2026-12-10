@@ -562,7 +562,7 @@ fn bytes_indexed_eq_and_range() {
 fn float_index_scans_treat_both_zeros_as_equal() {
     // `-0.0` and `+0.0` compare equal, but their index keys differ. Every
     // operator against either zero must return exactly the rows the value
-    // comparison keeps, in index order, limited or not.
+    // comparison keeps, in index order (`==`: id order), limited or not.
     use rhypedb_storage::zone::CompareOp;
     let dir = tempfile::tempdir().unwrap();
     let schema = parse_schema("type Row { f: f64 @indexed }").unwrap();
@@ -598,6 +598,10 @@ fn float_index_scans_treat_both_zeros_as_equal() {
             let all = db.filter_scan_float("Row", "f", op, target, None).unwrap();
             let mut got: Vec<u64> = all.iter().map(|o| o.id).collect();
             let in_key_order = got.clone();
+            if op == CompareOp::Eq {
+                // One value: id order, as an equality walk returns any other.
+                assert!(got.is_sorted(), "f == {target:?}: {got:?}");
+            }
             got.sort_unstable();
             want.sort_unstable();
             assert_eq!(got, want, "f {op:?} {target:?}");
