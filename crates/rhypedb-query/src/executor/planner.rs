@@ -170,7 +170,7 @@ pub(super) fn try_filter_scan(
 /// The rows a planned filter returns, and the work it did to find them.
 pub(super) struct Planned {
     /// The matching objects: in ascending id order, except from a single
-    /// range comparison served by one index walk, which returns them in
+    /// non-`==` comparison served by an index walk, which returns them in
     /// index-key order (by value, then id).
     pub objects: Vec<Object>,
     /// Rows and index entries read to produce them: every candidate object
