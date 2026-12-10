@@ -141,16 +141,42 @@ impl DatabaseCore {
             && let Some(ifd) = idx_fields.iter().find(|f| f.name == field_name)
             && ifd.kind == IndexedKind::Float
         {
-            let encoded = encode_f64_for_index(target);
-            return self.filter_scan_via_index(
-                snapshot,
-                type_name,
-                type_id,
-                ifd.field_id,
-                op,
-                &encoded,
-                limit,
-            );
+            use rhypedb_storage::zone::CompareOp;
+            let scan = |op, target: f64, limit| {
+                let encoded = encode_f64_for_index(target);
+                self.filter_scan_via_index(
+                    snapshot,
+                    type_name,
+                    type_id,
+                    ifd.field_id,
+                    op,
+                    &encoded,
+                    limit,
+                )
+            };
+            if target != 0.0 {
+                return scan(op, target, limit);
+            }
+            // `-0.0 == 0.0` as values, but their index keys differ (`-0.0`
+            // sorts just before `+0.0`, with nothing between). Bound each
+            // range by the zero that makes the walk match the value
+            // comparison: `< 0` and `>= 0` by `-0.0`, `<= 0` and `> 0` by
+            // `+0.0`. `== 0` is both keys; `!= 0` is everything outside them.
+            // Concatenated in key order, as one index walk returns its rows.
+            let pair = |first: (CompareOp, f64), second: (CompareOp, f64)| {
+                let mut rows = scan(first.0, first.1, limit)?;
+                let left = limit.map(|n| n.saturating_sub(rows.len()));
+                if left != Some(0) {
+                    rows.extend(scan(second.0, second.1, left)?);
+                }
+                Ok(rows)
+            };
+            return match op {
+                CompareOp::Lt | CompareOp::Ge => scan(op, -0.0, limit),
+                CompareOp::Le | CompareOp::Gt => scan(op, 0.0, limit),
+                CompareOp::Eq => pair((CompareOp::Eq, -0.0), (CompareOp::Eq, 0.0)),
+                CompareOp::Ne => pair((CompareOp::Lt, -0.0), (CompareOp::Gt, 0.0)),
+            };
         }
         // Per-row fallback: compare ANY numeric field value against the f64
         // target, so an int field compared to a float literal filters

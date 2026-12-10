@@ -246,22 +246,6 @@ impl DatabaseCore {
         }
     }
 
-    /// Remove a secondary index entry. Same dispatch as `insert_field_index`.
-    pub(super) fn remove_field_index(
-        &self,
-        txn: &mut rhypedb_storage::mvcc::Transaction,
-        type_id: u64,
-        field_id: u64,
-        kind: IndexedKind,
-        value: &Value,
-        object_id: u64,
-    ) -> EngineResult<()> {
-        if let Some(key) = build_field_index_key(type_id, field_id, kind, value, object_id) {
-            self.storage.delete(txn, &key)?;
-        }
-        Ok(())
-    }
-
     /// Remove a unique index entry.
     pub(super) fn remove_unique_index(
         &self,
