@@ -51,6 +51,7 @@ mod guard_view;
 mod guarded;
 mod head;
 mod index_encoding;
+mod index_range_count;
 mod indexes;
 mod inverse_link;
 mod link_events;
@@ -120,6 +121,8 @@ mod export_tests;
 #[cfg(test)]
 mod generation_tests;
 #[cfg(test)]
+mod index_range_count_tests;
+#[cfg(test)]
 mod index_tests;
 #[cfg(test)]
 mod migration_backfill_tests;
@@ -157,6 +160,7 @@ mod write_tests;
 pub use cover_rewrite::CoverRewriteStats;
 pub use export::BackupManifest;
 pub use guard_view::GuardView;
+pub use index_range_count::{IndexProbe, IndexRangeCounter};
 pub use guarded::ObjectGuard;
 pub use ordered_index::{OrderedPage, OrderedPageRequest, PageCursor};
 pub use link_peers::LinkPeersTop;
