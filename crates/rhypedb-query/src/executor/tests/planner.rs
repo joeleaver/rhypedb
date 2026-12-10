@@ -293,31 +293,48 @@ fn planner_correct_across_index_tombstone_run() {
 }
 
 #[test]
-fn planner_float_eq_residual_matches_negative_zero() {
+fn planner_float_eq_matches_negative_zero() {
     // `compare_values` treats -0.0 == 0.0, but the float index key for -0.0
-    // differs from +0.0 — so float Eq must NOT be an index generator (it would
-    // miss a stored -0.0). The planner pushes the @indexed range `age > 10`
-    // instead and catches the -0.0 row in the in-memory residual filter.
+    // differs from +0.0. Float Eq drives from the index, which must still
+    // return the stored -0.0 for `== 0.0` (and +0.0 for `== -0.0`), alone or
+    // as an AND's driver.
     let dir = tempfile::tempdir().unwrap();
     let db = planner_db(dir.path());
     let id_neg = person(&db, "Neg", 20, -0.0, true, Some("US"), None, 1);
-    person(&db, "Pos", 20, 1.0, true, Some("US"), None, 2);
+    let id_pos = person(&db, "Pos", 20, 1.0, true, Some("US"), None, 2);
+    let id_zero = person(&db, "Zero", 5, 0.0, true, Some("US"), None, 3);
     let ctx = ExecContext::new(&db, None);
 
-    // Float Eq must not qualify as an index generator (would miss -0.0).
     let score_eq = predicate_of(r#"Person.filter(.score == 0.0)"#);
     assert!(
-        conjunct_index_generator(&db, "Person", &score_eq).is_none(),
-        "float Eq must not be an index generator"
+        conjunct_index_generator(&db, "Person", &score_eq).is_some(),
+        "float Eq is an index generator"
     );
 
-    let q = r#"Person.filter(.score == 0.0 && .age > 10)"#;
-    let pred = predicate_of(q);
-    let want = oracle_ids(&db, &pred);
-    assert_eq!(want, vec![id_neg], "only the -0.0 row matches score == 0.0");
-    let mut got = exec_ids(&ctx, q);
-    got.sort_unstable();
-    assert_eq!(got, want, "float Eq / -0.0 parity failed");
+    for (q, expected) in [
+        (r#"Person.filter(.score == 0.0 && .age > 10)"#, vec![id_neg]),
+        (
+            r#"Person.filter(.score == -0.0 && .age < 10)"#,
+            vec![id_zero],
+        ),
+        (r#"Person.filter(.score == 0.0)"#, vec![id_neg, id_zero]),
+        (r#"Person.filter(.score == -0.0)"#, vec![id_neg, id_zero]),
+        (
+            r#"Person.filter(.score <= -0.0 && .active == true)"#,
+            vec![id_neg, id_zero],
+        ),
+        (
+            r#"Person.filter(.score >= 0.0 && .active == true)"#,
+            vec![id_neg, id_pos, id_zero],
+        ),
+    ] {
+        let pred = predicate_of(q);
+        let want = oracle_ids(&db, &pred);
+        assert_eq!(want, expected, "oracle for {q}");
+        let mut got = exec_ids(&ctx, q);
+        got.sort_unstable();
+        assert_eq!(got, want, "float zero parity failed for {q}");
+    }
 }
 
 // ===== v2: unique-Eq probe + multi-index intersection + OR-union =====
