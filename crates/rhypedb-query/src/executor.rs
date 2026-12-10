@@ -9,6 +9,7 @@ use crate::ast::*;
 use crate::error::{QueryError, QueryResult};
 use crate::governor::Governor;
 
+mod and_driver;
 mod id_set;
 mod mutate;
 mod ordered;

@@ -557,3 +557,102 @@ fn bytes_indexed_eq_and_range() {
         .unwrap();
     assert_eq!(lt.len(), 1);
 }
+
+#[test]
+fn float_index_scans_treat_both_zeros_as_equal() {
+    // `-0.0` and `+0.0` compare equal, but their index keys differ. Every
+    // operator against either zero must return exactly the rows the value
+    // comparison keeps, in index order (`==`: id order), limited or not.
+    use rhypedb_storage::zone::CompareOp;
+    let dir = tempfile::tempdir().unwrap();
+    let schema = parse_schema("type Row { f: f64 @indexed }").unwrap();
+    let db = Database::open(schema, dir.path()).unwrap();
+    let values = [-1.0, 0.0, -0.0, 2.0, -0.0, 0.0];
+    for v in values {
+        let mut f = FieldMap::new();
+        f.insert("f".into(), Value::F64(v));
+        db.create("Row", f).unwrap();
+    }
+    let ops = [
+        CompareOp::Eq,
+        CompareOp::Ne,
+        CompareOp::Lt,
+        CompareOp::Le,
+        CompareOp::Gt,
+        CompareOp::Ge,
+    ];
+    for target in [0.0, -0.0] {
+        for op in ops {
+            let keep = |v: f64| match op {
+                CompareOp::Eq => v == target,
+                CompareOp::Ne => v != target,
+                CompareOp::Lt => v < target,
+                CompareOp::Le => v <= target,
+                CompareOp::Gt => v > target,
+                CompareOp::Ge => v >= target,
+            };
+            let mut want: Vec<u64> = (0..values.len())
+                .filter(|&i| keep(values[i]))
+                .map(|i| i as u64 + 1)
+                .collect();
+            let all = db.filter_scan_float("Row", "f", op, target, None).unwrap();
+            let mut got: Vec<u64> = all.iter().map(|o| o.id).collect();
+            let in_key_order = got.clone();
+            if op == CompareOp::Eq {
+                // One value: id order, as an equality walk returns any other.
+                assert!(got.is_sorted(), "f == {target:?}: {got:?}");
+            }
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "f {op:?} {target:?}");
+            for n in 1..=want.len() {
+                let limited = db
+                    .filter_scan_float("Row", "f", op, target, Some(n))
+                    .unwrap();
+                let ids: Vec<u64> = limited.iter().map(|o| o.id).collect();
+                assert_eq!(ids, in_key_order[..n], "f {op:?} {target:?} limit {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn updating_a_float_between_zero_and_negative_zero_moves_its_index_entry() {
+    // `-0.0 == 0.0` as values, but their float index keys differ. An update
+    // between them must replace the entry, not leave the old key (and its
+    // stale copy of the object) behind for range scans to return.
+    let dir = tempfile::tempdir().unwrap();
+    let schema = parse_schema("type Row { f: f64 @indexed  name: String }").unwrap();
+    let db = Database::open(schema, dir.path()).unwrap();
+    let mut f = FieldMap::new();
+    f.insert("f".into(), Value::F64(0.0));
+    f.insert("name".into(), Value::String("old".into()));
+    let id = db.create("Row", f).unwrap().id;
+
+    for (value, name) in [(-0.0, "new"), (0.0, "newer")] {
+        let mut up = FieldMap::new();
+        up.insert("f".into(), Value::F64(value));
+        up.insert("name".into(), Value::String(name.into()));
+        db.update("Row", id, up).unwrap();
+
+        assert_eq!(
+            count_index_entries(&db),
+            1,
+            "one entry after the update to {value:?}"
+        );
+        let hits = db
+            .filter_scan_float("Row", "f", rhypedb_storage::zone::CompareOp::Ge, -1.0, None)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+        assert_eq!(
+            hits[0].fields.get("name"),
+            Some(&Value::String(name.into()))
+        );
+        let bits = match hits[0].fields.get("f") {
+            Some(Value::F64(v)) => v.to_bits(),
+            other => panic!("f is {other:?}"),
+        };
+        assert_eq!(bits, f64::to_bits(value));
+    }
+}

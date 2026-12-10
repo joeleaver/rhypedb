@@ -141,16 +141,65 @@ impl DatabaseCore {
             && let Some(ifd) = idx_fields.iter().find(|f| f.name == field_name)
             && ifd.kind == IndexedKind::Float
         {
-            let encoded = encode_f64_for_index(target);
-            return self.filter_scan_via_index(
-                snapshot,
-                type_name,
-                type_id,
-                ifd.field_id,
-                op,
-                &encoded,
-                limit,
-            );
+            use rhypedb_storage::zone::CompareOp;
+            let scan = |op, target: f64, limit| {
+                let encoded = encode_f64_for_index(target);
+                self.filter_scan_via_index(
+                    snapshot,
+                    type_name,
+                    type_id,
+                    ifd.field_id,
+                    op,
+                    &encoded,
+                    limit,
+                )
+            };
+            if target != 0.0 {
+                return scan(op, target, limit);
+            }
+            // `-0.0 == 0.0` as values, but their index keys differ (`-0.0`
+            // sorts just before `+0.0`, with nothing between). Bound each
+            // range by the zero that makes the walk match the value
+            // comparison: `< 0` and `>= 0` by `-0.0`, `<= 0` and `> 0` by
+            // `+0.0`. `== 0` is both keys; `!= 0` is everything outside them.
+            // `!= 0` concatenates its two walks in key order, as one index
+            // walk over a range returns its rows.
+            let concat = |first: (CompareOp, f64), second: (CompareOp, f64)| {
+                let mut rows = scan(first.0, first.1, limit)?;
+                let left = limit.map(|n| n.saturating_sub(rows.len()));
+                if left != Some(0) {
+                    rows.extend(scan(second.0, second.1, left)?);
+                }
+                Ok(rows)
+            };
+            // `== 0` is one value, so its rows come in id order, as an
+            // equality walk over any other value returns them: merge the two
+            // id-ordered walks, each read to the limit, and cut to it.
+            let merge_by_id = || {
+                let neg = scan(CompareOp::Eq, -0.0, limit)?;
+                let pos = scan(CompareOp::Eq, 0.0, limit)?;
+                let mut rows = Vec::with_capacity(neg.len() + pos.len());
+                let (mut neg, mut pos) = (neg.into_iter().peekable(), pos.into_iter().peekable());
+                loop {
+                    let take_neg = match (neg.peek(), pos.peek()) {
+                        (Some(n), Some(p)) => n.id < p.id,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => break,
+                    };
+                    rows.extend(if take_neg { neg.next() } else { pos.next() });
+                }
+                if let Some(n) = limit {
+                    rows.truncate(n);
+                }
+                Ok(rows)
+            };
+            return match op {
+                CompareOp::Lt | CompareOp::Ge => scan(op, -0.0, limit),
+                CompareOp::Le | CompareOp::Gt => scan(op, 0.0, limit),
+                CompareOp::Eq => merge_by_id(),
+                CompareOp::Ne => concat((CompareOp::Lt, -0.0), (CompareOp::Gt, 0.0)),
+            };
         }
         // Per-row fallback: compare ANY numeric field value against the f64
         // target, so an int field compared to a float literal filters

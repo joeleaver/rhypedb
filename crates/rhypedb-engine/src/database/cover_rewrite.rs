@@ -64,38 +64,36 @@ impl DatabaseCore {
         // read full Objects from the index without per-id LSM probes.
         //
         // Three sub-cases per indexed field:
-        //   * Value changed (old != new): delete old entry, insert new (with covering).
-        //   * Value unchanged but ANY field changed: re-write the entry's
-        //     covering payload (same key, fresh value bytes).
+        //   * Index key changed: delete the old entry, insert the new one (with
+        //     covering).
+        //   * Same key but ANY field changed: re-write the entry's covering
+        //     payload (same key, fresh value bytes).
         //   * No update at all: nothing to do (skipped at the outer level).
+        //
+        // "Changed" compares the index KEYS, not the values: `Value` equality
+        // treats `-0.0 == 0.0`, which have different float index keys, so a
+        // value comparison kept the old key alive — a stale entry carrying the
+        // object's old copy, returned by every range scan over it.
         if let Some(idx_fields) = self.indexed_fields.get(type_name) {
             for (ifd, old_value_opt) in idx_fields.iter().zip(old_indexed_snapshot.iter()) {
-                let new_value_opt = new_fields.get(&ifd.name).cloned();
-                let value_changed = old_value_opt != &new_value_opt;
-                if value_changed {
-                    if let Some(old_v) = old_value_opt
-                        && !matches!(old_v, Value::Null)
-                    {
-                        self.remove_field_index(
-                            txn,
-                            type_id,
-                            ifd.field_id,
-                            ifd.kind,
-                            old_v,
-                            object_id,
-                        )?;
+                let key_of = |value: Option<&Value>| {
+                    value.and_then(|v| {
+                        build_field_index_key(type_id, ifd.field_id, ifd.kind, v, object_id)
+                    })
+                };
+                let old_key = key_of(old_value_opt.as_ref());
+                let new_key = key_of(new_fields.get(&ifd.name));
+                if old_key != new_key {
+                    if let Some(old_key) = old_key {
+                        self.storage.delete(txn, &old_key)?;
                     }
-                    if let Some(new_v) = &new_value_opt
-                        && !matches!(new_v, Value::Null)
-                    {
+                    if let Some(new_v) = new_fields.get(&ifd.name) {
                         self.insert_field_index(txn, type_id, ifd, new_v, object_id, serialized)?;
                     }
-                } else if any_update
-                    && let Some(new_v) = &new_value_opt
-                    && !matches!(new_v, Value::Null)
-                {
+                } else if any_update && let Some(new_v) = new_fields.get(&ifd.name) {
                     // Same key — `put` overwrites the value with the new
-                    // covering payload.
+                    // covering payload. (No key means nothing to rewrite:
+                    // `insert_field_index` skips a value without one.)
                     self.insert_field_index(txn, type_id, ifd, new_v, object_id, serialized)?;
                 }
             }

@@ -1,9 +1,10 @@
 //! Filter planning: streamed scans, index pushdown for single predicates,
-//! AND-conjunct intersection, OR-union and unique-`Eq` probes.
+//! AND driven by its smallest index range, OR-union and unique-`Eq` probes.
 
 use rhypedb_engine::database::Database;
 use rhypedb_engine::object::{Object, Value};
 
+use super::and_driver::pick_driver;
 use super::predicate::{evaluate_predicate, field_scalar_type, literal_to_value};
 use super::ExecContext;
 use crate::ast::{CompareOp, Literal, Predicate, Step};
@@ -166,6 +167,31 @@ pub(super) fn try_filter_scan(
     }
 }
 
+/// The rows a planned filter returns, and the work it did to find them.
+pub(super) struct Planned {
+    /// The matching objects: in ascending id order, except from a single
+    /// non-`==` comparison served by an index walk, which returns them in
+    /// index-key order (by value, then id).
+    pub objects: Vec<Object>,
+    /// Rows and index entries read to produce them: every candidate object
+    /// read from an index or a unique probe (matching or not), plus the index
+    /// keys counted to choose an `AND`'s driving index. The governor charges
+    /// this, so a query is charged for the work it really does.
+    pub rows_read: u64,
+}
+
+impl Planned {
+    /// Re-filter `candidates` (read at a cost of `candidates.len()` rows plus
+    /// `counted` index keys) by the full predicate, in id order.
+    fn refiltered(predicate: &Predicate, candidates: Vec<Object>, counted: u64) -> Planned {
+        let rows_read = (candidates.len() as u64).saturating_add(counted);
+        Planned {
+            objects: refilter_and_sort(predicate, candidates),
+            rows_read,
+        }
+    }
+}
+
 /// Rule-based access-path picker for a `Source::Filter`. Returns
 /// `Ok(Some(objects))` when the filter can be served from a secondary / unique
 /// index, or `Ok(None)` when the caller should do a full scan.
@@ -173,9 +199,10 @@ pub(super) fn try_filter_scan(
 /// Strategies, most selective first:
 ///   * **single `Compare`** — a `@unique` equality is a ≤1-row `u:` point lookup;
 ///     otherwise the existing index/zone pushdown (`try_filter_scan`).
-///   * **top-level `AND`** — a `@unique`-equality conjunct (≤1 row) > intersection
-///     of two `@indexed` equality conjuncts > the single most-selective `@indexed`
-///     conjunct; the FULL predicate is then re-filtered in memory.
+///   * **top-level `AND`** — a `@unique`-equality conjunct (≤1 row), else the
+///     `@indexed` conjunct whose index range is smallest (measured from the
+///     index keys, see `and_driver`); the FULL predicate is then re-filtered in
+///     memory.
 ///   * **top-level `OR`** — when EVERY disjunct is index-eligible, the union of
 ///     each disjunct's matches (else a full scan).
 ///
@@ -183,24 +210,29 @@ pub(super) fn try_filter_scan(
 /// SUPERSET of the result, re-filters by the full predicate, and restores
 /// object-id order — so the output equals `the streamed full scan + evaluate_predicate`,
 /// incl. a trailing `.limit`/`.offset`. One snapshot is pinned for the whole
-/// filter, so a multi-scan intersection / union is a single point-in-time view.
+/// filter, so a multi-scan plan (sizing then reading, or a union) is a single
+/// point-in-time view.
 pub(super) fn plan_filter_scan(
     db: &Database,
     type_name: &str,
     predicate: &Predicate,
     pushed_limit: Option<usize>,
-) -> QueryResult<Option<Vec<Object>>> {
+) -> QueryResult<Option<Planned>> {
     // Pin ONE snapshot: every scan/probe below reads at the same point-in-time,
-    // so an intersection / union can't blend several committed states.
+    // so a sized AND or a union can't blend several committed states.
     let snapshot = db.read_snapshot();
 
     // A single comparison: a @unique equality is the most selective path (≤1
     // row); otherwise the existing index/zone fast path (limit preserved).
     if matches!(predicate, Predicate::Compare { .. }) {
         if let Some(objs) = unique_eq_probe(db, snapshot, type_name, predicate)? {
-            return Ok(Some(refilter_and_sort(predicate, objs)));
+            return Ok(Some(Planned::refiltered(predicate, objs, 0)));
         }
-        return try_filter_scan(db, snapshot, type_name, predicate, pushed_limit);
+        let scanned = try_filter_scan(db, snapshot, type_name, predicate, pushed_limit)?;
+        return Ok(scanned.map(|objects| Planned {
+            rows_read: objects.len() as u64,
+            objects,
+        }));
     }
 
     // Dispatch on the predicate ROOT so the OR path isn't swallowed by the AND
@@ -222,71 +254,55 @@ pub(super) fn plan_filter_scan(
     }
 }
 
-/// Plan a top-level `AND` (its flattened `conjuncts`). Priority: a `@unique`
-/// equality conjunct (≤1 candidate) > an intersection of two `@indexed` equality
-/// conjuncts > the single most-selective `@indexed` conjunct. Each conjunct is a
-/// NECESSARY condition, so any one (or the intersection) yields a SUPERSET of the
-/// result that the full re-filter narrows exactly.
+/// Plan a top-level `AND` (its flattened `conjuncts`). A `@unique` equality
+/// conjunct (≤1 candidate) wins outright. Otherwise ONE index range drives:
+/// the smallest among the `@indexed` conjuncts, measured by
+/// [`pick_driver`] from the index keys (see `and_driver`). Only that range is
+/// read; every other conjunct is checked per candidate by the full re-filter.
+/// Each conjunct is a NECESSARY condition, so the driver's range is a SUPERSET
+/// of the result that the re-filter narrows exactly — whichever is chosen.
+///
+/// No range is intersected with another: a second range is at least as large
+/// as the driver's (it lost the race), so reading it costs more than checking
+/// its conjunct on the driver's candidates, which are decoded anyway.
 pub(super) fn plan_and(
     db: &Database,
     snapshot: u64,
     type_name: &str,
     predicate: &Predicate,
     conjuncts: &[&Predicate],
-) -> QueryResult<Option<Vec<Object>>> {
+) -> QueryResult<Option<Planned>> {
     // 1) A @unique-equality conjunct yields ≤1 candidate — unbeatable.
     for c in conjuncts {
         if let Some(objs) = unique_eq_probe(db, snapshot, type_name, c)? {
-            return Ok(Some(refilter_and_sort(predicate, objs)));
+            return Ok(Some(Planned::refiltered(predicate, objs, 0)));
         }
     }
 
-    // 2) Intersection of the first two @indexed EQUALITY conjuncts (rank 0:
-    //    non-Bool, non-float Eq). Each Eq scan is a narrow per-value range, so
-    //    intersecting two is cheap and yields a much smaller candidate set than
-    //    pushing one. Bool/range conjuncts stay residual — poor narrowing terms,
-    //    still enforced by the re-filter.
-    let eq_generators: Vec<&Predicate> = conjuncts
+    // 2) The smallest @indexed range drives, scanned UNBOUNDED so the candidate
+    //    set is complete: the residual conjuncts filter it afterwards, so a
+    //    limit on the driver alone could cut rows the residual keeps.
+    let generators: Vec<(u8, &Predicate)> = conjuncts
         .iter()
-        .copied()
-        .filter(|c| conjunct_index_generator(db, type_name, c).is_some_and(|(rank, _)| rank == 0))
-        .take(2)
-        .collect();
-    if eq_generators.len() == 2 {
-        let mut sets: Vec<Vec<Object>> = Vec::with_capacity(2);
-        for g in &eq_generators {
-            if let Some(objs) = try_filter_scan(db, snapshot, type_name, g, None)? {
-                sets.push(objs);
-            }
-        }
-        if sets.len() == 2 {
-            let intersected = intersect_by_id(sets);
-            return Ok(Some(refilter_and_sort(predicate, intersected)));
-        }
-    }
-
-    // 3) Single most-selective @indexed generator (v1), pushed UNBOUNDED so the
-    //    candidate set is complete: the residual conjuncts filter it afterwards,
-    //    so a limit on the generator alone could cut rows the residual keeps.
-    let Some(generator) = conjuncts
-        .iter()
-        .copied()
         .filter_map(|c| conjunct_index_generator(db, type_name, c))
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, c)| c)
-    else {
+        .collect();
+    let Some(driver) = pick_driver(db, snapshot, type_name, &generators)? else {
         return Ok(None);
     };
-    let Some(candidates) = try_filter_scan(db, snapshot, type_name, generator, None)? else {
+    let Some(candidates) = try_filter_scan(db, snapshot, type_name, driver.conjunct, None)? else {
         // Defensive: e.g. a malformed RFC 3339 DateTime literal pushes nothing.
         return Ok(None);
     };
-    Ok(Some(refilter_and_sort(predicate, candidates)))
+    Ok(Some(Planned::refiltered(
+        predicate,
+        candidates,
+        driver.entries_read,
+    )))
 }
 
 /// Plan a top-level `OR` (its flattened `disjuncts`) as a UNION of per-disjunct
 /// index scans — but only when EVERY disjunct is index-eligible. If any disjunct
-/// would need a full scan (non-indexed field, nested And/Or, Ne, float/Json/Null,
+/// would need a full scan (non-indexed field, nested And/Or, Ne, Json/Null,
 /// etc.), a row matching ONLY that disjunct could be missed, so we bail to the
 /// full scan (`Ok(None)`).
 pub(super) fn plan_or_union(
@@ -295,7 +311,7 @@ pub(super) fn plan_or_union(
     type_name: &str,
     predicate: &Predicate,
     disjuncts: &[&Predicate],
-) -> QueryResult<Option<Vec<Object>>> {
+) -> QueryResult<Option<Planned>> {
     if disjuncts.len() < 2 {
         return Ok(None);
     }
@@ -319,7 +335,7 @@ pub(super) fn plan_or_union(
     }
     // `unioned` ⊇ result (the union of each disjunct's matches). Re-filter the
     // full predicate, dedup by id (an object can match several disjuncts), sort.
-    Ok(Some(refilter_and_sort(predicate, unioned)))
+    Ok(Some(Planned::refiltered(predicate, unioned, 0)))
 }
 
 /// If `compare` is `field == value` on a `@unique`, non-float, non-Json field
@@ -369,22 +385,6 @@ pub(super) fn unique_eq_probe(
     }
     let found = db.find_by_unique_at(snapshot, type_name, field_path, &coerced)?;
     Ok(Some(found.into_iter().collect()))
-}
-
-/// Intersect candidate object sets BY id, returning the objects present in ALL
-/// sets (taken from the smallest set to minimize work). Every input was scanned
-/// at one snapshot, so an id present in every set denotes one consistent object.
-pub(super) fn intersect_by_id(mut sets: Vec<Vec<Object>>) -> Vec<Object> {
-    sets.sort_by_key(|s| s.len()); // smallest base = least filtering work
-    let mut iter = sets.into_iter();
-    let Some(base) = iter.next() else {
-        return Vec::new();
-    };
-    let id_sets: Vec<std::collections::HashSet<u64>> =
-        iter.map(|s| s.iter().map(|o| o.id).collect()).collect();
-    base.into_iter()
-        .filter(|o| id_sets.iter().all(|ids| ids.contains(&o.id)))
-        .collect()
 }
 
 /// Re-filter `candidates` (a superset of the result) by the FULL predicate, then
@@ -443,13 +443,11 @@ pub(super) fn flatten_or<'a>(predicate: &'a Predicate, out: &mut Vec<&'a Predica
 ///     a `u32`) would silently route `filter_scan` to its non-index fallback (a
 ///     full scan). We admit a literal only when it matches the field's scalar
 ///     type AND fits its domain the way `try_filter_scan`/`filter_scan` route it,
-///     guaranteeing the index path is actually taken;
-///   * float `Eq` — the index key for `-0.0` differs from `+0.0`, but
-///     `compare_values` treats them equal, so an Eq index probe would MISS a
-///     stored `-0.0` (a non-superset). Float ranges are sound (the `-0.0`/`+0.0`
-///     key order is consistent with `compare_values`, and the residual filter
-///     drops any extras), so only float Eq is excluded — it stays correct in the
-///     in-memory residual filter.
+///     guaranteeing the index path is actually taken.
+///
+/// Float comparisons are admitted, `Eq` included: `-0.0` and `+0.0` have
+/// different index keys but compare equal, and `filter_scan_float_at` bounds a
+/// zero target so its walk returns exactly the rows `compare_values` keeps.
 pub(super) fn conjunct_index_generator<'a>(
     db: &Database,
     type_name: &str,
@@ -483,18 +481,17 @@ pub(super) fn conjunct_index_generator<'a>(
         (ST::DateTime, Literal::Int(_) | Literal::String(_)) => true,
         (ST::String, Literal::String(_)) => true,
         (ST::Bool, Literal::Bool(_)) => true,
-        // Float ranges are sound supersets; float Eq is excluded (see doc above).
-        (ST::F32 | ST::F64, Literal::Float(_)) => !matches!(op, CompareOp::Eq),
+        (ST::F32 | ST::F64, Literal::Float(_)) => true,
         _ => false,
     };
     if !hits_index {
         return None;
     }
-    // Selectivity heuristic (no statistics yet): equality is usually the most
-    // selective, EXCEPT on a 2-valued `Bool` — rank that LAST so a sibling range
-    // or higher-cardinality equality is preferred when both are available. (Only
-    // a heuristic for *which* indexed conjunct to push; every choice is a correct
-    // superset, so this never affects results.)
+    // Selectivity rank: equality is usually the most selective, EXCEPT on a
+    // 2-valued `Bool` — rank that LAST. An AND drives from the range it MEASURES
+    // smallest (`and_driver::pick_driver`); the rank only breaks ties between
+    // equal sizes and orders ranges whose size can't be measured. Every choice
+    // is a correct superset, so it never affects results.
     let rank = match (op, &st) {
         (CompareOp::Eq, ST::Bool) => 2,
         (CompareOp::Eq, _) => 0,
