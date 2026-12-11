@@ -93,6 +93,8 @@ mod txn_tests;
 #[cfg(test)]
 mod link_peers_tests;
 #[cfg(test)]
+mod object_id_reuse_tests;
+#[cfg(test)]
 mod generation_race_tests;
 #[cfg(test)]
 mod guard_view_tests;

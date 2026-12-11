@@ -6,6 +6,7 @@ mod chunk_scan;
 mod compaction;
 mod concurrency;
 mod failed_flush;
+mod high_water;
 mod keys_and_snapshots;
 mod manifest;
 mod recovery;

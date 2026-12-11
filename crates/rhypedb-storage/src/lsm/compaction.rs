@@ -13,6 +13,10 @@ use crate::{Error, Result};
 
 use super::{CompactionState, LsmCore, discard_sst_tmp};
 
+mod high_water;
+
+use high_water::write_merged;
+
 impl LsmCore {
     /// Compact ALL SST files into a single new SST (a "major" compaction),
     /// dropping versions no active transaction can see and tombstones that no
@@ -121,11 +125,7 @@ impl LsmCore {
         // merge and then the inputs would be unlinked = permanent data loss.
         let mut merge = KWayMerge::new(&inputs).inspect_err(discard_tmp)?;
         let mut gc = VersionGc::new(min_snapshot, bottommost);
-        while let Some((key, value)) = merge.next_entry().inspect_err(discard_tmp)? {
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value).inspect_err(discard_tmp)?;
-            }
-        }
+        write_merged(&mut merge, &mut gc, |key, value| writer.add(key, value)).inspect_err(discard_tmp)?;
         drop(merge);
 
         let meta = writer.finish().inspect_err(discard_tmp)?;
@@ -200,11 +200,7 @@ impl LsmCore {
         )?;
         let mut merge = KWayMerge::new(&inputs)?;
         let mut gc = VersionGc::new(min_snapshot, bottommost);
-        while let Some((key, value)) = merge.next_entry()? {
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value)?;
-            }
-        }
+        write_merged(&mut merge, &mut gc, |key, value| writer.add(key, value))?;
         drop(merge);
         let (meta, reader) = writer.finish_in_memory()?;
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
@@ -402,7 +398,10 @@ impl<'a> KWayMerge<'a> {
 /// this collapses to "keep only the latest".
 ///
 /// When the merge is bottommost (no older SST outside it), a floor that is a
-/// TOMBSTONE shadows nothing any reader can see, so it is dropped too.
+/// TOMBSTONE shadows nothing any reader can see, so it is dropped too
+/// ([`Verdict::DropErased`]). The merge loop ([`high_water::write_merged`])
+/// still keeps one such tombstone per object type, the highest id's, so the
+/// store never forgets an object id it handed out.
 ///
 /// A key's entries are NOT always adjacent: internal keys are compared as raw
 /// bytes, so a key extending `K` with 0xFF bytes can sort between two of K's
@@ -421,6 +420,22 @@ pub(super) struct VersionGc {
 struct OpenKey {
     user_key: Vec<u8>,
     floor_kept: bool,
+    /// Some entry of this key was kept (written to the output).
+    kept_any: bool,
+}
+
+/// What [`VersionGc::verdict`] decides for one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Write the entry.
+    Keep,
+    /// Drop it: a version no reader can see, below a kept one or below the
+    /// floor.
+    Drop,
+    /// Drop it: the floor of a bottommost merge is a tombstone, and no newer
+    /// version of its key was kept, so the key leaves the output entirely.
+    /// The one drop that erases a key from the store.
+    DropErased,
 }
 
 impl VersionGc {
@@ -434,9 +449,19 @@ impl VersionGc {
     }
 
     /// Whether to write `internal_key` (`is_tombstone`: its value is a delete).
+    /// The merge itself goes through [`verdict`](Self::verdict); this is the
+    /// plain GC an older release's compaction applies, for the tests that
+    /// replay one.
+    #[cfg(test)]
     pub(super) fn keep(&mut self, internal_key: &[u8], is_tombstone: bool) -> bool {
+        self.verdict(internal_key, is_tombstone) == Verdict::Keep
+    }
+
+    /// [`keep`](Self::keep), telling apart the drop that erases a key (see
+    /// [`Verdict::DropErased`]).
+    pub(super) fn verdict(&mut self, internal_key: &[u8], is_tombstone: bool) -> Verdict {
         if internal_key.len() < 8 {
-            return false;
+            return Verdict::Drop;
         }
         let user_key = &internal_key[..internal_key.len() - 8];
         let version =
@@ -465,20 +490,26 @@ impl VersionGc {
                 self.open.push(OpenKey {
                     user_key: buf,
                     floor_kept: false,
+                    kept_any: false,
                 });
                 self.open.len() - 1
             }
         };
         let key = &mut self.open[idx];
         if key.floor_kept {
-            return false;
+            return Verdict::Drop;
         }
         if version <= self.min_snapshot {
             key.floor_kept = true;
             if is_tombstone && self.bottommost {
-                return false;
+                return if key.kept_any {
+                    Verdict::Drop
+                } else {
+                    Verdict::DropErased
+                };
             }
         }
-        true
+        key.kept_any = true;
+        Verdict::Keep
     }
 }
