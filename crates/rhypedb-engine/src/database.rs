@@ -39,6 +39,7 @@ mod cover_build;
 mod cover_refresh;
 mod cover_rewrite;
 mod delete_arena;
+mod delete_index_rows;
 mod export;
 mod filter_scan;
 mod filter_scan_typed;
@@ -47,6 +48,7 @@ mod fulltext_build;
 #[cfg(test)]
 pub(crate) use fulltext_build::test_layout as fulltext_test_layout;
 mod fulltext_index;
+mod conflict_tokens;
 mod guard_view;
 mod guarded;
 mod head;
@@ -96,6 +98,8 @@ mod link_peers_tests;
 mod generation_race_tests;
 #[cfg(test)]
 mod guard_view_tests;
+#[cfg(test)]
+mod link_delete_race_tests;
 #[cfg(test)]
 mod guarded_tests;
 #[cfg(test)]
