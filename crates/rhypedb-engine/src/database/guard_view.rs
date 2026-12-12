@@ -14,7 +14,8 @@
 //!   object's `o:` key, which every update and delete of it writes;
 //! * a relation read pins every edge key it saw (an unlink or a cascade delete
 //!   tombstones one of them) AND the relation's edge-set token (see
-//!   [`edge_set_token`]), which every link, unlink and linking create claims.
+//!   [`edge_set_token`](super::conflict_tokens::edge_set_token)), which every
+//!   link, unlink and linking create claims.
 //!   The token is what catches a phantom: an added edge is a key the reader
 //!   could not have seen.
 //!
@@ -24,45 +25,15 @@
 
 use std::cell::RefCell;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use rhypedb_schema::FieldType;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::mvcc::Transaction;
 
 use super::DatabaseCore;
+use super::conflict_tokens::{EdgeSet, edge_set_token};
 use crate::error::{EngineError, EngineResult};
 use crate::object::{FieldMap, deserialize_fields};
-
-/// Leading bytes of an edge-set token. A token is never stored (see
-/// [`Transaction::record_conflict_token`]), so it only has to be distinct from
-/// stored keys, whose first byte is a `KeyPrefix` letter.
-const EDGE_SET_TOKEN_TAG: [u8; 2] = [0x00, b'E'];
-/// Direction byte: the set of edges stored under the object as SOURCE
-/// (`e:<source>:<rel>:*`, read by a forward relation field).
-const FORWARD: u8 = b'f';
-/// Direction byte: the set of edges stored under the object as TARGET
-/// (`r:<target>:<rel>:*`, read by an `@inverse` field).
-const REVERSE: u8 = b'r';
-
-/// The conflict token for one object's set of edges of relation `rel_id`, in
-/// one direction. Never stored.
-fn edge_set_token(direction: u8, object_id: u64, rel_id: u64) -> Bytes {
-    let mut buf = BytesMut::with_capacity(EDGE_SET_TOKEN_TAG.len() + 1 + 8 + 8);
-    buf.put_slice(&EDGE_SET_TOKEN_TAG);
-    buf.put_u8(direction);
-    buf.put_u64(object_id);
-    buf.put_u64(rel_id);
-    buf.freeze()
-}
-
-/// Claim the edge-set tokens a write of edge `source -[rel]-> target` changes:
-/// the source's forward set and the target's reverse set. Every transaction
-/// that adds or removes an edge calls this, so a guard that read either set
-/// conflicts with it.
-pub(super) fn claim_edge_sets(txn: &mut Transaction, source_id: u64, rel_id: u64, target_id: u64) {
-    txn.record_conflict_token(edge_set_token(FORWARD, source_id, rel_id));
-    txn.record_conflict_token(edge_set_token(REVERSE, target_id, rel_id));
-}
 
 /// The guarded object, and reads of other stored state, at the guarded
 /// write's snapshot. See the module docs.
@@ -98,13 +69,13 @@ impl<'a> GuardView<'a> {
     /// snapshot makes the write retry.
     pub fn link_ids(&self, field_name: &str) -> EngineResult<Vec<u64>> {
         let (rel_id, inverse) = self.core.relation_id_for(self.type_name, field_name)?;
-        let (prefix, direction) = if inverse {
+        let (prefix, set) = if inverse {
             (
                 KeyBuilder::reverse_edge_prefix(self.object_id, rel_id),
-                REVERSE,
+                EdgeSet::Inbound,
             )
         } else {
-            (KeyBuilder::edge_prefix(self.object_id, rel_id), FORWARD)
+            (KeyBuilder::edge_prefix(self.object_id, rel_id), EdgeSet::Outbound)
         };
         let ids: Vec<u64> = self
             .core
@@ -113,7 +84,7 @@ impl<'a> GuardView<'a> {
             .map(|(id, _)| id)
             .collect();
         let mut pins = self.pins.borrow_mut();
-        pins.push(edge_set_token(direction, self.object_id, rel_id));
+        pins.push(edge_set_token(set, self.object_id, rel_id));
         for &id in &ids {
             pins.push(if inverse {
                 KeyBuilder::reverse_edge(self.object_id, rel_id, id)

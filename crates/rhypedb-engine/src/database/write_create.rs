@@ -12,7 +12,7 @@ use rhypedb_subscribe::{ChangeKind, EdgeOp};
 
 use super::link_events::InlineEdge;
 use super::write_ctx::WriteCtx;
-use super::{DatabaseCore, EdgeWrite, build_field_index_key, build_inflight_cover, guard_view, validate_value};
+use super::{DatabaseCore, EdgeWrite, build_field_index_key, build_inflight_cover, conflict_tokens, validate_value};
 use crate::error::{EngineError, EngineResult};
 use crate::fulltext::{StatsDelta, tokenize_for_index};
 use crate::object::{FieldMap, Object, Value, serialize_fields};
@@ -256,6 +256,12 @@ impl DatabaseCore {
                             object_id: target_id,
                         }
                     })?;
+                    // The edge rests on the target existing at this
+                    // snapshot: a delete of it committed after must fail
+                    // this create (GH #120, see `conflict_tokens`). The new
+                    // object's own `o:` key is written below, so a delete of
+                    // it (a restored id) conflicts as a write already.
+                    conflict_tokens::guard_object_exists(txn, target_type_id, target_id);
                     let target_version = self.snapshot_generation(txn, target_type_id, target_id)?;
                     let rel_key = format!("{type_name}.{field_name}");
                     let rel_id =
@@ -362,7 +368,7 @@ impl DatabaseCore {
         // "first link empty, second link covers" asymmetry.
         for (i, link) in links.iter().enumerate() {
             let (field_name, target_id, _, _, _, rel_id, _) = link;
-            guard_view::claim_edge_sets(txn, object_id, *rel_id, *target_id);
+            conflict_tokens::claim_edge_sets(txn, object_id, *rel_id, *target_id);
             puts.push((
                 KeyBuilder::edge(object_id, *rel_id, *target_id),
                 Bytes::new(),
