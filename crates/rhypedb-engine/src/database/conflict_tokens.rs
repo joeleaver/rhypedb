@@ -11,8 +11,10 @@
 //! * **An object's edge set** of one relation, in one direction. Adding an
 //!   edge writes a key nobody could have read before (a phantom), so a
 //!   transaction that decided on the whole set guards the set's token, and
-//!   every transaction that adds or removes an edge claims it
-//!   ([`claim_edge_sets`]). A guard reading a relation through its
+//!   every link, unlink and linking create claims it ([`claim_edge_sets`]).
+//!   A delete's own edge removals don't claim it: a removed edge is one the
+//!   reader could have seen, and a reader pins each edge key it saw, which
+//!   the delete tombstones. A guard reading a relation through its
 //!   `GuardView` guards it, and so does a delete for every edge set of every
 //!   object it deletes (recorded through its `TombstoneArena`): the `@on_delete`
 //!   policy it applies, and the edges it tombstones, rest on that set being
@@ -102,9 +104,9 @@ fn object_removal_token(type_id: u64, object_id: u64) -> Bytes {
 }
 
 /// Claim the edge-set tokens a write of edge `source -[rel]-> target` changes:
-/// the source's outbound set and the target's inbound set. Every transaction
-/// that adds or removes an edge calls this, so a guard or a delete that read
-/// either set conflicts with it.
+/// the source's outbound set and the target's inbound set. Every link, unlink
+/// and linking create calls this, so a guard or a delete that read either set
+/// conflicts with it.
 pub(super) fn claim_edge_sets(txn: &mut Transaction, source_id: u64, rel_id: u64, target_id: u64) {
     txn.record_conflict_token(edge_set_token(EdgeSet::Outbound, source_id, rel_id));
     txn.record_conflict_token(edge_set_token(EdgeSet::Inbound, target_id, rel_id));

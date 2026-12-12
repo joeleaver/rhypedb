@@ -25,6 +25,8 @@ fn open() -> Arc<Database> {
         type RemoveRef { name: String  media: Media @on_delete(remove) }
         type CascadeRef { name: String  media: Media @on_delete(cascade) }
         type Album { name: String  items: [Media] @on_delete(remove) }
+        type Folder { name: String  items: [Media] @on_delete(cascade) }
+        type Pin { name: String  media: Media @on_delete(cascade)  other: Media }
         "#,
     )
     .unwrap();
@@ -206,6 +208,92 @@ fn link_races_delete_of_its_source() {
             assert!(db.get("Media", media).is_ok(), "{p:?}: deleting a source never touches its target");
             assert_no_dangling(&db, p, source, media);
         }
+    }
+}
+
+/// A link out of an object that a delete of another object cascades to: the
+/// new edge must die with the cascaded object, so the cascade must see it.
+/// `Folder.items` is a to-many relation the cascade walks by scanning;
+/// `Pin.other` is a to-one relation next to the cascading one, whose peer the
+/// cascade reads from the parent's reverse-edge cover (empty here, so the
+/// new edge is one the cover can't name).
+#[test]
+fn link_races_a_cascade_to_its_source() {
+    for (ty, parent_field, field) in [("Folder", "items", "items"), ("Pin", "media", "other")] {
+        for link_first in [true, false] {
+            let db = open();
+            let parent = named(&db, "Media");
+            let other = named(&db, "Media");
+            let child = named(&db, ty);
+            db.link(ty, child, parent_field, parent, None).unwrap();
+            let mut link = WriteCtx::new(&db, None);
+            let mut delete = WriteCtx::new(&db, None);
+            assert!(db.stage_link(&mut link, (ty, child, field, other), None, None).unwrap());
+            assert!(db.stage_delete(&mut delete, "Media", parent, None).unwrap());
+            if link_first {
+                link.commit().unwrap();
+                assert!(is_conflict(delete.commit()), "{ty}");
+                db.delete("Media", parent).unwrap();
+            } else {
+                delete.commit().unwrap();
+                assert!(is_conflict(link.commit()), "{ty}");
+                let retry = db.link(ty, child, field, other, None);
+                assert!(matches!(retry, Err(EngineError::ObjectNotFound { .. })), "{ty}: {retry:?}");
+            }
+            assert!(db.get(ty, child).is_err(), "{ty}: the cascade must delete the child");
+            assert!(db.get("Media", other).is_ok());
+            let rel = db.rel_ids[&format!("{ty}.{field}")];
+            let txn = db.storage.begin_txn();
+            let inbound = db.scan_prefix_raw(&txn, &KeyBuilder::reverse_edge_prefix(other, rel)).unwrap();
+            assert!(inbound.is_empty(), "{ty}: Media {other} keeps an edge from deleted {ty} {child}");
+            let outbound = db.scan_prefix_raw(&txn, &KeyBuilder::edge_prefix(child, rel)).unwrap();
+            assert!(outbound.is_empty(), "{ty}: deleted {ty} {child} keeps an outbound edge");
+        }
+    }
+}
+
+/// A multi-write transaction that links (or creates with an inline link) to
+/// an object deleted after its snapshot: its commit conflicts, its own retry
+/// re-stages every step, and the step that needs the deleted object then
+/// fails the transaction with `ObjectNotFound`, leaving nothing behind.
+#[test]
+fn write_txn_retries_into_object_not_found() {
+    for inline in [false, true] {
+        let db = open();
+        let (ty, field) = Policy::Deny.source();
+        let media = named(&db, "Media");
+        let source = named(&db, ty);
+        let bystander = named(&db, "Media");
+        let deleted = std::cell::Cell::new(false);
+        // The first step's guard commits the competing delete: after the
+        // transaction took its snapshot, before it commits.
+        let guard = |_: &GuardView<'_>| {
+            if !deleted.replace(true) {
+                db.delete("Media", media).unwrap();
+            }
+            true
+        };
+        let mut renamed = FieldMap::new();
+        renamed.insert("name".into(), Value::String("renamed".into()));
+        let mut txn = db.write_txn();
+        txn.update_if("Media", bystander, renamed, &guard);
+        let created = if inline {
+            let mut fields = FieldMap::new();
+            fields.insert(field.into(), Value::U64(media));
+            Some(txn.create(ty, fields))
+        } else {
+            txn.link(ty, source, field, media, None);
+            None
+        };
+        let result = txn.commit();
+        assert!(matches!(result, Err(EngineError::ObjectNotFound { .. })), "inline={inline}: {result:?}");
+        assert!(db.get_links(ty, source, field).unwrap().is_empty());
+        if let Some(id) = created {
+            assert!(db.get(ty, id).is_err(), "the failed transaction must not create");
+        }
+        let rel = db.rel_ids[&format!("{ty}.{field}")];
+        let txn = db.storage.begin_txn();
+        assert!(db.scan_prefix_raw(&txn, &KeyBuilder::reverse_edge_prefix(media, rel)).unwrap().is_empty());
     }
 }
 
