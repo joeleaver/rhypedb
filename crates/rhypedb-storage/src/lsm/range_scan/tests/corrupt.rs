@@ -174,6 +174,8 @@ fn a_damaged_index_key_among_the_versions_of_the_bound() {
         write(&tree, [(key, Some("v"))]);
     }
     tree.flush().unwrap();
+    // Windows won't overwrite a file that is still mapped.
+    drop(tree);
     let path = crate::lsm::tests::sst_files(dir.path()).pop().unwrap();
     let decide = || {
         let reader = Arc::new(SstReader::open(&path).unwrap());
