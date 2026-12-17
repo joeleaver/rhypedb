@@ -147,7 +147,7 @@ fn assert_index_matches_objects(db: &Database) {
     );
 }
 
-/// SIGKILL-faithful teardown: forget un-flushed WAL bytes, drop the handle
+/// SIGKILL-faithful teardown: forget deletions still owed, drop the handle
 /// (releases the data-dir lock; the builder is off, so nothing else runs).
 fn tear_down(db: Arc<Database>) {
     db.storage().discard_for_crash_recovery();
@@ -229,7 +229,7 @@ fn fuzz_write_path_wal_boundaries_keep_index_and_objects_in_step() {
     // Each site × several hit counts, so the crash lands in creates, updates
     // (incl. Null flips) and deletes alike.
     for site in [
-        Site::WalAfterWriteBeforeFlush,
+        Site::WalBeforeWrite,
         Site::WalAfterFlushBeforeFsync,
         Site::WalAfterFsync,
     ] {
@@ -417,7 +417,7 @@ fn fuzz_layout_migration_resumes_to_a_clean_compact_build() {
     }
     // WAL boundaries: hits 1-3 are the rebuild's chunk commits, 4 and 5 the
     // sweep's first delete chunks (2048 rows each, of ~6900 fixed rows).
-    for site in [Site::WalAfterWriteBeforeFlush, Site::WalAfterFsync] {
+    for site in [Site::WalBeforeWrite, Site::WalAfterFsync] {
         for (after_hits, lands_in_sweep) in [(2u64, false), (4, true), (5, true)] {
             run_migration_crash_case(site, after_hits, lands_in_sweep);
         }

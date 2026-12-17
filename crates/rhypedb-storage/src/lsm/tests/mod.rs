@@ -13,6 +13,8 @@ mod recovery;
 mod rollback;
 mod statements;
 mod visibility;
+mod wal_failure;
+mod wal_failure_matrix;
 
 use bytes::Bytes;
 

@@ -10,9 +10,9 @@
 //! would then extend, which a reopen would misread.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use super::faults::{self, Step};
 use super::{WAL_MAGIC, Wal};
 use crate::Result;
 
@@ -20,7 +20,7 @@ use crate::Result;
 pub struct FreshWal {
     tmp: PathBuf,
     path: PathBuf,
-    writer: BufWriter<File>,
+    file: File,
 }
 
 /// The sibling a fresh WAL for `path` is written to before it replaces it.
@@ -36,22 +36,20 @@ impl FreshWal {
     pub fn prepare(path: &Path) -> Result<Self> {
         let tmp = fresh_tmp_path(path);
         let written = (|| {
-            let file = OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&tmp)?;
-            let mut writer = BufWriter::new(file);
-            writer.write_all(WAL_MAGIC)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            Ok(writer)
+            faults::write_all(&mut file, path, Step::FreshWrite, WAL_MAGIC)?;
+            faults::sync(&file, path, Step::FreshSync)?;
+            Ok(file)
         })();
         match written {
-            Ok(writer) => Ok(Self {
+            Ok(file) => Ok(Self {
                 tmp,
                 path: path.to_path_buf(),
-                writer,
+                file,
             }),
             Err(e) => {
                 remove_tmp(&tmp);
@@ -81,10 +79,7 @@ impl FreshWal {
             remove_tmp(&self.tmp);
             return Err(e);
         }
-        Ok(Wal {
-            path: self.path,
-            writer: self.writer,
-        })
+        Ok(Wal::at(self.path, self.file, WAL_MAGIC.len() as u64))
     }
 
     /// Give up on this fresh WAL: remove it, leaving the live one in place.
@@ -98,6 +93,8 @@ impl FreshWal {
     pub fn sync_dir(wal_path: &Path) -> Result<()> {
         #[cfg(unix)]
         if let Some(dir) = wal_path.parent() {
+            // A bare file name is in the current directory.
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
             File::open(dir)?.sync_all()?;
         }
         #[cfg(not(unix))]

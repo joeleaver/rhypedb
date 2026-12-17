@@ -4,11 +4,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
 use crate::crash_inject::{self, Site};
 use crate::mvcc::Transaction;
+use crate::wal::{FailedBytes, Wal};
 use crate::{Error, Result};
 
 use super::{LsmCore, SstSnapshotManifest};
@@ -80,6 +82,26 @@ impl LsmCore {
     /// config opts out, the bytes still reach the kernel via the WAL's
     /// `write_all` (so a clean crash is recoverable) but no fsync syscall
     /// runs; matches Postgres's `fsync=off` mode.
+    ///
+    /// # Errors
+    ///
+    /// After an error the transaction is not visible, and it never will be,
+    /// in this process or after a reopen: a failed write to the WAL is cut off
+    /// the file before this returns. An acknowledged commit is never affected
+    /// by one that failed before or after it.
+    ///
+    /// There is one exception. If the failed write can neither be cut off nor
+    /// the WAL replaced, nobody can know whether a reopen will find the
+    /// transaction. It is not visible in this process, and the error is the
+    /// I/O error with a message that says the outcome is unknown: look whether
+    /// the transaction is there after a reopen before repeating it. Nothing is
+    /// acknowledged on top of it. (A process that dies inside this call leaves
+    /// the same doubt, as it always does.)
+    ///
+    /// After a failed fsync, or a failed write that could not be cut off, the
+    /// next write first replaces the WAL by flushing the memtable, and fails
+    /// with that error if it can't (see [`flush`](super::flush)). So writes
+    /// resume by themselves once the disk works again, or has room.
     pub fn commit(&self, txn: &mut Transaction) -> Result<u64> {
         // Fail fast if a concurrent opener has been detected (poisoned guard):
         // cheap atomic load, no I/O. Keeps us from writing into a data dir a
@@ -109,12 +131,25 @@ impl LsmCore {
                 self.finish_failed_flush()?;
                 continue;
             }
-            break self.txn_manager.commit(txn, |commit_version, writes| {
+            let mut wal_went_bad = false;
+            let mut failed_bytes = None;
+            let committed = self.txn_manager.commit(txn, |commit_version, writes| {
                 if let Some(wal) = &self.wal {
+                    // Checked again now that no other commit can run: the one
+                    // this waited for may have left the WAL bad.
+                    if self.flush_unfinished() {
+                        wal_went_bad = true;
+                        return Err(Error::TransactionAborted);
+                    }
                     let mut wal = wal.lock();
-                    wal.append_txn(writes, commit_version)?;
-                    if self.config.sync_on_commit {
-                        wal.sync()?;
+                    let start = wal.end();
+                    let mut logged = wal.append_txn(writes, commit_version);
+                    if logged.is_ok() && self.config.sync_on_commit {
+                        logged = wal.sync();
+                    }
+                    if let Err(e) = logged {
+                        failed_bytes = Some(self.undo_failed_append(&mut wal, start));
+                        return Err(e);
                     }
                 }
                 // The active memtable cannot rotate under us: rotating
@@ -127,11 +162,63 @@ impl LsmCore {
                     }
                 }
                 Ok(())
-            })?;
+            });
+            drop(fg);
+            match committed {
+                Ok(version) => break version,
+                // Nothing was applied: start over, replacing the WAL first.
+                Err(_) if wal_went_bad => continue,
+                Err(e) if failed_bytes == Some(FailedBytes::Unknown) => {
+                    return Err(self.replace_wal_after(e));
+                }
+                Err(e) => return Err(e),
+            }
         };
         // Applied and published: the commit stands whatever the flush does.
         self.maybe_flush();
         Ok(version)
+    }
+
+    /// Repair the WAL after an append or fsync failed: take everything from
+    /// `start` on, where the failed commit's first batch went, off the file.
+    ///
+    /// Call it with the locks that keep other commits out still held. If the
+    /// WAL is still bad afterwards, the tree's flush is marked unfinished
+    /// before they are let go, so that every write from here on replaces the
+    /// WAL before it applies anything, and is refused if that fails.
+    pub(super) fn undo_failed_append(&self, wal: &mut Wal, start: u64) -> FailedBytes {
+        // A second process that took over the directory may have appended to
+        // the file too; its commits are not ours to cut.
+        let failed_bytes = match self.verify_owner() {
+            Ok(()) => wal.cut_back(start),
+            Err(_) => FailedBytes::Unknown,
+        };
+        if wal.is_bad() {
+            self.flush_unfinished.store(true, Ordering::Release);
+        }
+        failed_bytes
+    }
+
+    /// The error for a commit that failed with `error` and whose bytes may
+    /// still be in the WAL: `error` itself if the WAL can be replaced at once,
+    /// which settles that they are gone, or else one that says nobody knows.
+    /// Takes `flush_lock.write()`, so call it without any lock held.
+    pub(super) fn replace_wal_after(&self, error: Error) -> Error {
+        let Err(replacing) = self.finish_failed_flush() else {
+            return error;
+        };
+        let kind = match &error {
+            Error::Io(e) => e.kind(),
+            _ => std::io::ErrorKind::Other,
+        };
+        Error::Io(std::io::Error::new(
+            kind,
+            format!(
+                "{error}; the outcome of this commit is unknown: its WAL record could be neither \
+                 removed nor replaced ({replacing}), so it is not visible now but may be after \
+                 a reopen"
+            ),
+        ))
     }
 
     /// Abort a transaction.

@@ -274,6 +274,29 @@ because the disk is full, no acknowledged write is lost or hidden:
 - Once there is space again (or the I/O fault is fixed), the next write's retry
   succeeds and writes carry on. No restart is needed.
 
+### When a write to the WAL fails
+
+A commit is acknowledged once its record is in `wal.log` (and synced, unless
+`--no-sync` is set). If writing or syncing the record fails, because the disk is
+full or broken, the write returns the I/O error and:
+
+- Its bytes are cut off the end of `wal.log` before the error is returned, so the
+  write never takes effect, not even after a restart. Writes acknowledged before
+  and after it are safe, and reads keep working.
+- After a failed *sync*, `wal.log` can't be trusted any more, since the kernel may
+  have dropped data it could not write. The next write first replaces the file by
+  flushing the memtable, and fails if that fails, as described above. Writes
+  resume by themselves once the disk has space or works again.
+- If the bytes can be neither cut off nor the file replaced, the error says that
+  **the outcome of this commit is unknown**. The write is not visible now, but may
+  be after a restart. Check before repeating it. No other write is accepted
+  until the file has been replaced.
+
+Opening a store first writes the records in `wal.log` back and syncs them, so
+that nothing is acknowledged behind records that a process which died had not
+made durable. If that fails, the store still opens for reads, with a line on
+stderr, and the first write replaces the file.
+
 ## Authentication
 
 The data-plane endpoints (`POST /query`, `GET /status`, `GET /health`, `GET /schema`) are **open** — put them behind your own network boundary or proxy as needed.
