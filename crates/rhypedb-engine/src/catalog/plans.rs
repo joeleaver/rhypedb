@@ -227,6 +227,9 @@ pub(crate) fn create_migration_plan(
 
     match result {
         Ok(created) => {
+            // Released first: committing may compact, which would keep
+            // whatever a snapshot still held can see.
+            drop(snap);
             storage.commit(&mut txn)?;
             Ok(created)
         }

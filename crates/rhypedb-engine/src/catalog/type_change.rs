@@ -296,6 +296,9 @@ pub(crate) fn apply_field_type_change(
     match result {
         Ok((report, wrote, raised)) => {
             if wrote {
+                // Released first: committing may compact, which would keep
+                // whatever a snapshot still held can see.
+                drop(snap);
                 storage.commit(&mut txn)?;
                 if let (Some(c), Some((type_id, epoch))) = (cover, raised) {
                     c.raise_epoch(type_id, epoch);

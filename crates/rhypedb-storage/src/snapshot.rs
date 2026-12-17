@@ -82,8 +82,10 @@ struct Slot(AtomicU64);
 /// Obtained from [`LsmCore::read_snapshot`](crate::lsm::LsmCore::read_snapshot)
 /// or, for a transaction's own, from
 /// [`Transaction::snapshot`](crate::mvcc::Transaction::snapshot), and passed
-/// by reference to the `*_at` reads. For as long as it exists, compaction keeps
-/// every version those reads can see; it is released on drop.
+/// by reference to the `*_at` reads of the same tree. For as long as it exists,
+/// that tree's compaction keeps every version those reads can see; it is
+/// released on drop. It holds nothing in any other tree, so never read one tree
+/// at a snapshot of another.
 ///
 /// Keep it for exactly as long as the reads that must agree with one another,
 /// and no longer: compaction keeps every version written since the oldest

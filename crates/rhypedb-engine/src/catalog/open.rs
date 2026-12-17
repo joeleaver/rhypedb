@@ -155,6 +155,9 @@ fn load_or_initialize_attempt(
     match result {
         Ok((cat, wrote)) => {
             if wrote {
+                // Released first: committing may compact, which would keep
+                // whatever a snapshot still held can see.
+                drop(snap);
                 storage.commit(&mut txn)?;
             } else {
                 storage.abort(&mut txn);

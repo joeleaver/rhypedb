@@ -15,8 +15,8 @@ use super::{CompactionState, LsmCore, discard_sst_tmp};
 
 impl LsmCore {
     /// Compact ALL SST files into a single new SST (a "major" compaction),
-    /// dropping versions no active transaction can see and tombstones that no
-    /// longer shadow anything.
+    /// dropping versions that no transaction or read in progress can see, and
+    /// tombstones that no longer shadow anything.
     ///
     /// Synchronous: blocks until the merge is done. Acquires
     /// `compaction_mutex` so it serializes against the background worker

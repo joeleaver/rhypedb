@@ -25,7 +25,12 @@ const ROWS: u32 = 1500;
 
 /// A database of `rows` items, in SSTs, each but the first linked to it.
 fn seeded(dir: &std::path::Path, rows: u32) -> (Arc<Database>, Vec<u64>) {
-    let options = OpenOptions { sync_on_commit: false, ..OpenOptions::default() };
+    // No background writer: some tests count the snapshots held.
+    let options = OpenOptions {
+        sync_on_commit: false,
+        background_cover_refresh: false,
+        ..OpenOptions::default()
+    };
     let db = Database::open_with_options(parse_schema(SCHEMA).unwrap(), dir, options).unwrap();
     let mut ids = Vec::new();
     for n in 0..rows {

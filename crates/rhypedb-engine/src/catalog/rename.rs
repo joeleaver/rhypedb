@@ -425,6 +425,9 @@ pub(crate) fn apply_migration_with_cover(
     match result {
         Ok((report, wrote, raised)) => {
             if wrote {
+                // Released first: committing may compact, which would keep
+                // whatever a snapshot still held can see.
+                drop(snap);
                 storage.commit(&mut txn)?;
                 if let Some(c) = cover {
                     for (type_id, epoch) in raised {

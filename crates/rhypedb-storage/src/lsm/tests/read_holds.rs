@@ -199,10 +199,12 @@ fn reads_stay_consistent_under_concurrent_overwrites_and_compactions() {
                     })
                 })
                 .collect();
-            let results: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            let results: Vec<_> = readers.into_iter().map(|r| r.join()).collect();
+            // Before looking at the results: a failure must not leave the
+            // writer and the compactor running.
             stop.store(true, Ordering::Relaxed);
             for result in results {
-                assert_eq!(result, Ok(()), "seed {seed}");
+                assert_eq!(result.expect("a reader panicked"), Ok(()), "seed {seed}");
             }
         });
         assert_eq!(tree.txn_manager().active_snapshot_stats(), (0, 0));

@@ -167,10 +167,10 @@ fn no_horizon_ever_passes_a_held_snapshot() {
                     })
                 })
                 .collect();
-            let results: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            let results: Vec<_> = readers.into_iter().map(|r| r.join()).collect();
             stop.store(true, Ordering::Relaxed);
             for result in results {
-                assert_eq!(result, Ok(()), "(horizon, held snapshot)");
+                assert_eq!(result.expect("a reader panicked"), Ok(()), "(horizon, held snapshot)");
             }
         });
         assert_eq!(tm.active_snapshot_stats(), (0, 0));
