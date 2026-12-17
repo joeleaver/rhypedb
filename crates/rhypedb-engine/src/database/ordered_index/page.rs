@@ -4,6 +4,7 @@
 //! the same cursors, so a cursor from one path pages the other correctly.
 
 use rhypedb_schema::{FieldType, ScalarType, TypeDef};
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use super::encode::{self, PageCursor};
@@ -89,7 +90,7 @@ impl DatabaseCore {
         type_name: &str,
         request: &OrderedPageRequest<'_>,
     ) -> EngineResult<OrderedPage> {
-        self.ordered_page_at(self.storage.read_snapshot(), type_name, request, |_| Ok(true))
+        self.ordered_page_at(&self.storage.read_snapshot(), type_name, request, |_| Ok(true))
     }
 
     /// [`ordered_page_at`](Self::ordered_page_at) at a fresh snapshot.
@@ -103,7 +104,7 @@ impl DatabaseCore {
         F: FnMut(&Object) -> Result<bool, E>,
         E: From<EngineError>,
     {
-        self.ordered_page_at(self.storage.read_snapshot(), type_name, request, accept)
+        self.ordered_page_at(&self.storage.read_snapshot(), type_name, request, accept)
     }
 
     /// One page through an ordered index, at `snapshot`: the first
@@ -122,7 +123,7 @@ impl DatabaseCore {
     /// a type mismatch for an equality value of the wrong kind.
     pub fn ordered_page_at<F, E>(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         request: &OrderedPageRequest<'_>,
         mut accept: F,

@@ -149,7 +149,7 @@ fn writes_before_and_during_the_backfill_converge() {
     let snap = db.storage().read_snapshot();
     let mut cursor = 0;
     loop {
-        let chunk = db.scan_chunk("Note", snap, cursor, 500).unwrap();
+        let chunk = db.scan_chunk("Note", &snap, cursor, 500).unwrap();
         for obj in &chunk.objects {
             if let Some(Value::String(t)) = obj.fields.get("title") {
                 let doc = crate::fulltext::tokenize_for_index(db.fulltext_field("Note", "title").unwrap(), t);
@@ -391,7 +391,7 @@ fn deletes_and_null_sets_racing_a_backfill_chunk_never_fail_or_resurrect() {
                 let snap = racer.storage().read_snapshot();
                 let neighbours_indexed = racer
                     .storage()
-                    .get_at(snap, &FulltextKeys::new(FulltextLayout::CURRENT, type_id, field_id, 0).doc(299))
+                    .get_at(&snap, &FulltextKeys::new(FulltextLayout::CURRENT, type_id, field_id, 0).doc(299))
                     .unwrap()
                     .is_some();
                 racer.update("Note", 301, fields(&[("title", Value::Null)])).unwrap();

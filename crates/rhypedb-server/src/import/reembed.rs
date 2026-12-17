@@ -53,7 +53,6 @@ pub(super) fn reembed_pass(db: &Database, report: &mut ImportReport) -> Result<(
     // One embedder per distinct model; loaded lazily and FAILS the import
     // cleanly if a model is unavailable.
     let mut embedders: HashMap<String, FastEmbedder> = HashMap::new();
-    let snapshot = db.storage().read_snapshot();
 
     for (type_name, vfield, source, model, dims) in &targets {
         if !embedders.contains_key(model) {
@@ -73,8 +72,10 @@ pub(super) fn reembed_pass(db: &Database, report: &mut ImportReport) -> Result<(
 
         let mut cursor = 0u64;
         loop {
+            // A snapshot per chunk, not held while the chunk is embedded:
+            // nothing but this pass writes to the database.
             let chunk = db
-                .scan_chunk(type_name, snapshot, cursor, IMPORT_CHUNK)
+                .scan_chunk(type_name, &db.read_snapshot(), cursor, IMPORT_CHUNK)
                 .map_err(|e| format!("reembed: scan {type_name}: {e}"))?;
             let mut ids: Vec<u64> = Vec::with_capacity(chunk.objects.len());
             let mut texts: Vec<&str> = Vec::with_capacity(chunk.objects.len());

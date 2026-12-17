@@ -90,7 +90,7 @@ fn run_drop(
             // two from interleaving.
             let _maintenance_guard = db.maintenance_lock.write();
             let snapshot = db.storage.read_snapshot();
-            let chunk = db.storage.scan_chunk_raw(snapshot, &prefix, &start, FULLTEXT_DROP_CHUNK)?;
+            let chunk = db.storage.scan_chunk_raw(&snapshot, &prefix, &start, FULLTEXT_DROP_CHUNK)?;
             let deletes: Vec<Bytes> = chunk
                 .live
                 .iter()
@@ -123,7 +123,7 @@ fn run_drop(
     match keep {
         Some(_) => {
             let snapshot = db.storage.read_snapshot();
-            if let Some(mut m) = read_marker(&db.storage, snapshot, type_id, field_id)? {
+            if let Some(mut m) = read_marker(&db.storage, &snapshot, type_id, field_id)? {
                 m.stale_generations = false;
                 commit_writes(&db.storage, &[(marker_key, m.encode())], &[])?;
             }

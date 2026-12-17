@@ -169,14 +169,14 @@ pub(super) fn sort_all(
 /// Every `x:` key in the store (all ordered indexes of all types).
 pub(super) fn index_entry_count(db: &Database) -> usize {
     let snapshot = db.storage.read_snapshot();
-    db.storage.scan_prefix_at(snapshot, b"x:").unwrap().len()
+    db.storage.scan_prefix_at(&snapshot, b"x:").unwrap().len()
 }
 
 /// Every `y:` build-state row in the store.
 pub(super) fn state_row_count(db: &Database) -> usize {
     let snapshot = db.storage.read_snapshot();
     db.storage
-        .scan_prefix_at(snapshot, &KeyBuilder::ordered_index_state_prefix())
+        .scan_prefix_at(&snapshot, &KeyBuilder::ordered_index_state_prefix())
         .unwrap()
         .len()
 }

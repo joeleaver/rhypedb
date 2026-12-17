@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::ReadSnapshot;
 use crate::lsm::{LsmConfig, LsmTree};
 use crate::sst::SstCompression;
 
@@ -55,8 +56,8 @@ fn delete(tree: &LsmTree, ids: impl IntoIterator<Item = u64>) {
     }
 }
 
-fn snap(tree: &LsmTree) -> u64 {
-    tree.txn_manager().current_version()
+fn snap(tree: &LsmTree) -> ReadSnapshot {
+    tree.read_snapshot()
 }
 
 fn ids(rows: &[(Bytes, Bytes)]) -> Vec<u64> {
@@ -65,13 +66,13 @@ fn ids(rows: &[(Bytes, Bytes)]) -> Vec<u64> {
 
 /// The first `n` live ids of the whole `P:` range, from an unbounded scan.
 fn first_live(tree: &LsmTree, n: usize) -> Vec<u64> {
-    let all = tree.scan_prefix_at(snap(tree), b"P:").unwrap();
+    let all = tree.scan_prefix_at(&snap(tree), b"P:").unwrap();
     ids(&all).into_iter().take(n).collect()
 }
 
 /// The first `n` live ids at or after `start`, from an unbounded scan.
 fn first_live_from(tree: &LsmTree, start: u64, n: usize) -> Vec<u64> {
-    let all = tree.scan_prefix_at(snap(tree), b"P:").unwrap();
+    let all = tree.scan_prefix_at(&snap(tree), b"P:").unwrap();
     ids(&all)
         .into_iter()
         .filter(|id| *id >= start)
@@ -80,12 +81,12 @@ fn first_live_from(tree: &LsmTree, start: u64, n: usize) -> Vec<u64> {
 }
 
 fn limited(tree: &LsmTree, n: usize) -> Vec<u64> {
-    ids(&tree.scan_prefix_at_limited(snap(tree), b"P:", n).unwrap())
+    ids(&tree.scan_prefix_at_limited(&snap(tree), b"P:", n).unwrap())
 }
 
 fn limited_from(tree: &LsmTree, start: u64, n: usize) -> Vec<u64> {
     ids(&tree
-        .scan_from_at_limited(snap(tree), b"P:", &key(start), n)
+        .scan_from_at_limited(&snap(tree), b"P:", &key(start), n)
         .unwrap())
 }
 
@@ -211,7 +212,7 @@ fn honours_the_snapshot() {
     let before = snap(&tree);
     delete(&tree, 0..5);
 
-    let rows = tree.scan_prefix_at_limited(before, b"P:", 3).unwrap();
+    let rows = tree.scan_prefix_at_limited(&before, b"P:", 3).unwrap();
     assert_eq!(ids(&rows), vec![0, 1, 2]);
     assert_eq!(limited(&tree, 3), vec![5, 6, 7]);
 }

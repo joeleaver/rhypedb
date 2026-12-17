@@ -55,10 +55,11 @@
 //! created or deleted gets no event of its own.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rhypedb_schema::FieldType;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
-use rhypedb_storage::mvcc::Transaction;
 use rhypedb_subscribe::{EdgeChange, EdgeEvent, EdgeOp};
 
 use super::{DatabaseCore, deserialize_fields, fields_to_json};
@@ -78,7 +79,7 @@ pub(super) struct EdgeWrite<'a> {
 }
 
 /// What the committing transaction did to one end of an [`EdgeWrite`]: whether
-/// that end gets an edge event, and the version its fields are read at when it
+/// that end gets an edge event, and the snapshot its fields are read at when it
 /// is the other end's peer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum End {
@@ -93,6 +94,14 @@ pub(super) enum End {
     /// commit's own version it is gone, and an event whose peer cannot be read
     /// is denied by every read rule).
     Deleted,
+}
+
+/// Where a commit's edge events read their fields.
+struct CommitSnapshots {
+    /// Just below the commit's version.
+    before: ReadSnapshot,
+    /// At the commit's version.
+    after: ReadSnapshot,
 }
 
 /// An edge a create stages from an inline relation field: the new object's
@@ -121,10 +130,10 @@ impl DatabaseCore {
     /// hold below the commit's version, which keeps compaction from dropping
     /// the object versions the events read at that version. `None` when
     /// nobody is subscribed, so an unobserved write pays nothing.
-    pub(super) fn edge_event_pin(&self) -> Option<Transaction> {
+    pub(super) fn edge_event_pin(&self) -> Option<Arc<ReadSnapshot>> {
         self.subscriptions
             .has_subscribers()
-            .then(|| self.storage.begin_txn())
+            .then(|| Arc::new(self.storage.read_snapshot()))
     }
 
     /// Publish the events for `edges`, all committed at `version` by a write
@@ -147,15 +156,20 @@ impl DatabaseCore {
         version: u64,
         origin: Option<u64>,
         edges: &[EdgeWrite<'_>],
-        pin: Option<Transaction>,
+        pin: Option<Arc<ReadSnapshot>>,
         end: &dyn Fn(&str, u64) -> End,
     ) {
-        let Some(_pin) = pin else {
+        let Some(pin) = pin else {
             return;
         };
         if !self.subscriptions.has_subscribers() {
             return;
         }
+        // The pin is from before the commit, so it covers both of these.
+        let at = CommitSnapshots {
+            before: pin.at_later(version - 1),
+            after: pin.at_later(version),
+        };
         for e in edges {
             let (source_end, target_end) =
                 (end(e.source_type, e.source_id), end(e.target_type, e.target_id));
@@ -164,14 +178,14 @@ impl DatabaseCore {
             if source_end == End::Kept {
                 self.subscriptions
                     .publish_edge_with(version, e.source_type, e.source_id, origin, || {
-                        self.edge_event(version, e.op, e.field, source, target)
+                        self.edge_event(&at, e.op, e.field, source, target)
                     });
             }
             if target_end == End::Kept {
                 for inverse in self.inverse_fields_of(e.target_type, e.source_type, e.field) {
                     self.subscriptions
                         .publish_edge_with(version, e.target_type, e.target_id, origin, || {
-                            self.edge_event(version, e.op, inverse, target, source)
+                            self.edge_event(&at, e.op, inverse, target, source)
                         });
                 }
             }
@@ -179,20 +193,18 @@ impl DatabaseCore {
     }
 
     /// The event for `object`'s side of an edge to `peer`, with the object's
-    /// fields read at `version` and the peer's where its [`End`] says.
+    /// fields read after the commit and the peer's where its [`End`] says.
     fn edge_event(
         &self,
-        version: u64,
+        at: &CommitSnapshots,
         op: EdgeOp,
         field: &str,
         object: (&str, u64, End),
         peer: (&str, u64, End),
     ) -> EdgeEvent {
-        let peer_version = match peer.2 {
-            End::Kept | End::Created => version,
-            // The commit's version is at least 1, and the pin the caller took
-            // before committing keeps this version readable.
-            End::Deleted => version - 1,
+        let peer_at = match peer.2 {
+            End::Kept | End::Created => &at.after,
+            End::Deleted => &at.before,
         };
         EdgeEvent {
             edge: EdgeChange {
@@ -201,19 +213,23 @@ impl DatabaseCore {
                 peer_type: peer.0.to_string(),
                 peer_id: peer.1,
             },
-            fields: self.event_fields_at(version, (object.0, object.1)),
-            peer_fields: self.event_fields_at(peer_version, (peer.0, peer.1)),
+            fields: self.event_fields_at(&at.after, (object.0, object.1)),
+            peer_fields: self.event_fields_at(peer_at, (peer.0, peer.1)),
         }
     }
 
-    /// `(type, id)`'s scalar fields as of `version`, or `None` if it cannot be
+    /// `(type, id)`'s scalar fields as of `snapshot`, or `None` if it cannot be
     /// read there (gone, or a storage error): an event without fields is one
     /// a server's read rules deny, so a failed read fails closed.
-    pub(super) fn event_fields_at(&self, version: u64, (type_name, id): (&str, u64)) -> Option<EventFields> {
+    pub(super) fn event_fields_at(
+        &self,
+        snapshot: &ReadSnapshot,
+        (type_name, id): (&str, u64),
+    ) -> Option<EventFields> {
         let type_id = *self.type_ids.get(type_name)?;
         let blob = self
             .storage
-            .get_at(version, &KeyBuilder::object(type_id, id))
+            .get_at(snapshot, &KeyBuilder::object(type_id, id))
             .ok()??;
         let mut fields = deserialize_fields(&blob);
         self.strip_tombstoned_fields(type_name, &mut fields);

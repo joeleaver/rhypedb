@@ -144,7 +144,7 @@ fn probe_commit_after_torn_recovery_survives_second_crash() {
     db2.put(&mut t, b"k0007", Bytes::from_static(b"AFTER_RECOVERY")).unwrap();
     db2.commit(&mut t).unwrap();
     assert_eq!(
-        db2.get_at(db2.read_snapshot(), b"k0007").unwrap().as_deref(),
+        db2.get_at(&db2.read_snapshot(), b"k0007").unwrap().as_deref(),
         Some(&b"AFTER_RECOVERY"[..]),
         "present before reopen"
     );
@@ -152,7 +152,7 @@ fn probe_commit_after_torn_recovery_survives_second_crash() {
 
     // SECOND cold reopen (no flush happened): does the post-recovery commit survive?
     let db3 = LsmTree::open(harness_config(dir.path())).unwrap();
-    let got = db3.get_at(db3.read_snapshot(), b"k0007").unwrap();
+    let got = db3.get_at(&db3.read_snapshot(), b"k0007").unwrap();
     assert_eq!(
         got.as_deref(),
         Some(&b"AFTER_RECOVERY"[..]),
@@ -198,9 +198,9 @@ fn smoke_crash_in_wal_append_loses_only_the_in_flight_txn() {
     // fuzz oracle predicts from framing/atomicity, not payload size.)
     let recovered = LsmTree::open(harness_config(dir.path())).unwrap();
     let snap = recovered.read_snapshot();
-    assert_eq!(recovered.get_at(snap, b"a").unwrap().as_deref(), Some(&b"1"[..]));
+    assert_eq!(recovered.get_at(&snap, b"a").unwrap().as_deref(), Some(&b"1"[..]));
     assert_eq!(
-        recovered.get_at(snap, b"b").unwrap(),
+        recovered.get_at(&snap, b"b").unwrap(),
         None,
         "in-flight txn must not survive"
     );

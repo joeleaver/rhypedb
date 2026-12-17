@@ -251,7 +251,7 @@ fn a_rejecting_filter_widens_the_scan_and_keeps_order() {
     loop {
         let page = db
             .ordered_page_at(
-                db.storage.read_snapshot(),
+                &db.storage.read_snapshot(),
                 "Msg",
                 &OrderedPageRequest {
                     eq: &eq,

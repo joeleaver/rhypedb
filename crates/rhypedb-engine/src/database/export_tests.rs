@@ -475,7 +475,7 @@ fn restore_vectors_writes_exact_v_keys() {
     let type_id = *db.type_ids().get("Doc").unwrap();
     let field_id = *db.field_ids().get("Doc.embedding").unwrap();
     let key = KeyBuilder::vector(type_id, 7, field_id);
-    let got = db.storage.get_at(db.storage.read_snapshot(), &key).unwrap();
+    let got = db.storage.get_at(&db.storage.read_snapshot(), &key).unwrap();
     assert_eq!(got.as_deref(), Some(&payload[..]));
 
     // A wrong-length payload is rejected (dims*4 enforced).

@@ -39,12 +39,12 @@ fn config(dir: &Path) -> LsmConfig {
 }
 
 fn get(tree: &LsmTree, key: &[u8]) -> Option<Bytes> {
-    tree.get_at(tree.read_snapshot(), key).unwrap()
+    tree.get_at(&tree.read_snapshot(), key).unwrap()
 }
 
 /// Every row of the `k`-prefixed keyspace, as a scan sees it.
 fn scan(tree: &LsmTree) -> Vec<(Bytes, Bytes)> {
-    tree.scan_prefix_at(tree.read_snapshot(), b"k").unwrap()
+    tree.scan_prefix_at(&tree.read_snapshot(), b"k").unwrap()
 }
 
 fn rows(pairs: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {

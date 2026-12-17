@@ -97,14 +97,14 @@ impl Fixture {
 
     fn raw_state(&self, id: u64) -> Option<Bytes> {
         let storage = self.db.storage();
-        storage.get_at(storage.read_snapshot(), &self.state_key(id)).unwrap()
+        storage.get_at(&storage.read_snapshot(), &self.state_key(id)).unwrap()
     }
 
     fn stored_vector(&self, id: u64) -> Option<Vec<f32>> {
         let (type_id, field_id) = self.ids();
         let storage = self.db.storage();
         storage
-            .get_at(storage.read_snapshot(), &KeyBuilder::vector(type_id, id, field_id))
+            .get_at(&storage.read_snapshot(), &KeyBuilder::vector(type_id, id, field_id))
             .unwrap()
             .map(|v| deserialize_f32_vec(&v).unwrap())
     }

@@ -33,7 +33,7 @@ fn write_overlay_layers_reads_and_net_sets() {
         )
         .unwrap();
     storage.commit(&mut txn).unwrap();
-    let snap = storage.begin_txn().snapshot();
+    let snap = storage.read_snapshot();
 
     let mut overlay = WriteOverlay::new();
     // verb-1-style writes: override k1, tombstone k2, leave k3, add k4.
@@ -48,22 +48,22 @@ fn write_overlay_layers_reads_and_net_sets() {
 
     // get_at: override wins, tombstone reads None, untouched falls through.
     assert_eq!(
-        overlay.get_at(&storage, snap, &k1).unwrap().as_deref(),
+        overlay.get_at(&storage, &snap, &k1).unwrap().as_deref(),
         Some(&b"v1b"[..])
     );
-    assert_eq!(overlay.get_at(&storage, snap, &k2).unwrap(), None);
+    assert_eq!(overlay.get_at(&storage, &snap, &k2).unwrap(), None);
     assert_eq!(
-        overlay.get_at(&storage, snap, &k3).unwrap().as_deref(),
+        overlay.get_at(&storage, &snap, &k3).unwrap().as_deref(),
         Some(&b"v3"[..])
     );
     assert_eq!(
-        overlay.get_at(&storage, snap, &k4).unwrap().as_deref(),
+        overlay.get_at(&storage, &snap, &k4).unwrap().as_deref(),
         Some(&b"v4"[..])
     );
 
     // scan_prefix_at: k1 overridden, k2 removed (tombstone branch), k3 base,
     // k4 added — sorted by key.
-    let scanned = overlay.scan_prefix_at(&storage, snap, pfx).unwrap();
+    let scanned = overlay.scan_prefix_at(&storage, &snap, pfx).unwrap();
     assert_eq!(
         scanned,
         vec![

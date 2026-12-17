@@ -1,6 +1,7 @@
 //! Filter planning: streamed scans, index pushdown for single predicates,
 //! AND driven by its smallest index range, OR-union and unique-`Eq` probes.
 
+use rhypedb_engine::ReadSnapshot;
 use rhypedb_engine::database::Database;
 use rhypedb_engine::object::{Object, Value};
 
@@ -47,7 +48,7 @@ pub(super) fn stream_objects(
     }
     let mut out = Vec::new();
     let mut uncharged = 0u64;
-    db.for_each_raw_object(type_name, db.read_snapshot(), |id, data| {
+    db.for_each_raw_object(type_name, &db.read_snapshot(), |id, data| {
         uncharged += 1;
         if uncharged == CHARGE_EVERY {
             g.charge(uncharged)?;
@@ -83,7 +84,7 @@ pub(super) fn stream_objects(
 /// extracted from a trailing `.limit(N)` step). Best-effort.
 pub(super) fn try_filter_scan(
     db: &Database,
-    snapshot: u64,
+    snapshot: &ReadSnapshot,
     type_name: &str,
     predicate: &Predicate,
     limit: Option<usize>,
@@ -225,10 +226,10 @@ pub(super) fn plan_filter_scan(
     // A single comparison: a @unique equality is the most selective path (≤1
     // row); otherwise the existing index/zone fast path (limit preserved).
     if matches!(predicate, Predicate::Compare { .. }) {
-        if let Some(objs) = unique_eq_probe(db, snapshot, type_name, predicate)? {
+        if let Some(objs) = unique_eq_probe(db, &snapshot, type_name, predicate)? {
             return Ok(Some(Planned::refiltered(predicate, objs, 0)));
         }
-        let scanned = try_filter_scan(db, snapshot, type_name, predicate, pushed_limit)?;
+        let scanned = try_filter_scan(db, &snapshot, type_name, predicate, pushed_limit)?;
         return Ok(scanned.map(|objects| Planned {
             rows_read: objects.len() as u64,
             objects,
@@ -241,12 +242,12 @@ pub(super) fn plan_filter_scan(
         Predicate::And(..) => {
             let mut conjuncts: Vec<&Predicate> = Vec::new();
             flatten_and(predicate, &mut conjuncts);
-            plan_and(db, snapshot, type_name, predicate, &conjuncts)
+            plan_and(db, &snapshot, type_name, predicate, &conjuncts)
         }
         Predicate::Or(..) => {
             let mut disjuncts: Vec<&Predicate> = Vec::new();
             flatten_or(predicate, &mut disjuncts);
-            plan_or_union(db, snapshot, type_name, predicate, &disjuncts)
+            plan_or_union(db, &snapshot, type_name, predicate, &disjuncts)
         }
         // `Compare` is handled above; `Contains` is never index-eligible
         // (substring has no ordered-key form) → full scan + in-memory filter.
@@ -267,7 +268,7 @@ pub(super) fn plan_filter_scan(
 /// its conjunct on the driver's candidates, which are decoded anyway.
 pub(super) fn plan_and(
     db: &Database,
-    snapshot: u64,
+    snapshot: &ReadSnapshot,
     type_name: &str,
     predicate: &Predicate,
     conjuncts: &[&Predicate],
@@ -307,7 +308,7 @@ pub(super) fn plan_and(
 /// full scan (`Ok(None)`).
 pub(super) fn plan_or_union(
     db: &Database,
-    snapshot: u64,
+    snapshot: &ReadSnapshot,
     type_name: &str,
     predicate: &Predicate,
     disjuncts: &[&Predicate],
@@ -348,7 +349,7 @@ pub(super) fn plan_or_union(
 /// often only one conjunct/disjunct of a larger predicate.
 pub(super) fn unique_eq_probe(
     db: &Database,
-    snapshot: u64,
+    snapshot: &ReadSnapshot,
     type_name: &str,
     compare: &Predicate,
 ) -> QueryResult<Option<Vec<Object>>> {
