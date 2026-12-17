@@ -99,13 +99,14 @@ fn main() {
     let bench_scan = |r: &SstReader| -> f64 {
         let t = Instant::now();
         let mut c = 0usize;
-        for (k, v) in r.iter() {
+        for entry in r.entry_cursor() {
+            let (k, v) = entry.unwrap();
             c += k.len() + v.map(|b| b.len()).unwrap_or(0);
         }
         std::hint::black_box(c);
         t.elapsed().as_secs_f64() * 1e6
     };
-    println!("\n=== full scan (iter) ===");
+    println!("\n=== full scan (entry_cursor) ===");
     println!("  v5: {:>8.1} us", bench_scan(&r5));
     println!("  v6: {:>8.1} us", bench_scan(&r6));
 

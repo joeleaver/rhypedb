@@ -41,9 +41,13 @@ impl SstReader {
     /// Roughly how much of the file's size is due to keys in `[from, to)`: their
     /// share of the data, to the block, and as much of its index and filter.
     pub(crate) fn size_between(&self, from: &[u8], to: &[u8]) -> u64 {
-        let start = self.user_key_start_offset(from);
+        if self.index.is_empty() {
+            return 0;
+        }
+        let offset = |key| self.index.offset(self.seek_block(key, 0)) as usize;
+        let start = offset(from);
         let past_end = self.last_user_key.as_ref().is_none_or(|last| last.as_ref() < to);
-        let end = if past_end { self.data_end } else { self.user_key_start_offset(to) };
+        let end = if past_end { self.data_end } else { offset(to) };
         let share = end.saturating_sub(start) as u128;
         (self.file_size() as u128 * share / self.data_end.max(1) as u128) as u64
     }

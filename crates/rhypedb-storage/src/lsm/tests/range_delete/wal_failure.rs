@@ -2,8 +2,12 @@
 //! commit (GH #133): it is cut off the WAL, never seen again, and commits
 //! after it survive a reopen.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::super::failed_flush::{fail_at, is_disk_full, try_put};
 use super::super::wal_failure::{full_after, says_unknown};
 use super::*;
+use crate::lsm::pause::FailPoint;
 use crate::wal::faults::{Step, inject};
 
 fn wal_len(dir: &Path) -> u64 {
@@ -62,26 +66,75 @@ fn a_range_delete_whose_wal_write_fails_is_gone_and_later_ones_survive() {
 
 /// With `sync_on_commit` off, a flush makes the WAL durable before its SSTs
 /// are published. If that fsync fails, the flush still replaces the WAL, the
-/// only repair, and nothing committed is lost.
+/// only repair, and nothing committed is lost. If the flush fails too, writes
+/// are refused, and nothing reaches the bad WAL, until a flush completes.
 #[test]
 fn a_flush_whose_wal_fsync_fails_goes_on_and_loses_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = || LsmConfig { sync_on_commit: false, ..manual_config(dir.path()) };
-    {
-        let tree = LsmTree::open(config()).unwrap();
-        for k in [b"ka", b"kb", b"kc"] {
-            put_kv(&tree, k, b"1");
+    for flush_fails_too in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || LsmConfig { sync_on_commit: false, ..manual_config(dir.path()) };
+        let want = pairs(&[("ka", "1"), ("kc", "1"), ("kd", "1")]);
+        {
+            let tree = LsmTree::open(config()).unwrap();
+            for k in [b"ka", b"kb", b"kc"] {
+                put_kv(&tree, k, b"1");
+            }
+            del_range(&tree, b"kb", b"kc");
+            let syncs = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&syncs);
+            let faults = inject(&dir.path().join("wal.log"), move |step| {
+                (step == Step::Sync).then(|| counted.fetch_add(1, Ordering::SeqCst));
+                (step == Step::Sync).then_some(full_after(0)?)
+            });
+            if flush_fails_too {
+                fail_at(&tree, FailPoint::WriteSst);
+                assert!(is_disk_full(&tree.flush().unwrap_err()));
+                let len = wal_len(dir.path());
+                assert!(is_disk_full(&try_put(&tree, "kx", b"never").unwrap_err()));
+                assert_eq!(wal_len(dir.path()), len, "nothing appended to the bad WAL");
+                tree.set_fail_hook(None);
+            }
+            tree.flush().unwrap();
+            drop(faults);
+            assert_eq!(syncs.load(Ordering::SeqCst), 1, "the flush's fsync failed once");
+            put_kv(&tree, b"kd", b"1");
+            assert_eq!(rows(&tree, b"k"), want);
         }
-        del_range(&tree, b"kb", b"kc");
-        let faults = inject(&dir.path().join("wal.log"), |step| {
-            (step == Step::Sync).then_some(full_after(0)?)
-        });
-        tree.flush().unwrap();
-        drop(faults);
-        put_kv(&tree, b"kd", b"1");
-        tree.flush().unwrap();
-        assert_eq!(rows(&tree, b"k"), pairs(&[("ka", "1"), ("kc", "1"), ("kd", "1")]));
+        assert_eq!(reopened(dir.path()), want, "{flush_fails_too}");
     }
-    let tree = LsmTree::open(config()).unwrap();
-    assert_eq!(rows(&tree, b"k"), pairs(&[("ka", "1"), ("kc", "1"), ("kd", "1")]));
+}
+
+/// `open` copies the WAL it recovered to a new file. A range delete in it is
+/// copied too, and comes back whichever step of the copy fails; the next
+/// write replaces the WAL then.
+#[test]
+fn a_range_delete_in_the_wal_survives_the_copy_at_open_and_its_failure() {
+    const STEPS: [Step; 4] =
+        [Step::SettleWrite, Step::SettleSync, Step::SettleRename, Step::SettleSyncDir];
+    for failing in [None, Some(0), Some(1), Some(2), Some(3)].map(|i| i.map(|i: usize| STEPS[i])) {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let tree = LsmTree::open(manual_config(dir.path())).unwrap();
+            for k in [b"ka", b"kb", b"kc"] {
+                put_kv(&tree, k, b"1");
+            }
+            del_range(&tree, b"kb", b"kc");
+        }
+        let want = pairs(&[("ka", "1"), ("kc", "1")]);
+        let reached = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reached);
+        let faults = inject(&dir.path().join("wal.log"), move |step| {
+            STEPS.contains(&step).then(|| counted.fetch_add(1, Ordering::SeqCst));
+            (Some(step) == failing).then_some(full_after(20)?)
+        });
+        let tree = LsmTree::open(manual_config(dir.path())).unwrap();
+        drop(faults);
+        let upto = failing.map_or(STEPS.len(), |f| STEPS.iter().position(|s| *s == f).unwrap() + 1);
+        assert_eq!(reached.load(Ordering::SeqCst), upto, "{failing:?}");
+        assert_eq!(rows(&tree, b"k"), want, "{failing:?}");
+        put_kv(&tree, b"kd", b"1");
+        drop(tree);
+        let want = pairs(&[("ka", "1"), ("kc", "1"), ("kd", "1")]);
+        assert_eq!(reopened(dir.path()), want, "{failing:?}");
+    }
 }

@@ -7,7 +7,7 @@ pub mod logical;
 pub mod object;
 pub mod vectorizer;
 #[cfg(any(test, feature = "test-support"))]
-mod test_support;
+pub mod test_support;
 
 pub use catalog::{
     AppliedMigration, ErrorPolicy, FieldTypeChangePair, Migration, MigrationContext,

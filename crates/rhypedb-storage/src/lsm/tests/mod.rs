@@ -5,6 +5,7 @@ mod batch_reads;
 mod chunk_scan;
 mod compaction;
 mod concurrency;
+mod corrupt_reads;
 mod failed_flush;
 mod keys_and_snapshots;
 mod manifest;

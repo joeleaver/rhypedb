@@ -156,7 +156,7 @@ impl LsmTree {
         let cover = view.read_cover(version);
         let at = ReadAt::new(version, cover.as_ref());
         for sst in view.ssts.iter() {
-            let rows = sst.scan_from_max(prefix, start_user_key, at, max_distinct);
+            let rows = sst.scan_from_max(prefix, start_user_key, at, max_distinct)?;
             source_saturated |= rows.len() == max_distinct;
             for (key, value) in rows {
                 merged.insert(key, value);

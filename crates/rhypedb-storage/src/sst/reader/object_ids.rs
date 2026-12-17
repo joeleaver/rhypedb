@@ -20,7 +20,7 @@ impl SstReader {
         if let Some(r) = &self.object_ids_range {
             return ObjectIdSummary::decode(&self.data[r.clone()]);
         }
-        Ok(self.walk_object_ids(u64::MAX.into()))
+        self.walk_object_ids(u64::MAX.into())
     }
 
     /// [`object_id_summary`](Self::object_id_summary) as a read at `version`
@@ -32,29 +32,32 @@ impl SstReader {
         version: u64,
         cover: Option<&ReadCover>,
     ) -> Result<ObjectIdSummary> {
-        if let (Some(cover), Some(first), Some(last)) =
-            (cover, &self.first_user_key, &self.last_user_key)
-        {
+        // No last key: the file has no entries, and nothing to walk. No first
+        // key: its first block is damaged, which the walk reports.
+        if let (Some(cover), Some(last)) = (cover, &self.last_user_key) {
             let end = prefix_end(&OBJECTS).expect("not all FF");
             // In raw order a key can follow its own extensions, or precede them
             // when they go on with FF. So the smallest user key may be a prefix
             // of the first entry's (an object key is `OBJECT_KEY_LEN` long), and
             // the largest may be the last entry's and more.
-            let first = &first[..first.len().min(OBJECT_KEY_LEN)];
+            let first = match &self.first_user_key {
+                Some(first) => &first[..first.len().min(OBJECT_KEY_LEN)],
+                None => &OBJECTS[..],
+            };
             let last = [last.as_ref(), &[0xFF; 9]].concat();
             let (from, to) = (first.max(&OBJECTS), last.as_slice().min(&end));
             if from <= to && cover.reaches(from, to, self.min_entry_version()) {
-                return Ok(self.walk_object_ids(ReadAt::new(version, Some(cover))));
+                return self.walk_object_ids(ReadAt::new(version, Some(cover)));
             }
         }
         self.object_id_summary()
     }
 
-    fn walk_object_ids(&self, at: ReadAt<'_>) -> ObjectIdSummary {
+    fn walk_object_ids(&self, at: ReadAt<'_>) -> Result<ObjectIdSummary> {
         let mut summary = ObjectIdSummary::default();
         let mut start = OBJECTS.to_vec();
         loop {
-            let rows = self.scan_from_max(&OBJECTS, &start, at, 4096);
+            let rows = self.scan_from_max(&OBJECTS, &start, at, 4096)?;
             let more = rows.len() == 4096;
             for (key, value) in &rows {
                 if let Some((type_id, object_id)) = object_key_ids(key) {
@@ -74,7 +77,7 @@ impl SstReader {
         // text-heavy file). It runs once, at open; hand them back rather than
         // keep them mapped until something else happens to read them.
         self.release_pages(0, self.data_end);
-        summary
+        Ok(summary)
     }
 
     /// Whether the writer recorded an object-id summary in this file.

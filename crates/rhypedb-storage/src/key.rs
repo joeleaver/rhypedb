@@ -109,7 +109,7 @@ pub const SEPARATOR: u8 = b':';
 #[inline]
 pub(crate) fn debug_assert_prefix_free(prev: Option<&[u8]>, next: &[u8]) {
     debug_assert!(
-        !prev.is_some_and(|p| p.len() > next.len() && p.starts_with(next)),
+        !follows_its_extension(prev, next),
         "bounded scan over a keyspace that is not prefix-free: {:?} is a prefix of the \
          previously emitted {:?}; bounded scans require fixed-length or terminated keys",
         next,
@@ -122,6 +122,12 @@ pub(crate) fn debug_assert_prefix_free(prev: Option<&[u8]>, next: &[u8]) {
 pub(crate) fn split_internal_key(internal_key: &[u8]) -> (&[u8], u64) {
     let (user_key, suffix) = internal_key.split_at(internal_key.len() - 8);
     (user_key, !u64::from_be_bytes(suffix.try_into().expect("8 bytes")))
+}
+
+/// Whether user key `next` is a strict prefix of `prev`, the one before it.
+#[inline]
+pub(crate) fn follows_its_extension(prev: Option<&[u8]>, next: &[u8]) -> bool {
+    prev.is_some_and(|p| p.len() > next.len() && p.starts_with(next))
 }
 
 /// Encodes an internal key with a version suffix for MVCC.

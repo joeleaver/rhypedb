@@ -143,6 +143,10 @@ pub(super) const FOOTER_V4_SIZE: usize = 8 + 4 + FOOTER_V2_SIZE;
 /// ```
 pub(super) const TOMBSTONE_MARKER: u32 = u32::MAX;
 
+/// Length of the version that ends every internal key, so the shortest a stored
+/// key can be.
+pub(super) const INTERNAL_KEY_SUFFIX: usize = 8;
+
 /// Sparse-index block size (entries per block). Used both to decide when to
 /// emit a sparse-index entry and to compute the block_idx for zone maps.
 pub(super) const ENTRIES_PER_BLOCK: usize = 16;

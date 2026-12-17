@@ -534,7 +534,7 @@ fn snapshot_delta_rebuild() {
         )
         .unwrap();
 
-        let status = vectorizer.status();
+        let status = vectorizer.status().unwrap();
         let index_stat = status
             .index_stats
             .iter()
