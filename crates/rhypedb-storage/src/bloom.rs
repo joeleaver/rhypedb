@@ -304,7 +304,9 @@ impl BloomFilter {
     }
 
     /// Like [`read_from`](Self::read_from) over a payload held in `data`, but
-    /// the bit array is a zero-copy slice of `data` rather than a copy.
+    /// the bit array is a zero-copy slice of `data` rather than a copy. `data`
+    /// must be exactly the payload: a size that is damaged would read other
+    /// bits, and so deny keys that were added.
     pub fn from_bytes(data: &bytes::Bytes, algo: HashAlgo) -> io::Result<Self> {
         if data.len() < 5 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bloom header truncated"));
@@ -314,6 +316,9 @@ impl BloomFilter {
         let num_bytes = (num_bits as usize).div_ceil(8);
         if data.len() < 5 + num_bytes {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bloom bits truncated"));
+        }
+        if data.len() > 5 + num_bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bytes left over after bloom bits"));
         }
         let mask = if num_bits > 0 && num_bits.is_power_of_two() {
             Some(num_bits - 1)

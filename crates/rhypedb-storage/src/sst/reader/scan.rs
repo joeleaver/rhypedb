@@ -1,8 +1,14 @@
 use bytes::Bytes;
 
-use crate::sst::format::{SST_MAGIC, TOMBSTONE_MARKER};
+use crate::Result;
+use crate::memtable::MemValue;
 
 use super::SstReader;
+use super::block::version_of;
+
+/// One user key of a scan's result, with its newest visible version's value
+/// (`None` for a tombstone).
+type Row = (Bytes, MemValue);
 
 impl SstReader {
     /// Like `scan_prefix`, but additionally accepts a `FieldPredicate` whose
@@ -14,225 +20,71 @@ impl SstReader {
     /// returned `(user_key, value)` pairs: zone maps are a coarse-grained
     /// filter and don't guarantee every entry in a candidate block matches.
     ///
-    /// For SSTs without a zone map (legacy v1-v3 files, or v4 files written
-    /// with no extractor), falls back to the standard `scan_prefix` path.
+    /// For SSTs without a zone map (legacy v1-v4 files), falls back to the
+    /// standard `scan_prefix` path.
     pub fn scan_prefix_filtered(
         &self,
         prefix: &[u8],
         version: u64,
         predicate: &crate::zone::FieldPredicate,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
-        // v6 walks block-by-block (the absolute-offset cursor below has no
-        // compressed-file analogue). The block-aware path additionally skips
-        // decompressing any zone-pruned block.
-        if self.compressed() {
-            return self.scan_prefix_filtered_v6(prefix, version, predicate);
-        }
-
+    ) -> Result<Vec<Row>> {
         let Some(zone_map) = &self.zone_map else {
             return self.scan_prefix(prefix, version);
         };
 
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
-        let start = self.prefix_start_offset(prefix);
+        let mut results: Vec<Row> = Vec::new();
+        // The last key emitted, unless a block was skipped since.
+        let mut last_user_key: Option<Bytes> = None;
+        let start = self.seek_block(prefix, 0);
 
-        // We walk the same entry stream as `scan_prefix`, but track the
-        // current sparse-index block so we can consult the zone map. The
-        // zone check fires ONCE per block (when first entering it), not per
-        // entry — checking per entry was a real ~10 ms-per-query regression
-        // on the 100 K filter bench because the HashMap lookup ran 25 K
-        // times instead of 6 K times per SST.
-        let mut block_idx = self.block_idx_for_offset(start);
-        let mut pos = start;
-        let data_end = self.data_end;
-        let mut current_block_passed = usize::MAX;
-
-        while pos < data_end {
-            // First-touch zone check for this block. Cached so subsequent
-            // entries in the same block skip the HashMap lookup.
-            if block_idx != current_block_passed {
-                if !zone_map.block_could_match(
-                    block_idx,
-                    predicate.field_id,
-                    predicate.op,
-                    predicate.target,
-                ) {
-                    // Jump to the start of the next block (or end-of-data).
-                    pos = self.block_end_offset(block_idx);
-                    block_idx += 1;
-                    last_user_key = None;
-                    continue;
-                }
-                current_block_passed = block_idx;
-            }
-
-            // Decode entry. If we cross a block boundary mid-scan, advance
-            // block_idx so the next iteration sees up-to-date zone bounds.
-            let key_len =
-                u32::from_be_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
-            let value_len_raw =
-                u32::from_be_bytes(self.data[pos + 4..pos + 8].try_into().unwrap());
-            let key_start = pos + 8;
-            let key_end = key_start + key_len;
-            let is_tomb = value_len_raw == TOMBSTONE_MARKER;
-            let val_len = if is_tomb { 0 } else { value_len_raw as usize };
-            let val_end = key_end + val_len;
-            if key_len < 8 {
-                pos = val_end;
-                continue;
-            }
-
-            let user_key = &self.data[key_start..key_end - 8];
-            if user_key < prefix {
-                pos = val_end;
-                while block_idx + 1 < self.index.len()
-                    && pos >= self.index.offset(block_idx + 1) as usize
-                {
-                    block_idx += 1;
-                }
-                continue;
-            }
-            if !user_key.starts_with(prefix) {
-                break;
-            }
-
-            let ver_bytes: [u8; 8] = self.data[key_end - 8..key_end].try_into().unwrap();
-            let entry_version = !u64::from_be_bytes(ver_bytes);
-            if entry_version > version {
-                pos = val_end;
-                while block_idx + 1 < self.index.len()
-                    && pos >= self.index.offset(block_idx + 1) as usize
-                {
-                    block_idx += 1;
-                }
-                continue;
-            }
-
-            let same_key = last_user_key
-                .as_ref()
-                .is_some_and(|prev| prev.as_slice() == user_key);
-            if !same_key {
-                last_user_key = Some(user_key.to_vec());
-                let value = if is_tomb {
-                    None
-                } else {
-                    Some(self.data.slice(key_start + key_len..val_end))
-                };
-                results.push((self.data.slice(key_start..key_end - 8), value));
-            }
-            pos = val_end;
-            while block_idx + 1 < self.index.len()
-                && pos >= self.index.offset(block_idx + 1) as usize
-            {
-                block_idx += 1;
-            }
-        }
-
-        results
-    }
-
-    /// v6 (per-block-compressed) implementation of `scan_prefix_filtered`. Walks
-    /// whole sparse-index blocks: the zone check is per-block, so a pruned block
-    /// is skipped WITHOUT decompressing it. Semantics match the v5 path exactly
-    /// — including resetting the cross-block dedup key when a block is skipped —
-    /// so a v5 SST and a v6 SST of the same data return identical results.
-    fn scan_prefix_filtered_v6(
-        &self,
-        prefix: &[u8],
-        version: u64,
-        predicate: &crate::zone::FieldPredicate,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
-        let Some(zone_map) = &self.zone_map else {
-            return self.scan_prefix(prefix, version);
-        };
-
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
-        let start_block = self.block_idx_for_offset(self.prefix_start_offset(prefix));
-
-        let mut bi = start_block;
-        'blocks: while bi < self.index.len() {
-            // Per-block zone check. A pruned block is skipped without a
-            // decompress; matching v5, the dedup key resets across a skip.
-            if !zone_map.block_could_match(
-                bi,
+        'blocks: for index in start..self.index.len() {
+            // The zone check is per block, not per entry, and a ruled-out block
+            // is skipped without reading (or decompressing) it.
+            let ruled_out = !zone_map.block_could_match(
+                index,
                 predicate.field_id,
                 predicate.op,
                 predicate.target,
-            ) {
-                bi += 1;
+            );
+            if ruled_out {
                 last_user_key = None;
+                // Except the first: only its index key says that the rows
+                // sought don't start in the block before it, so check that key.
+                if index == start {
+                    self.walk_block(index)?.next()?;
+                }
                 continue;
             }
 
-            let blk = match self.block(bi) {
-                Ok(b) => b,
-                Err(_) => break, // corrupt block: stop cleanly (scans can't error)
-            };
-            let mut pos = 0usize;
-            while pos + 8 <= blk.len() {
-                let key_len = u32::from_be_bytes(blk[pos..pos + 4].try_into().unwrap()) as usize;
-                let value_len_raw =
-                    u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
-                let key_start = pos + 8;
-                let key_end = key_start + key_len;
-                if key_end > blk.len() {
-                    break;
-                }
-                let is_tomb = value_len_raw == TOMBSTONE_MARKER;
-                let val_len = if is_tomb { 0 } else { value_len_raw as usize };
-                let val_end = key_end + val_len;
-                if val_end > blk.len() {
-                    break;
-                }
-                if key_len < 8 {
-                    pos = val_end;
-                    continue;
-                }
-
-                let user_key = &blk[key_start..key_end - 8];
+            let mut block = self.walk_block(index)?;
+            while let Some(entry) = block.next()? {
+                let user_key = block.user_key(&entry);
                 if user_key < prefix {
-                    pos = val_end;
                     continue;
                 }
                 if !user_key.starts_with(prefix) {
-                    break 'blocks; // past the prefix range — done entirely
+                    block.check_rest()?;
+                    break 'blocks;
                 }
-
-                let ver_bytes: [u8; 8] = blk[key_end - 8..key_end].try_into().unwrap();
-                let entry_version = !u64::from_be_bytes(ver_bytes);
-                if entry_version > version {
-                    pos = val_end;
+                if block.version(&entry) > version || last_user_key.as_deref() == Some(user_key) {
                     continue;
                 }
-
-                let same_key = last_user_key
-                    .as_ref()
-                    .is_some_and(|prev| prev.as_slice() == user_key);
-                if !same_key {
-                    last_user_key = Some(user_key.to_vec());
-                    let value = if is_tomb {
-                        None
-                    } else {
-                        Some(blk.slice(key_end..val_end))
-                    };
-                    results.push((blk.slice(key_start..key_end - 8), value));
-                }
-                pos = val_end;
+                let user_key = block.user_key_bytes(&entry);
+                last_user_key = Some(user_key.clone());
+                results.push((user_key, block.value(&entry)));
             }
-            bi += 1;
         }
 
-        results
+        Ok(results)
     }
 
     /// Scan for entries whose user key starts with `prefix`, returning the latest
     /// visible version per user key at the given snapshot version.
     ///
-    /// Uses the sparse index to jump directly to the relevant byte range
-    /// instead of scanning from the start of the file.
-    pub fn scan_prefix(&self, prefix: &[u8], version: u64) -> Vec<(Bytes, Option<Bytes>)> {
+    /// Uses the sparse index to jump directly to the relevant block instead of
+    /// scanning from the start of the file. Like every scan here, a damaged
+    /// block it meets is `Err(SstCorrupted)`, never a result with rows missing.
+    pub fn scan_prefix(&self, prefix: &[u8], version: u64) -> Result<Vec<Row>> {
         self.scan_prefix_impl(prefix, version, usize::MAX)
     }
 
@@ -247,35 +99,28 @@ impl SstReader {
         start_user_key: &[u8],
         version: u64,
         max_distinct: usize,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
+    ) -> Result<Vec<Row>> {
         if max_distinct == 0 || !start_user_key.starts_with(prefix) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let mut results = Vec::new();
         let mut last_user_key: Option<Vec<u8>> = None;
 
-        // The sparse-index binary search uses the lowest-version-tagged
-        // internal-key form of the seek point — same trick as
-        // `prefix_start_offset`.
-        let start_offset = self.user_key_start_offset(start_user_key);
-
-        for (key, value) in self.iter_from(start_offset) {
-            if key.len() < 8 {
-                continue;
-            }
+        let mut entries = self.entry_cursor_from(self.seek_block(start_user_key, 0));
+        while let Some(entry) = entries.next() {
+            let (key, value) = entry?;
             let user_key = &key[..key.len() - 8];
 
             if user_key < start_user_key {
                 continue;
             }
             if !user_key.starts_with(prefix) {
+                entries.check_rest_of_block()?;
                 break;
             }
 
-            let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
-            let entry_version = !u64::from_be_bytes(ver_bytes);
-            if entry_version > version {
+            if version_of(&key) > version {
                 continue;
             }
 
@@ -297,29 +142,7 @@ impl SstReader {
             }
         }
 
-        results
-    }
-
-    /// Binary-search the sparse index for the byte offset of the block that
-    /// could contain `start_user_key`. Sibling of `prefix_start_offset` for
-    /// the case where the caller has a full user key (not just a prefix).
-    fn user_key_start_offset(&self, start_user_key: &[u8]) -> usize {
-        let header_size = SST_MAGIC.len() + 4;
-        if self.index.is_empty() {
-            return header_size;
-        }
-        let mut search_key = Vec::with_capacity(start_user_key.len() + 8);
-        search_key.extend_from_slice(start_user_key);
-        search_key.extend_from_slice(&[0u8; 8]);
-        let block_idx = match self
-            .index
-            .binary_search_from(0, &search_key)
-        {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        };
-        self.index.offset(block_idx) as usize
+        Ok(results)
     }
 
     /// Bounded variant: stop after collecting `max_distinct` user keys. Used
@@ -331,7 +154,7 @@ impl SstReader {
         prefix: &[u8],
         version: u64,
         max_distinct: usize,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
+    ) -> Result<Vec<Row>> {
         self.scan_prefix_impl(prefix, version, max_distinct)
     }
 
@@ -340,18 +163,15 @@ impl SstReader {
         prefix: &[u8],
         version: u64,
         max_distinct: usize,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
+    ) -> Result<Vec<Row>> {
         if max_distinct == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut results: Vec<(Bytes, Option<Bytes>)> = Vec::new();
+        let mut results: Vec<Row> = Vec::new();
 
-        let start = self.prefix_start_offset(prefix);
-
-        for (key, value) in self.iter_from(start) {
-            if key.len() < 8 {
-                continue;
-            }
+        let mut entries = self.entry_cursor_from(self.seek_block(prefix, 0));
+        while let Some(entry) = entries.next() {
+            let (key, value) = entry?;
             let user_key = &key[..key.len() - 8];
 
             // Skip entries before the prefix range.
@@ -361,13 +181,11 @@ impl SstReader {
 
             // Stop past the prefix range.
             if !user_key.starts_with(prefix) {
+                entries.check_rest_of_block()?;
                 break;
             }
 
-            let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
-            let entry_version = !u64::from_be_bytes(ver_bytes);
-
-            if entry_version > version {
+            if version_of(&key) > version {
                 continue;
             }
 
@@ -390,33 +208,27 @@ impl SstReader {
             }
         }
 
-        results
+        Ok(results)
     }
 
-    /// Find the byte offset where scanning should start for entries whose
-    /// user key begins with `prefix`. Uses the sparse index for an O(log N)
-    /// jump instead of scanning from the start of the file.
-    pub(in crate::sst) fn prefix_start_offset(&self, prefix: &[u8]) -> usize {
-        let header_size = SST_MAGIC.len() + 4;
-        if self.index.is_empty() {
-            return header_size;
-        }
-
-        // The smallest InternalKey whose user key starts with `prefix` has
-        // the version inverted to all zeros (version = u64::MAX).
-        let mut search_key = Vec::with_capacity(prefix.len() + 8);
-        search_key.extend_from_slice(prefix);
+    /// The block, at or after `from`, where a walk for user keys that are, or
+    /// start with, `user_key` begins: the last one whose first key is at or
+    /// below all of them (`from` itself if none is).
+    pub(super) fn seek_block(&self, user_key: &[u8], from: usize) -> usize {
+        // The smallest internal key of those has the inverted version zero
+        // (version = u64::MAX).
+        let mut search_key = Vec::with_capacity(user_key.len() + 8);
+        search_key.extend_from_slice(user_key);
         search_key.extend_from_slice(&[0u8; 8]);
-
-        let block_idx = match self
-            .index
-            .binary_search_from(0, &search_key)
-        {
+        from + match self.index.binary_search_from(from, &search_key) {
             Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        };
+            Err(i) => i.saturating_sub(1),
+        }
+    }
 
-        self.index.offset(block_idx) as usize
+    /// File offset of the block a scan of `prefix` starts in.
+    #[cfg(test)]
+    pub(in crate::sst) fn prefix_start_offset(&self, prefix: &[u8]) -> usize {
+        self.index.offset(self.seek_block(prefix, 0)) as usize
     }
 }

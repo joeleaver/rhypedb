@@ -248,6 +248,11 @@ impl ZoneMap {
         if data.len() < end {
             return Err(truncated());
         }
+        // A zone map whose size or counts are damaged would take some bounds
+        // for others, and so rule out blocks that match.
+        if data.len() > end || field_id_to_idx.len() != num_fields {
+            return Err(Error::SstCorrupted("zone map size does not match its counts".into()));
+        }
         Ok(Self {
             field_id_to_idx,
             num_fields,
