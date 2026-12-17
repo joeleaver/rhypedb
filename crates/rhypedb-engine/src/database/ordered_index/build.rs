@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use super::OrderedIndex;
@@ -54,11 +55,11 @@ impl DatabaseCore {
     pub(crate) fn reconcile_ordered_indexes(&self) -> EngineResult<ReconcileReport> {
         let mut report = ReconcileReport::default();
         let snapshot = self.storage.read_snapshot();
-        self.refuse_indexes_over_migrating_fields(snapshot)?;
+        self.refuse_indexes_over_migrating_fields(&snapshot)?;
         let mut states: HashMap<(u64, u64), u8> = HashMap::new();
         for (key, value) in self
             .storage
-            .scan_prefix_at(snapshot, &KeyBuilder::ordered_index_state_prefix())?
+            .scan_prefix_at(&snapshot, &KeyBuilder::ordered_index_state_prefix())?
         {
             if let (Some(ids), Some(&state)) =
                 (KeyBuilder::ordered_index_state_ids(&key), value.first())
@@ -66,6 +67,9 @@ impl DatabaseCore {
                 states.insert(ids, state);
             }
         }
+        // The sweeps and builds below commit many batches, and read at
+        // snapshots of their own.
+        drop(snapshot);
 
         let mut declared: HashSet<(u64, u64)> = HashSet::new();
         for (type_name, list) in &self.ordered_indexes {
@@ -119,7 +123,7 @@ impl DatabaseCore {
     /// unaffected: their components don't change. A dry-run plan rewrites
     /// nothing, but it is refused too: the refusal lasts only until it
     /// settles, and one rule for every unsettled plan is simpler to trust.
-    fn refuse_indexes_over_migrating_fields(&self, snapshot: u64) -> EngineResult<()> {
+    fn refuse_indexes_over_migrating_fields(&self, snapshot: &ReadSnapshot) -> EngineResult<()> {
         if self.ordered_indexes.is_empty() {
             return Ok(());
         }
@@ -145,7 +149,7 @@ impl DatabaseCore {
         let mut swept = 0;
         loop {
             let snapshot = self.storage.read_snapshot();
-            let chunk = self.storage.scan_chunk_raw(snapshot, &prefix, &start, BATCH)?;
+            let chunk = self.storage.scan_chunk_raw(&snapshot, &prefix, &start, BATCH)?;
             let keys: Vec<Bytes> = chunk.live.into_iter().map(|(k, _)| k).collect();
             swept += keys.len();
             self.commit_ordered_rows(&[], &keys)?;
@@ -171,7 +175,7 @@ impl DatabaseCore {
         let snapshot = self.storage.read_snapshot();
         let mut puts: Vec<(Bytes, Bytes)> = Vec::with_capacity(BATCH);
         let mut written = 0;
-        self.for_each_raw_object(type_name, snapshot, |object_id, data| {
+        self.for_each_raw_object(type_name, &snapshot, |object_id, data| {
             let fields = deserialize_fields(data);
             for index in pending {
                 puts.push((index.key(type_id, &fields, object_id), Bytes::new()));

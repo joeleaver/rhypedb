@@ -30,7 +30,7 @@ pub(super) fn run_build(
             return Ok(false);
         };
         let snapshot = db.storage.read_snapshot();
-        let marker = read_marker(&db.storage, snapshot, type_id, field.field_id)?;
+        let marker = read_marker(&db.storage, &snapshot, type_id, field.field_id)?;
         // A marker that already reads Built (raced by a reload that finished
         // the job) is done.
         if marker.as_ref().is_some_and(|m| m.state == BuildState::Built) {
@@ -41,7 +41,7 @@ pub(super) fn run_build(
         let stale = marker.as_ref().is_some_and(|m| m.stale_generations);
         let total = db
             .storage
-            .count_prefix_at(snapshot, &KeyBuilder::object_prefix(type_id))?;
+            .count_prefix_at(&snapshot, &KeyBuilder::object_prefix(type_id))?;
         (cursor, stale, total)
     };
     field.progress.set_total(total);

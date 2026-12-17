@@ -31,7 +31,7 @@ fn check(body: impl Fn(&LsmTree, &mut Transaction), want: &[(&str, &str)]) {
             for key in ["a", "k1", "k15", "k2", "k3", "z"] {
                 let value = want.iter().find(|(k, _)| *k == key);
                 let value = value.map(|(_, v)| Bytes::copy_from_slice(v.as_bytes()));
-                let got = tree.get_at(tree.read_snapshot(), key.as_bytes()).unwrap();
+                let got = tree.get_at(&tree.read_snapshot(), key.as_bytes()).unwrap();
                 assert_eq!(got, value, "{key} {stage}");
             }
         });
@@ -191,7 +191,7 @@ fn the_range_is_half_open_and_an_empty_or_inverted_one_does_nothing() {
     );
     let dir = tempfile::tempdir().unwrap();
     let tree = seeded(dir.path());
-    let version = tree.read_snapshot();
+    let version = tree.read_snapshot().version();
     let mut txn = tree.begin_txn();
     tree.delete_range(&mut txn, b"k1", b"k1").unwrap();
     tree.delete_range(&mut txn, b"k3", b"k1").unwrap();

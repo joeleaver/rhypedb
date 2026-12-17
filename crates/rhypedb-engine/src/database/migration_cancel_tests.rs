@@ -55,7 +55,7 @@ fn pause_migration_stops_before_completion_then_resumes() {
         .filter(|&&id| {
             let blob = db
                 .storage
-                .get_at(snap, &rhypedb_storage::key::KeyBuilder::object(tid, id))
+                .get_at(&snap, &rhypedb_storage::key::KeyBuilder::object(tid, id))
                 .unwrap()
                 .unwrap();
             crate::object::deserialize_fields(&blob).contains_key("score__shadow")
@@ -145,7 +145,7 @@ fn card5_cancel_rolls_back_strips_shadows_and_disarms() {
     for (id, i) in ids.iter().zip(0i64..) {
         let blob = db
             .storage
-            .get_at(snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
+            .get_at(&snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
             .unwrap()
             .unwrap();
         let fields = crate::object::deserialize_fields(&blob);
@@ -229,7 +229,7 @@ fn card5_cancel_rollback_resumes_after_reopen() {
     for (id, i) in ids.iter().zip(0i64..) {
         let blob = db2
             .storage
-            .get_at(snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
+            .get_at(&snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
             .unwrap()
             .unwrap();
         let fields = crate::object::deserialize_fields(&blob);
@@ -321,7 +321,7 @@ fn card5_cancel_then_backfill_error_still_rolls_back() {
     for (id, i) in ids.iter().zip(0i64..) {
         let blob = db
             .storage
-            .get_at(snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
+            .get_at(&snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
             .unwrap()
             .unwrap();
         let fields = crate::object::deserialize_fields(&blob);

@@ -14,7 +14,7 @@ pub(crate) struct MergedRanges {
 }
 
 impl MergedRanges {
-    /// `horizon`: the oldest snapshot any reader may hold. `drop_through`: a
+    /// `horizon`: no read, now or later, is at an older version. `drop_through`: a
     /// tombstone at or below this version (and the horizon) hides nothing
     /// outside the merge; 0 when the run has older sources.
     pub(crate) fn plan(

@@ -21,8 +21,8 @@ fn second_conflicts(
     match tree.commit(&mut b) {
         Ok(_) => false,
         Err(Error::WriteConflict) => {
-            assert_eq!(tree.read_snapshot(), before);
-            assert_eq!(tree.get_at(before, b"~elsewhere").unwrap(), None);
+            assert_eq!(tree.read_snapshot().version(), before.version());
+            assert_eq!(tree.get_at(&before, b"~elsewhere").unwrap(), None);
             true
         }
         Err(e) => panic!("{e}"),
@@ -154,7 +154,7 @@ fn concurrent_range_deletes_and_writes_serialize() {
         let mut done = Vec::new();
         for _ in 0..600 {
             let mut txn = tree.begin_txn();
-            let snapshot = txn.snapshot();
+            let snapshot = txn.snapshot_version();
             let range = rng.random_bool(0.2).then(|| {
                 let from = rng.random_range(0..200);
                 (from, from + rng.random_range(1..20))
@@ -211,7 +211,7 @@ fn concurrent_range_deletes_and_writes_serialize() {
         .into_iter()
         .map(|(id, v)| (key(id).into(), Bytes::copy_from_slice(&v.to_be_bytes())))
         .collect();
-    let all = |tree: &LsmTree| tree.scan_prefix_at(tree.read_snapshot(), b"k:").unwrap();
+    let all = |tree: &LsmTree| tree.scan_prefix_at(&tree.read_snapshot(), b"k:").unwrap();
     tree.wait_for_compaction();
     assert_eq!(all(&tree), want);
     tree.compact().unwrap();

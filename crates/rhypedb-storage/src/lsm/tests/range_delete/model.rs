@@ -131,7 +131,7 @@ impl OpenTxn {
         }
         let checked: Vec<&Key> =
             writes.iter().filter(|(_, w)| w.1).map(|(k, _)| k).chain(&self.guards).collect();
-        commits.iter().filter(|c| c.version > self.txn.snapshot()).any(|c| {
+        commits.iter().filter(|c| c.version > self.txn.snapshot_version()).any(|c| {
             checked.iter().any(|k| c.written.contains(*k) || c.ranges.iter().any(|r| holds(r, k)))
                 || ranges.iter().any(|r| {
                     c.written.iter().any(|k| holds(r, k))
@@ -210,8 +210,14 @@ fn under(live: &BTreeMap<Key, Bytes>, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
 }
 
 /// Compare every read path at `at` with the model.
-fn check_reads(tree: &LsmTree, model: &Model, at: u64, rng: &mut StdRng, ctx: &str) {
-    let live = model.live_at(at);
+fn check_reads(
+    tree: &LsmTree,
+    model: &Model,
+    at: &ReadSnapshot,
+    rng: &mut StdRng,
+    ctx: &str,
+) {
+    let live = model.live_at(at.version());
     let absent = random_key(rng);
     for key in model.history.keys().chain([&absent]) {
         assert_eq!(tree.get_at(at, key).unwrap().as_ref(), live.get(key), "get_at {key:?} {ctx}");
@@ -237,7 +243,7 @@ fn check_reads(tree: &LsmTree, model: &Model, at: u64, rng: &mut StdRng, ctx: &s
         let predicate = FieldPredicate { field_id: FIELD, op: CompareOp::Ge, target };
         let got = tree.scan_prefix_filtered_at(at, prefix, &predicate).unwrap();
         for (k, v) in &got {
-            let kept = model.not_range_deleted(at, &k.to_vec(), v);
+            let kept = model.not_range_deleted(at.version(), &k.to_vec(), v);
             assert!(kept, "filtered scan shows {k:?}, range-deleted, {ctx}");
         }
         let passes = |v: &Bytes| u64::from_be_bytes(v[..8].try_into().unwrap()) >= target;
@@ -276,7 +282,7 @@ fn check_reads(tree: &LsmTree, model: &Model, at: u64, rng: &mut StdRng, ctx: &s
 
 fn check_object_ids(tree: &LsmTree, model: &Model, ctx: &str) {
     let mut want: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for key in model.live_at(tree.read_snapshot()).keys() {
+    for key in model.live_at(tree.read_snapshot().version()).keys() {
         if let Some((ty, id)) = crate::idsum::object_key_ids(key) {
             want.entry(ty).or_default().push(id);
         }
@@ -291,7 +297,7 @@ fn check_object_ids(tree: &LsmTree, model: &Model, ctx: &str) {
 }
 
 fn check_own_reads(tree: &LsmTree, model: &Model, open: &OpenTxn, ctx: &str) {
-    let view = open.view(model.live_at(open.txn.snapshot()));
+    let view = open.view(model.live_at(open.txn.snapshot_version()));
     let written = open.ops.iter().filter_map(|op| match op {
         Op::Write { key, .. } => Some(key),
         _ => None,
@@ -338,6 +344,8 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
     let mut tree = open_tree();
     let mut model = Model::default();
     let mut open: Vec<OpenTxn> = Vec::new();
+    // Reads in progress: they keep their rows, but fail no commit.
+    let mut held: Vec<ReadSnapshot> = Vec::new();
     let mut outcomes = Outcomes { range_commits: 0, conflicts: 0 };
     let mut writes = 0u64;
 
@@ -415,10 +423,11 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
             96 => {
                 if let Some(dir) = dir {
                     open.clear();
+                    held.clear();
                     drop(tree);
                     tree = open_tree();
                     assert_eq!(
-                        tree.read_snapshot(),
+                        tree.read_snapshot().version(),
                         model.commits.last().map_or(0, |c| c.version),
                         "{ctx}"
                     );
@@ -426,14 +435,21 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
                     std::fs::create_dir(&copy).unwrap();
                     tree.snapshot_to(&copy).unwrap();
                     let copied = LsmTree::open(config(&copy)).unwrap();
-                    check_reads(&copied, &model, copied.read_snapshot(), &mut rng, &ctx);
+                    check_reads(&copied, &model, &copied.read_snapshot(), &mut rng, &ctx);
                 }
             }
             _ => {
-                for at in open.iter().map(|t| t.txn.snapshot()).chain([tree.read_snapshot()]) {
+                let now = tree.read_snapshot();
+                let old = open.iter().map(|t| t.txn.snapshot().as_ref()).chain(&held);
+                for at in old.chain([&now]) {
                     check_reads(&tree, &model, at, &mut rng, &ctx);
                 }
                 check_object_ids(&tree, &model, &ctx);
+                match rng.random_range(0..4) {
+                    0 if held.len() < 2 => held.push(now),
+                    1 if !held.is_empty() => drop(held.remove(0)),
+                    _ => {}
+                }
             }
         }
     }

@@ -83,11 +83,11 @@ fn an_interrupted_build_is_swept_and_redone() {
         let snapshot = db.storage.read_snapshot();
         let entries = db
             .storage
-            .scan_prefix_at(snapshot, &KeyBuilder::ordered_index_prefix(type_id, index_id))
+            .scan_prefix_at(&snapshot, &KeyBuilder::ordered_index_prefix(type_id, index_id))
             .unwrap();
         let mut state = db
             .storage
-            .get_at(snapshot, &KeyBuilder::ordered_index_state(type_id, index_id))
+            .get_at(&snapshot, &KeyBuilder::ordered_index_state(type_id, index_id))
             .unwrap()
             .unwrap()
             .to_vec();
@@ -109,7 +109,7 @@ fn an_interrupted_build_is_swept_and_redone() {
     assert_eq!(index_entry_count(&db), 300);
     let state = db
         .storage
-        .get_at(db.storage.read_snapshot(), &KeyBuilder::ordered_index_state(type_id, index_id))
+        .get_at(&db.storage.read_snapshot(), &KeyBuilder::ordered_index_state(type_id, index_id))
         .unwrap()
         .unwrap();
     assert_eq!(state[0], 2);

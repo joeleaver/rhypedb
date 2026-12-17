@@ -19,8 +19,8 @@ use merge_job::MergeJob;
 
 impl LsmCore {
     /// Compact ALL SST files into a single new SST (a "major" compaction),
-    /// dropping versions no active transaction can see and tombstones that no
-    /// longer shadow anything.
+    /// dropping versions that no transaction or read in progress can see, and
+    /// tombstones that no longer shadow anything.
     ///
     /// Synchronous: blocks until the merge is done. Acquires
     /// `compaction_mutex` so it serializes against the background worker
@@ -349,12 +349,12 @@ impl<'a> KWayMerge<'a> {
 ///
 /// Per user key, entries arrive newest version first (the version is stored
 /// bit-complemented). Keep every version down to AND INCLUDING the "floor" —
-/// the newest version `<= min_snapshot`, the value the OLDEST active reader
+/// the newest version `<= gc_horizon`, the value the OLDEST active reader
 /// still sees; every version strictly older than the floor is invisible to all
-/// readers and is dropped. (Keeping only "latest + versions >= min_snapshot"
-/// would wrongly drop a floor STRICTLY BELOW min_snapshot, stranding a
-/// long-lived reader.) With no active reader, min_snapshot is u64::MAX and
-/// this collapses to "keep only the latest".
+/// readers and is dropped. (Keeping only "latest + versions >= gc_horizon"
+/// would wrongly drop a floor STRICTLY BELOW gc_horizon, stranding a
+/// long-lived reader.) With no active reader, `gc_horizon` is the visible
+/// version and this collapses to "keep only the latest".
 ///
 /// When the merge is bottommost (no older SST outside it), a floor that is a
 /// TOMBSTONE shadows nothing any reader can see, so it is dropped too.
@@ -367,7 +367,7 @@ impl<'a> KWayMerge<'a> {
 /// previous key, which would re-emit K's older versions as if new (and
 /// resurrect a deleted value once its tombstone is dropped).
 pub(super) struct VersionGc {
-    min_snapshot: u64,
+    gc_horizon: u64,
     bottommost: bool,
     open: Vec<OpenKey>,
     spare: Vec<Vec<u8>>,
@@ -379,9 +379,9 @@ struct OpenKey {
 }
 
 impl VersionGc {
-    pub(super) fn new(min_snapshot: u64, bottommost: bool) -> Self {
+    pub(super) fn new(gc_horizon: u64, bottommost: bool) -> Self {
         Self {
-            min_snapshot,
+            gc_horizon,
             bottommost,
             open: Vec::new(),
             spare: Vec::new(),
@@ -428,7 +428,7 @@ impl VersionGc {
         if key.floor_kept {
             return false;
         }
-        if version <= self.min_snapshot {
+        if version <= self.gc_horizon {
             key.floor_kept = true;
             if is_tombstone && self.bottommost {
                 return false;

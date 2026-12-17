@@ -164,7 +164,7 @@ fn peer_ids_match_the_edge_index_whatever_the_link_order() {
     for m in [m1, m2, m4] {
         let v = db
             .storage
-            .get_at(db.storage.read_snapshot(), &KeyBuilder::reverse_edge(l, rel, m))
+            .get_at(&db.storage.read_snapshot(), &KeyBuilder::reverse_edge(l, rel, m))
             .unwrap()
             .unwrap();
         assert!(crate::object::find_u64_field_in_raw(&v, "thread").is_some());
@@ -232,7 +232,7 @@ fn an_untrusted_store_answers_from_the_edge_index() {
         let rel = db.rel_ids["Message.labels"];
         let old = db
             .storage
-            .get_at(db.storage.read_snapshot(), &KeyBuilder::reverse_edge(l, rel, m))
+            .get_at(&db.storage.read_snapshot(), &KeyBuilder::reverse_edge(l, rel, m))
             .unwrap()
             .unwrap();
         db.link("Message", m, "thread", t2, None).unwrap();

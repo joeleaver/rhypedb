@@ -22,7 +22,7 @@ fn put(tree: &LsmTree, txn: &mut Transaction, k: &[u8], v: &[u8]) {
 
 /// Every live key under `prefix` with its value, as text.
 fn rows(tree: &LsmTree, prefix: &[u8]) -> Vec<(String, String)> {
-    text(tree.scan_prefix_at(tree.read_snapshot(), prefix).unwrap())
+    text(tree.scan_prefix_at(&tree.read_snapshot(), prefix).unwrap())
 }
 
 fn text(rows: Vec<(Bytes, Bytes)>) -> Vec<(String, String)> {

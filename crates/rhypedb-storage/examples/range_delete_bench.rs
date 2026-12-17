@@ -67,24 +67,24 @@ fn fill() -> (tempfile::TempDir, std::sync::Arc<LsmTree>) {
 fn measure(tree: &LsmTree, label: &str) {
     let at = tree.read_snapshot();
     let get = time(50_000, |i| {
-        black_box(tree.get_at(at, &key(group(i), i % ROWS)).unwrap());
+        black_box(tree.get_at(&at, &key(group(i), i % ROWS)).unwrap());
     });
     let absent = time(50_000, |i| {
-        black_box(tree.get_at(at, &key(group(i), ROWS + i)).unwrap());
+        black_box(tree.get_at(&at, &key(group(i), ROWS + i)).unwrap());
     });
     let many = time(1_000, |i| {
         let keys: Vec<_> = (0..100).map(|j| key(group(i * 100 + j), j)).collect();
         let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-        black_box(tree.multi_get_at(at, &keys).unwrap());
+        black_box(tree.multi_get_at(&at, &keys).unwrap());
     });
     let group_scan = time(2_000, |i| {
-        black_box(tree.scan_prefix_at(at, &key(group(i), 0)[..10]).unwrap());
+        black_box(tree.scan_prefix_at(&at, &key(group(i), 0)[..10]).unwrap());
     });
     let chunk = time(2_000, |i| {
-        black_box(tree.scan_chunk_raw(at, b"r:", &key(group(i), 0), 100).unwrap());
+        black_box(tree.scan_chunk_raw(&at, b"r:", &key(group(i), 0), 100).unwrap());
     });
     let full = time(1, |_| {
-        black_box(tree.scan_prefix_at(at, b"r:").unwrap());
+        black_box(tree.scan_prefix_at(&at, b"r:").unwrap());
     });
     println!(
         "{label:>16} {get:>9.0} {absent:>9.0} {:>11.1} {:>11.1} {:>11.1} {:>10.1}",
@@ -130,7 +130,7 @@ fn main() {
         let commit = start.elapsed();
         let at = tree.read_snapshot();
         let scan = time(200, |_| {
-            black_box(tree.scan_chunk_raw(at, b"r:", &key(groups, 0), 100).unwrap());
+            black_box(tree.scan_chunk_raw(&at, b"r:", &key(groups, 0), 100).unwrap());
         });
         println!("{:>16} {:>14} {:>16}", groups * ROWS, format!("{commit:.0?}"), format!("{:.0}us", scan / 1e3));
     }

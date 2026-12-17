@@ -87,7 +87,7 @@ fn entries(db: &Database, field: &str) -> (usize, usize, usize) {
     let snap = db.storage().read_snapshot();
     let rows = db
         .storage()
-        .scan_prefix_at(snap, &KeyBuilder::field_index_prefix(type_id, field_id))
+        .scan_prefix_at(&snap, &KeyBuilder::field_index_prefix(type_id, field_id))
         .unwrap();
     let covered = rows.iter().filter(|(_, v)| !v.is_empty()).count();
     (rows.len(), covered, rows.iter().map(|(_, v)| v.len()).sum())

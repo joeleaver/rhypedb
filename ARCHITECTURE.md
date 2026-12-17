@@ -187,7 +187,7 @@ On Firecracker VM snapshot, the vectorization queue is persisted in the WAL. On 
 
 ### Version Cleanup
 
-Old versions accumulate in the LSM. During compaction, versions older than the oldest active transaction's snapshot are discarded.
+Old versions accumulate in the LSM. Compaction keeps, for each key, the newest version that the oldest snapshot in use can see and everything newer, and discards the rest. A snapshot in use is an active transaction's or a read's: every read outside a transaction goes through a `ReadSnapshot`, which is registered while it exists (see `rhypedb-storage/src/snapshot.rs`). A read's snapshot holds back this cleanup only. It never makes a writer conflict.
 
 ## Query Language
 

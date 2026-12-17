@@ -11,6 +11,7 @@
 
 use bytes::Bytes;
 use rhypedb_schema::{FieldType, ScalarType};
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::zone::CompareOp;
 
@@ -79,7 +80,7 @@ impl IndexRangeCounter {
     /// entries plus any tombstones walked past. Afterwards either the range
     /// is exhausted, or exactly `budget` more entries were counted and at
     /// least one more remains.
-    pub fn advance(&mut self, db: &DatabaseCore, snapshot: u64, budget: usize) -> EngineResult<()> {
+    pub fn advance(&mut self, db: &DatabaseCore, snapshot: &ReadSnapshot, budget: usize) -> EngineResult<()> {
         if self.exhausted || budget == 0 {
             return Ok(());
         }

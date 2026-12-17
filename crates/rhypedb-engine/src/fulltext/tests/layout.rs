@@ -32,9 +32,9 @@ fn layout_rows(db: &Database, field: &str, layout: FulltextLayout) -> (usize, us
     let field_id = db.field_ids()[&format!("Note.{field}")];
     let snap = db.storage().read_snapshot();
     let [p, d] = layout.all_generations_prefixes(type_id, field_id);
-    let postings = db.storage().scan_prefix_at(snap, &p).unwrap();
+    let postings = db.storage().scan_prefix_at(&snap, &p).unwrap();
     let key_bytes = postings.iter().map(|(k, _)| k.len()).sum();
-    let docs = db.storage().scan_prefix_at(snap, &d).unwrap().len();
+    let docs = db.storage().scan_prefix_at(&snap, &d).unwrap().len();
     (postings.len(), docs, key_bytes)
 }
 
@@ -45,7 +45,7 @@ fn assert_markers_are_pre_98_bytes(db: &Database) {
     let snap = db.storage().read_snapshot();
     for (key, stored) in db
         .storage()
-        .scan_prefix_at(snap, &KeyBuilder::catalog_fulltext_marker_prefix())
+        .scan_prefix_at(&snap, &KeyBuilder::catalog_fulltext_marker_prefix())
         .unwrap()
     {
         let m = BuildMarker::decode(&stored).unwrap();

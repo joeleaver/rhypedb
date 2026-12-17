@@ -99,3 +99,15 @@ fn the_key_log_is_off_until_needed_and_trimmed_with_the_transactions() {
     }
     assert!(log_size(&tm).unwrap().0 <= 3);
 }
+
+/// A read in progress needs no conflict check, so it keeps no keys either.
+#[test]
+fn a_read_hold_does_not_keep_the_key_log() {
+    let tm = manager(MAX_KEY_LOG_BYTES);
+    tm.start_key_log();
+    let _held = tm.read_snapshot();
+    for i in 0..100 {
+        put(&tm, format!("k{i:04}"));
+    }
+    assert!(log_size(&tm).unwrap().0 <= 2);
+}

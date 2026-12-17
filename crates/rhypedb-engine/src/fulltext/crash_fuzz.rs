@@ -82,7 +82,7 @@ fn derived_expectation(db: &Database) -> (usize, usize, u64) {
     let mut cursor = 0;
     let (mut postings, mut docs, mut tokens) = (0usize, 0usize, 0u64);
     loop {
-        let chunk = db.scan_chunk("Note", snap, cursor, 256).unwrap();
+        let chunk = db.scan_chunk("Note", &snap, cursor, 256).unwrap();
         for obj in &chunk.objects {
             if let Some(Value::String(t)) = obj.fields.get("title") {
                 let doc = tokenize_for_index(ff, t);
@@ -102,7 +102,7 @@ fn derived_expectation(db: &Database) -> (usize, usize, u64) {
                     // The stored posting is the CURRENT value's posting (a
                     // stale one from an older value would carry other positions).
                     let key = ff.keys.posting(&crate::fulltext::encode_term(term), obj.id);
-                    let raw = db.storage().get_at(snap, &key).unwrap().expect("posting row present");
+                    let raw = db.storage().get_at(&snap, &key).unwrap().expect("posting row present");
                     let p = crate::fulltext::posting::decode_posting(&raw).unwrap();
                     assert_eq!(&p.positions, positions, "object {} term {term:?}", obj.id);
                     assert_eq!(p.doc_len, doc.doc_len);
@@ -123,7 +123,7 @@ fn raw_rows(db: &Database) -> (usize, usize) {
     let type_id = db.type_ids()["Note"];
     let field_id = db.field_ids()["Note.title"];
     let snap = db.storage().read_snapshot();
-    let count = |prefix: &bytes::Bytes| db.storage().scan_prefix_at(snap, prefix).unwrap().len();
+    let count = |prefix: &bytes::Bytes| db.storage().scan_prefix_at(&snap, prefix).unwrap().len();
     FulltextLayout::ALL.into_iter().fold((0, 0), |(f, l), layout| {
         let [postings, docs] = layout.all_generations_prefixes(type_id, field_id);
         (f + count(&postings), l + count(&docs))
@@ -315,7 +315,7 @@ fn run_build_crash_case(site: Site, after_hits: u64) {
         let mut out = HashSet::new();
         let mut cursor = 0;
         loop {
-            let chunk = db.scan_chunk("Note", snap, cursor, 500).unwrap();
+            let chunk = db.scan_chunk("Note", &snap, cursor, 500).unwrap();
             for o in &chunk.objects {
                 if matches!(o.fields.get("title"), Some(Value::String(_))) {
                     out.insert(o.id);
@@ -388,7 +388,7 @@ fn run_migration_crash_case(site: Site, after_hits: u64, lands_in_sweep: bool) {
         let type_id = db.type_ids()["Note"];
         let [fixed, _] = FulltextLayout::Fixed.all_generations_prefixes(type_id, ff.field_id);
         let snap = db.storage().read_snapshot();
-        assert!(!db.storage().scan_prefix_at(snap, &fixed).unwrap().is_empty());
+        assert!(!db.storage().scan_prefix_at(&snap, &fixed).unwrap().is_empty());
     }
     db.update("Note", 5, fields(Some("live edit during resume"), 5)).unwrap();
     db.run_fulltext_tasks_inline();

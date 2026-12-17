@@ -75,54 +75,54 @@ fn seeded_tree(in_memory: bool) -> (Option<tempfile::TempDir>, Arc<LsmTree>) {
     (dir, tree)
 }
 
-/// A read path under test: how many of the seeded rows it sees at `version`.
-type Reader = fn(&LsmTree, u64) -> usize;
+/// A read path under test: how many of the seeded rows it sees at a snapshot.
+type Reader = fn(&LsmTree, &ReadSnapshot) -> usize;
 
 fn readers() -> Vec<(&'static str, Reader)> {
     vec![
-        ("get_at", |t, v| {
+        ("get_at", |t, s| {
             (0..IN_SST + IN_ACTIVE)
                 .filter(|id| {
-                    t.get_at(v, &KeyBuilder::object(TYPE_ID, *id))
+                    t.get_at(s, &KeyBuilder::object(TYPE_ID, *id))
                         .unwrap()
                         .is_some()
                 })
                 .count()
         }),
-        ("multi_get_at", |t, v| {
+        ("multi_get_at", |t, s| {
             let keys: Vec<Bytes> = (0..IN_SST + IN_ACTIVE)
                 .map(|id| KeyBuilder::object(TYPE_ID, id))
                 .collect();
             let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_ref()).collect();
-            t.multi_get_at(v, &refs)
+            t.multi_get_at(s, &refs)
                 .unwrap()
                 .iter()
                 .filter(|r| r.is_some())
                 .count()
         }),
-        ("scan_prefix_at", |t, v| {
-            t.scan_prefix_at(v, &object_prefix()).unwrap().len()
+        ("scan_prefix_at", |t, s| {
+            t.scan_prefix_at(s, &object_prefix()).unwrap().len()
         }),
-        ("multi_scan_prefix_at", |t, v| {
-            t.multi_scan_prefix_at(v, &[&object_prefix()]).unwrap()[0].len()
+        ("multi_scan_prefix_at", |t, s| {
+            t.multi_scan_prefix_at(s, &[&object_prefix()]).unwrap()[0].len()
         }),
-        ("scan_prefix_filtered_at", |t, v| {
+        ("scan_prefix_filtered_at", |t, s| {
             // `Ne` never lets a zone map skip a block: a pure visibility check.
             let pred = FieldPredicate {
                 field_id: 0,
                 op: CompareOp::Ne,
                 target: 0,
             };
-            t.scan_prefix_filtered_at(v, &object_prefix(), &pred)
+            t.scan_prefix_filtered_at(s, &object_prefix(), &pred)
                 .unwrap()
                 .len()
         }),
-        ("count_prefix_at", |t, v| {
-            t.count_prefix_at(v, &object_prefix()).unwrap() as usize
+        ("count_prefix_at", |t, s| {
+            t.count_prefix_at(s, &object_prefix()).unwrap() as usize
         }),
-        ("scan_chunk_raw", |t, v| {
+        ("scan_chunk_raw", |t, s| {
             let p = object_prefix();
-            t.scan_chunk_raw(v, &p, &p, 1000).unwrap().live.len()
+            t.scan_chunk_raw(s, &p, &p, 1000).unwrap().live.len()
         }),
         ("live_object_ids", |t, _| {
             // Reads at the current snapshot; nothing commits during these tests.
@@ -171,8 +171,8 @@ fn a_flush_paused_after_rotation_hides_no_acknowledged_row() {
                 .recv_timeout(WAIT)
                 .expect("flush never reached its pause point");
 
-            let version = tree.read_snapshot();
-            let seen = read(&tree, version);
+            let snapshot = tree.read_snapshot();
+            let seen = read(&tree, &snapshot);
 
             resume.send(()).unwrap();
             flusher.join().unwrap().unwrap();
@@ -183,7 +183,7 @@ fn a_flush_paused_after_rotation_hides_no_acknowledged_row() {
                 ));
             }
             assert_eq!(
-                read(&tree, version),
+                read(&tree, &snapshot),
                 TOTAL,
                 "{name} (in_memory={in_memory}) after flush"
             );
@@ -205,11 +205,11 @@ fn a_flush_inside_a_reads_window_hides_no_acknowledged_row() {
     for in_memory in [false, true] {
         for (name, read) in readers() {
             let (_dir, tree) = seeded_tree(in_memory);
-            let version = tree.read_snapshot();
+            let snapshot = tree.read_snapshot();
             let (reached, resume) = pause_once(&tree, PausePoint::ReadAfterView);
             let reader = {
                 let tree = Arc::clone(&tree);
-                std::thread::spawn(move || read(&tree, version))
+                std::thread::spawn(move || read(&tree, &snapshot))
             };
             reached
                 .recv_timeout(WAIT)

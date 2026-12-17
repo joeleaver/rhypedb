@@ -173,6 +173,11 @@ impl CommitState {
         self.key_log.get_or_insert_with(|| KeyLog::starting_after(visible));
     }
 
+    #[cfg(test)]
+    pub(super) fn logged_commits(&self) -> usize {
+        self.committed_log.len()
+    }
+
     /// The key log's commits and bytes, if it has started.
     #[cfg(test)]
     pub(super) fn key_log_size(&self) -> Option<(usize, usize)> {
@@ -182,7 +187,7 @@ impl CommitState {
     /// Fail with `WriteConflict` if a transaction committed after `claims'
     /// snapshot conflicts with it, or may have.
     pub(super) fn check(&self, claims: &Claims<'_>) -> Result<()> {
-        let snapshot = claims.txn.snapshot;
+        let snapshot = claims.txn.version;
         // The log no longer holds every commit since our snapshot: one we
         // conflict with may have been trimmed for capacity. Refuse rather than
         // risk a silent lost update.
@@ -215,8 +220,8 @@ impl CommitState {
     }
 
     /// Log the commit of `claims` at `commit_version`, then trim the logs:
-    /// entries older than `min_active`, the oldest snapshot held, are no longer
-    /// needed; those beyond the capacity go even so.
+    /// entries older than `min_active`, the oldest snapshot a TRANSACTION holds,
+    /// are no longer needed; those beyond the capacity go even so.
     pub(super) fn record(
         &mut self,
         commit_version: u64,

@@ -388,7 +388,7 @@ fn deleted_object_mid_batch_clears_pending_state_and_keeps_neighbours_aligned() 
     // `get_state` reads a MISSING row as Pending, so check the row itself.
     let field_id = v.field_ids["Doc.embedding"];
     let row = storage
-        .get_at(storage.read_snapshot(), &KeyBuilder::vector_state(1, 2, field_id))
+        .get_at(&storage.read_snapshot(), &KeyBuilder::vector_state(1, 2, field_id))
         .unwrap();
     assert!(row.is_none(), "the deleted object's Pending state must be cleared in-batch");
     // Neighbour alignment: object 3 holds the vector for "doc 3" (axis 2),

@@ -189,8 +189,13 @@ impl DatabaseCore {
             let prefix = KeyBuilder::object_prefix(type_id);
             let mut start = prefix.clone();
             loop {
-                let snapshot = self.storage.read_snapshot();
-                let chunk = self.storage.scan_chunk_raw(snapshot, &prefix, &start, COVER_REFRESH_BATCH)?;
+                // A snapshot per chunk: the rewrite below re-reads each object.
+                let chunk = self.storage.scan_chunk_raw(
+                    &self.storage.read_snapshot(),
+                    &prefix,
+                    &start,
+                    COVER_REFRESH_BATCH,
+                )?;
                 let ids: Vec<u64> = chunk
                     .live
                     .iter()

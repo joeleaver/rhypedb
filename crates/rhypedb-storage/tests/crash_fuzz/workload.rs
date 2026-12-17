@@ -136,7 +136,7 @@ pub(crate) fn commit_random_txn(db: &LsmTree, rng: &mut Rng, shadow: &mut [Optio
 
 pub(crate) fn read_keyspace(db: &LsmTree) -> Vec<Option<Bytes>> {
     let snap = db.read_snapshot();
-    (0..KEYSPACE).map(|i| db.get_at(snap, &key(i)).unwrap()).collect()
+    (0..KEYSPACE).map(|i| db.get_at(&snap, &key(i)).unwrap()).collect()
 }
 
 pub(crate) fn is_flush_site(s: Site) -> bool {

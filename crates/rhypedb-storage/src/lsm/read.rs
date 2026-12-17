@@ -6,6 +6,7 @@ use bytes::Bytes;
 use crate::Result;
 use crate::mvcc::Transaction;
 use crate::range_delete::ReadAt;
+use crate::snapshot::ReadSnapshot;
 
 use super::LsmCore;
 use super::merge::{Run, merge_layers_newest_wins};
@@ -46,7 +47,8 @@ impl LsmCore {
     pub fn live_object_ids(
         &self,
     ) -> Result<std::collections::BTreeMap<u64, roaring::RoaringTreemap>> {
-        let version = self.read_snapshot();
+        let snapshot = self.read_snapshot();
+        let version = snapshot.version();
         let mut merge = crate::idsum::LiveIdMerge::default();
         let view = self.read_view();
         let cover = view.read_cover(version);
@@ -61,14 +63,21 @@ impl LsmCore {
         Ok(merge.finish())
     }
 
-    /// Take a snapshot for a read-only operation. Returns the latest committed
-    /// version as a `u64`. Pair with [`get_at`](Self::get_at) / [`scan_prefix_at`](Self::scan_prefix_at) for the
-    /// read-only fast path that skips MVCC active-set registration.
+    /// Take a snapshot of the latest committed state for a read-only
+    /// operation, to pass to [`get_at`](Self::get_at),
+    /// [`scan_prefix_at`](Self::scan_prefix_at) and the other `*_at` reads.
+    /// Reads at one snapshot agree with each other.
     ///
-    /// Use this for reads only. A transaction is still required for writes
-    /// because conflict detection depends on the active set.
-    pub fn read_snapshot(&self) -> u64 {
-        self.txn_manager.current_version()
+    /// The snapshot is registered while it exists, so compaction keeps every
+    /// version it can see, however long the reads take. Drop it once they are
+    /// done (see [`ReadSnapshot`]). Cheap: it takes no lock, and never makes a
+    /// writer wait or conflict.
+    ///
+    /// Use this for reads only. A write that depends on what it read needs a
+    /// transaction, whose commit detects conflicting writes.
+    #[inline]
+    pub fn read_snapshot(&self) -> ReadSnapshot {
+        self.txn_manager.read_snapshot()
     }
 
     /// Read a user key at the transaction's snapshot version, through the
@@ -84,9 +93,9 @@ impl LsmCore {
         self.get_at(txn.snapshot(), user_key)
     }
 
-    /// Read a user key at the given snapshot version, without requiring a
-    /// `Transaction`. Used by the read-only fast path.
-    pub fn get_at(&self, version: u64, user_key: &[u8]) -> Result<Option<Bytes>> {
+    /// Read a user key at `snapshot`, without requiring a `Transaction`.
+    pub fn get_at(&self, snapshot: &ReadSnapshot, user_key: &[u8]) -> Result<Option<Bytes>> {
+        let version = snapshot.version();
         // The first source holding the key decides; a tombstone (`None`)
         // decides too, as an absent key. A source whose entry a range delete
         // hides holds nothing, and what older sources hold is hidden with it.
@@ -116,7 +125,7 @@ impl LsmCore {
         Ok(None)
     }
 
-    /// Batch point lookup at the given snapshot version.
+    /// Batch point lookup at `snapshot`.
     ///
     /// Sorts the input keys once, then walks each layer (active memtable →
     /// immutables newest-first → SSTs newest-first) with its batched primitive:
@@ -128,7 +137,8 @@ impl LsmCore {
     ///
     /// Returns a `Vec<Option<Bytes>>` in the same order as `user_keys`. `None`
     /// entries are misses (or tombstones — same observable result to callers).
-    pub fn multi_get_at(&self, version: u64, user_keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+    pub fn multi_get_at(&self, snapshot: &ReadSnapshot, user_keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let version = snapshot.version();
         let n = user_keys.len();
         let mut out: Vec<Option<Bytes>> = vec![None; n];
         if n == 0 {
@@ -215,7 +225,7 @@ impl LsmCore {
         // those still buffered came later.
         let mut layers = match deleted {
             Some(deleted) if deleted.contains_prefix(prefix) => Vec::new(),
-            _ => self.scan_prefix_layers(txn.snapshot(), prefix),
+            _ => self.scan_prefix_layers(txn.snapshot().version(), prefix),
         };
         if let Some(deleted) = deleted {
             for run in &mut layers {
@@ -242,9 +252,10 @@ impl LsmCore {
     /// acquisitions across the batch.
     pub fn multi_scan_prefix_at(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefixes: &[&[u8]],
     ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
+        let version = snapshot.version();
         let n = prefixes.len();
         if n == 0 {
             return Ok(Vec::new());
@@ -320,10 +331,11 @@ impl LsmCore {
     /// SST layer where most data lives at scale.
     pub fn scan_prefix_filtered_at(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         predicate: &crate::zone::FieldPredicate,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        let version = snapshot.version();
         let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
 
         let view = self.read_view();
@@ -346,10 +358,10 @@ impl LsmCore {
         Ok(merge_layers_newest_wins(layers))
     }
 
-    /// Scan for all keys with the given prefix, visible at the given snapshot
-    /// version, without requiring a `Transaction`. Used by the read-only fast path.
-    pub fn scan_prefix_at(&self, version: u64, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
-        Ok(merge_layers_newest_wins(self.scan_prefix_layers(version, prefix)))
+    /// Scan for all keys with the given prefix, visible at `snapshot`,
+    /// without requiring a `Transaction`.
+    pub fn scan_prefix_at(&self, snapshot: &ReadSnapshot, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(merge_layers_newest_wins(self.scan_prefix_layers(snapshot.version(), prefix)))
     }
 
     /// The runs a prefix scan at `version` merges: one sorted run per source,
@@ -370,14 +382,15 @@ impl LsmCore {
         layers
     }
 
-    /// Count live user keys under `prefix` at `version` — tombstone-correct across
+    /// Count live user keys under `prefix` at `snapshot` — tombstone-correct across
     /// SSTs + memtables, WITHOUT retaining value payloads: each source's values
     /// are reduced to a liveness marker as soon as that source is read, so an
     /// LZ4 SST's decompressed blocks are released before the next source (the
     /// query governor counts a type this way precisely to avoid materializing
     /// it). O(n) in the keys under the prefix; intended for the
     /// infrequently-polled metering counters, not a hot path.
-    pub fn count_prefix_at(&self, version: u64, prefix: &[u8]) -> Result<u64> {
+    pub fn count_prefix_at(&self, snapshot: &ReadSnapshot, prefix: &[u8]) -> Result<u64> {
+        let version = snapshot.version();
         let live = Bytes::new();
         let marker = |run: Run| -> Run {
             run.into_iter()

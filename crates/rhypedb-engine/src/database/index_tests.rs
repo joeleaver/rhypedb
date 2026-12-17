@@ -346,9 +346,11 @@ fn indexed_field_covering_value_refreshes_on_non_indexed_update() {
 /// commit/abort on its open/rebuild paths. That used to leak an MVCC snapshot
 /// hold pinned at the open-time version, so compaction kept every version of
 /// a hot object forever. After open + N flushed updates + compact, the old
-/// versions must be GC'd: a read at an early snapshot finds nothing.
+/// versions must be GC'd: the files hold about one version's worth of data.
+/// (A snapshot that IS held keeps them: that is what it is for.)
 #[test]
 fn open_then_hot_updates_compact_away_old_versions() {
+    const BODY: usize = 8 * 1024;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         parse_schema("type Doc { body: String  n: u32 }").unwrap(),
@@ -358,36 +360,56 @@ fn open_then_hot_updates_compact_away_old_versions() {
     let tm = db.storage().txn_manager();
     assert_eq!(tm.min_active_snapshot(), u64::MAX, "open leaked a snapshot hold");
 
+    // Text that does not compress, so the files' size counts the versions.
+    let mut x = 1u64;
+    let body: String = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        char::from(b' ' + ((x >> 33) % 94) as u8)
+    })
+    .take(BODY)
+    .collect();
     let mut f = FieldMap::new();
-    f.insert("body".into(), Value::String("x".repeat(512)));
+    f.insert("body".into(), Value::String(body));
     f.insert("n".into(), Value::U32(0));
     let id = db.create("Doc", f).unwrap().id;
     db.storage().flush().unwrap();
     let early = db.storage().read_snapshot();
-
-    for n in 1..=20u32 {
+    let update = |n: u32| {
         let mut u = FieldMap::new();
         u.insert("n".into(), Value::U32(n));
         db.update("Doc", id, u).unwrap();
         db.storage().flush().unwrap();
+    };
+    let sst_bytes = || -> u64 {
+        std::fs::read_dir(dir.path().join("sst"))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+
+    for n in 1..=20u32 {
+        update(n);
     }
     // An update whose target is missing returns Err via `?` mid-txn — the
     // error-path drop must release too.
     assert!(db.update("Doc", id + 999, FieldMap::new()).is_err());
-    assert_eq!(tm.active_snapshot_stats(), (0, 0));
+    assert_eq!(tm.active_snapshot_stats(), (1, 1), "only `early` is held");
 
-    assert_eq!(
-        db.get_many_at(early, "Doc", &[id]).unwrap().len(),
-        1,
-        "pre-compaction the early version is still on disk"
-    );
+    db.storage().compact().unwrap();
+    let old = db.get_many_at(&early, "Doc", &[id]).unwrap();
+    assert_eq!(old[0].fields.get("n"), Some(&Value::U32(0)), "held, so kept");
+    assert!(sst_bytes() > 15 * BODY as u64);
+
+    drop(early);
+    update(21);
     db.storage().compact().unwrap();
     assert!(
-        db.get_many_at(early, "Doc", &[id]).unwrap().is_empty(),
-        "the early version must be garbage-collected"
+        sst_bytes() < 3 * BODY as u64,
+        "the old versions must be garbage-collected, but the files hold {} bytes",
+        sst_bytes()
     );
     let latest = db.get("Doc", id).unwrap();
-    assert_eq!(latest.fields.get("n"), Some(&Value::U32(20)));
+    assert_eq!(latest.fields.get("n"), Some(&Value::U32(21)));
 }
 
 #[test]

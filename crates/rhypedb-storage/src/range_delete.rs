@@ -190,8 +190,9 @@
 //! leave an SST holding a delete beside a WAL that kept only an older put of the
 //! same key, which replays into a newer source.
 //!
-//! **Compaction** of a run of SSTs, with `m` the oldest snapshot any reader may
-//! hold, read ONCE, after the inputs are captured, and used for every decision:
+//! **Compaction** of a run of SSTs, with `m` the GC horizon (no read, in
+//! progress or to come, is at an older version), taken ONCE, after the inputs
+//! are captured, and used for every decision:
 //! - an entry is dropped when a tombstone AMONG THE INPUTS at version `r <= m`
 //!   hides it: every reader, now and later, sees `r`;
 //! - tombstones above `m` are kept as they are. Of those at or below `m`, only

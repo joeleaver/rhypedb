@@ -133,10 +133,10 @@ fn a_range_tombstone_alone_is_flushed_and_kept() {
     // Its version counts, or the next commit would take it again.
     drop(tree);
     let tree = open(dir.path());
-    assert_eq!(tree.read_snapshot(), version);
+    assert_eq!(tree.read_snapshot().version(), version);
     assert!(rows(&tree, b"").is_empty());
     put_kv(&tree, b"k", b"new");
-    assert_eq!(tree.read_snapshot(), version + 1);
+    assert_eq!(tree.read_snapshot().version(), version + 1);
     assert_eq!(rows(&tree, b""), pairs(&[("k", "new")]));
 }
 
@@ -150,7 +150,7 @@ fn the_version_of_a_dropped_tombstone_is_never_issued_again() {
     tree.compact().unwrap();
     assert_eq!((sst_entries(&tree), sst_tombstones(&tree)), (0, 0));
     drop(tree);
-    assert_eq!(open(dir.path()).read_snapshot(), version);
+    assert_eq!(open(dir.path()).read_snapshot().version(), version);
 }
 
 #[test]

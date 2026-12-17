@@ -16,7 +16,7 @@ pub(super) struct MergeJob {
     inputs: Vec<Arc<SstReader>>,
     /// No SST is older than the inputs.
     bottommost: bool,
-    /// The oldest snapshot a reader may hold (`u64::MAX` without readers).
+    /// The GC horizon: no read, now or later, is at an older version.
     horizon: u64,
     /// `None` when no input is a range-delete file.
     ranges: Option<InputRanges>,
@@ -60,9 +60,13 @@ impl LsmCore {
         let bottommost = run.start == 0;
         let newer = run.end;
         let inputs = ssts[run].to_vec();
-        // Read once, after the inputs are captured: every decision of the merge
-        // must use the same one.
-        let horizon = self.txn_manager.min_active_snapshot();
+        // The GC horizon is read AFTER the inputs are captured, once, and decides
+        // every drop of the merge, of entries and of range tombstones. No input
+        // can then hold a version newer than the visible one the horizon starts
+        // from (a flush excludes commits, so an SST holds only published
+        // versions), and whatever snapshot is taken from here on is at least the
+        // horizon: no read, in progress or to come, needs what this merge drops.
+        let horizon = self.txn_manager.gc_horizon();
 
         let ranges = if inputs.iter().any(|s| s.needs_range_deletes()) {
             let drop_through = if bottommost { lowest_version_outside(&levels, newer) } else { 0 };
