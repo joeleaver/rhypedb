@@ -27,6 +27,15 @@
 //!
 //! # In a transaction
 //!
+//! What callers may rely on (jkbase's mail store does), in every mix of puts,
+//! deletes and overlapping range deletes, and after a flush, a compaction and a
+//! reopen:
+//! 1. writes the transaction buffered in the range BEFORE the range delete are
+//!    deleted too, whether or not `end_statement` ran in between;
+//! 2. writes it makes in the range AFTER the range delete survive the commit;
+//! 3. after `end_statement`, its own reads see the range as missing, and a later
+//!    write in the range shows after the next `end_statement`.
+//!
 //! `record_delete_range` removes the buffered writes the range holds and adds
 //! the range to the transaction's set of ranges. All its ranges commit at one
 //! version, so the set is kept as a union of disjoint ranges ([`RangeUnion`]).
@@ -160,7 +169,8 @@
 //! **Flush.** A memtable holding only range tombstones is not empty: it rotates,
 //! and becomes an SST with no entries. Tombstones count toward the flush size.
 //!
-//! **Compaction** of a run of SSTs, with `m` the oldest active snapshot:
+//! **Compaction** of a run of SSTs, with `m` the oldest snapshot any reader may
+//! hold, read ONCE, after the inputs are captured, and used for every decision:
 //! - an entry is dropped when a tombstone AMONG THE INPUTS at version `r <= m`
 //!   hides it: every reader, now and later, sees `r`;
 //! - tombstones above `m` are kept as they are. Of those at or below `m`, only
