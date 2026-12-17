@@ -250,11 +250,11 @@ fn compaction_gcs_old_versions_after_txns_are_merely_dropped() {
     );
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, b"hot").unwrap().as_deref(),
+        tree.get_at(&snap, b"hot").unwrap().as_deref(),
         Some(format!("v{}", UPDATES - 1).as_bytes())
     );
     // The dropped read-write txn's buffered write was never applied.
-    assert_eq!(tree.get_at(snap, b"never").unwrap(), None);
+    assert_eq!(tree.get_at(&snap, b"never").unwrap(), None);
 }
 
 /// Counterpart: a txn that is genuinely LIVE still pins its versions
@@ -418,14 +418,14 @@ fn tiered_compaction_leaves_a_big_old_sst_alone() {
     let snap = tree.read_snapshot();
     for f in 0..4u32 {
         assert_eq!(
-            tree.get_at(snap, format!("small{f}").as_bytes())
+            tree.get_at(&snap, format!("small{f}").as_bytes())
                 .unwrap()
                 .as_deref(),
             Some(&b"v"[..])
         );
     }
     assert_eq!(
-        tree.get_at(snap, b"big00042").unwrap().as_deref(),
+        tree.get_at(&snap, b"big00042").unwrap().as_deref(),
         Some(big_val.as_slice())
     );
 }
@@ -457,7 +457,7 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
     assert_eq!(tree.sst_count(), 2, "small SSTs merged above the big one");
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, b"victim").unwrap(),
+        tree.get_at(&snap, b"victim").unwrap(),
         None,
         "tombstone kept"
     );
@@ -473,7 +473,7 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
 
     // A full (bottommost) compaction removes both the value and the tombstone.
     tree.compact().unwrap();
-    assert_eq!(tree.get_at(tree.read_snapshot(), b"victim").unwrap(), None);
+    assert_eq!(tree.get_at(&tree.read_snapshot(), b"victim").unwrap(), None);
     let mut victim_entries = 0;
     tree.levels().ssts[0]
         .try_for_each_entry(|k, _| {
@@ -487,7 +487,7 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
     let reopened = LsmTree::open(test_config(dir.path())).unwrap();
     assert_eq!(
         reopened
-            .get_at(reopened.read_snapshot(), b"victim")
+            .get_at(&reopened.read_snapshot(), b"victim")
             .unwrap(),
         None
     );
@@ -518,12 +518,12 @@ fn compaction_gc_groups_versions_split_by_an_interleaved_key() {
     tree.compact().unwrap();
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, b"K").unwrap(),
+        tree.get_at(&snap, b"K").unwrap(),
         None,
         "deleted K resurrected"
     );
     assert_eq!(
-        tree.get_at(snap, &between).unwrap().as_deref(),
+        tree.get_at(&snap, &between).unwrap().as_deref(),
         Some(&b"neighbor"[..])
     );
     let mut k_entries = 0;
@@ -605,7 +605,7 @@ fn compaction_matches_a_model_under_random_workload() {
         let snap = tree.read_snapshot();
         for k in &keys {
             assert_eq!(
-                tree.get_at(snap, k).unwrap().as_deref(),
+                tree.get_at(&snap, k).unwrap().as_deref(),
                 model.get(k).map(|v| v.as_slice()),
                 "{compression:?} key {k:?}"
             );
@@ -614,7 +614,7 @@ fn compaction_matches_a_model_under_random_workload() {
         let snap = tree.read_snapshot();
         for k in &keys {
             assert_eq!(
-                tree.get_at(snap, k).unwrap().as_deref(),
+                tree.get_at(&snap, k).unwrap().as_deref(),
                 model.get(k).map(|v| v.as_slice()),
                 "{compression:?} after full compaction, key {k:?}"
             );

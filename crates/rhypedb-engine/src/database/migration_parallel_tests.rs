@@ -69,7 +69,7 @@ fn parallel_partition_backfill_covers_range_idempotently() {
     let mut shadows = 0usize;
     for id in 1..u {
         let key = rhypedb_storage::key::KeyBuilder::object(tid, id);
-        let blob = db.storage.get_at(snap, &key).unwrap().expect("object missing");
+        let blob = db.storage.get_at(&snap, &key).unwrap().expect("object missing");
         let fields = crate::object::deserialize_fields(&blob);
         match (
             fields.get("score"),
@@ -212,8 +212,8 @@ fn parallel_degree_1_backfill_matches_single_worker_byte_for_byte() {
     let snap_b = db_b.storage.read_snapshot();
     for &id in &ids_a {
         let key = rhypedb_storage::key::KeyBuilder::object(created_a.type_id, id);
-        let blob_a = db_a.storage.get_at(snap_a, &key).unwrap().unwrap();
-        let blob_b = db_b.storage.get_at(snap_b, &key).unwrap().unwrap();
+        let blob_a = db_a.storage.get_at(&snap_a, &key).unwrap().unwrap();
+        let blob_b = db_b.storage.get_at(&snap_b, &key).unwrap().unwrap();
         let fields_a = crate::object::deserialize_fields(&blob_a);
         let fields_b = crate::object::deserialize_fields(&blob_b);
         assert_eq!(
@@ -283,7 +283,7 @@ fn parallel_cutover_refusal_resets_cursors_and_completes() {
     {
         let key = rhypedb_storage::key::KeyBuilder::object(tid, victim);
         let snap = db.storage.read_snapshot();
-        let blob = db.storage.get_at(snap, &key).unwrap().unwrap();
+        let blob = db.storage.get_at(&snap, &key).unwrap().unwrap();
         let mut fields = crate::object::deserialize_fields(&blob);
         fields.remove("score__shadow");
         fields.remove("score__shadow_cv");

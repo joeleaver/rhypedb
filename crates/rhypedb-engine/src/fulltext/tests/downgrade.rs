@@ -118,7 +118,7 @@ fn rows_in(db: &Database, layout: FulltextLayout) -> Vec<(bytes::Bytes, bytes::B
     for field in ["title", "body"] {
         let field_id = db.field_ids()[&format!("Note.{field}")];
         for prefix in layout.all_generations_prefixes(type_id, field_id) {
-            rows.extend(db.storage().scan_prefix_at(snap, &prefix).unwrap());
+            rows.extend(db.storage().scan_prefix_at(&snap, &prefix).unwrap());
         }
     }
     rows
@@ -138,7 +138,7 @@ fn as_pre_98_release(dir: &TempDir, during: impl FnOnce(&Database)) {
         let mut txn = db.storage().begin_txn();
         for (key, value) in db
             .storage()
-            .scan_prefix_at(snap, &KeyBuilder::catalog_fulltext_marker_prefix())
+            .scan_prefix_at(&snap, &KeyBuilder::catalog_fulltext_marker_prefix())
             .unwrap()
         {
             let prior = pre_98::BuildMarker::decode(&value)

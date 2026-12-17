@@ -100,7 +100,7 @@ fn driver_of(db: &Database, q: &str) -> (Predicate, u64) {
         .iter()
         .filter_map(|c| conjunct_index_generator(db, "Run", c))
         .collect();
-    let driver = pick_driver(db, db.read_snapshot(), "Run", &generators)
+    let driver = pick_driver(db, &db.read_snapshot(), "Run", &generators)
         .unwrap()
         .expect("a driver");
     (driver.conjunct.clone(), driver.entries_read)

@@ -132,7 +132,7 @@ pub(super) fn named(name: &str) -> FieldMap {
 pub(super) fn count_index_entries(db: &DatabaseCore) -> usize {
     // Field-index prefix is just `i:` — works regardless of type/field.
     let snapshot = db.storage().read_snapshot();
-    let entries = db.storage().scan_prefix_at(snapshot, b"i:").unwrap();
+    let entries = db.storage().scan_prefix_at(&snapshot, b"i:").unwrap();
     entries.len()
 }
 

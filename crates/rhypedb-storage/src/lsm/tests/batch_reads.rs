@@ -18,7 +18,7 @@ fn multi_get_at_returns_input_order_with_unsorted_keys() {
     let snapshot = tree.read_snapshot();
     // Pass keys out of order; output must still match input positions.
     let inputs: Vec<&[u8]> = vec![b"k:3", b"k:1", b"k:2", b"k:missing"];
-    let results = tree.multi_get_at(snapshot, &inputs).unwrap();
+    let results = tree.multi_get_at(&snapshot, &inputs).unwrap();
     assert_eq!(
         results,
         vec![
@@ -49,7 +49,7 @@ fn multi_get_at_memtable_shadows_sst() {
 
     let snapshot = tree.read_snapshot();
     let inputs: Vec<&[u8]> = vec![b"k:1", b"k:2"];
-    let results = tree.multi_get_at(snapshot, &inputs).unwrap();
+    let results = tree.multi_get_at(&snapshot, &inputs).unwrap();
     assert_eq!(
         results,
         vec![Some(Bytes::from("new1")), Some(Bytes::from("old2"))]
@@ -75,7 +75,7 @@ fn multi_get_at_tombstone_in_newer_layer_shadows_put_in_sst() {
 
     let snapshot = tree.read_snapshot();
     let inputs: Vec<&[u8]> = vec![b"alive", b"dead"];
-    let results = tree.multi_get_at(snapshot, &inputs).unwrap();
+    let results = tree.multi_get_at(&snapshot, &inputs).unwrap();
     assert_eq!(results, vec![Some(Bytes::from("a")), None]);
 }
 
@@ -84,7 +84,7 @@ fn multi_get_at_empty_input() {
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     let snapshot = tree.read_snapshot();
-    let results = tree.multi_get_at(snapshot, &[]).unwrap();
+    let results = tree.multi_get_at(&snapshot, &[]).unwrap();
     assert!(results.is_empty());
 }
 
@@ -101,7 +101,7 @@ fn multi_get_at_duplicate_keys_in_input() {
 
     let snapshot = tree.read_snapshot();
     let inputs: Vec<&[u8]> = vec![b"k", b"missing", b"k"];
-    let results = tree.multi_get_at(snapshot, &inputs).unwrap();
+    let results = tree.multi_get_at(&snapshot, &inputs).unwrap();
     assert_eq!(
         results,
         vec![Some(Bytes::from("v")), None, Some(Bytes::from("v"))]
@@ -115,7 +115,7 @@ fn multi_scan_prefix_at_empty_input() {
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     let snapshot = tree.read_snapshot();
-    let results = tree.multi_scan_prefix_at(snapshot, &[]).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &[]).unwrap();
     assert!(results.is_empty());
 }
 
@@ -135,7 +135,7 @@ fn multi_scan_prefix_at_returns_input_order_with_unsorted_prefixes() {
     let snapshot = tree.read_snapshot();
     // Input order: c, a, b — sorted is a, b, c. Reordering must restore.
     let prefixes: Vec<&[u8]> = vec![b"c:", b"a:", b"b:"];
-    let results = tree.multi_scan_prefix_at(snapshot, &prefixes).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &prefixes).unwrap();
 
     assert_eq!(results.len(), 3);
     // results[0] corresponds to input "c:"
@@ -168,7 +168,7 @@ fn multi_scan_prefix_at_memtable_overwrites_sst() {
 
     let snapshot = tree.read_snapshot();
     let prefixes: Vec<&[u8]> = vec![b"p:"];
-    let results = tree.multi_scan_prefix_at(snapshot, &prefixes).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &prefixes).unwrap();
 
     assert_eq!(results[0].len(), 2);
     // BTreeMap output is user-key-sorted.
@@ -197,7 +197,7 @@ fn multi_scan_prefix_at_tombstone_in_newer_layer_drops_sst_entry() {
 
     let snapshot = tree.read_snapshot();
     let prefixes: Vec<&[u8]> = vec![b"p:"];
-    let results = tree.multi_scan_prefix_at(snapshot, &prefixes).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &prefixes).unwrap();
 
     assert_eq!(results[0].len(), 1);
     assert_eq!(results[0][0].0.as_ref(), b"p:2");
@@ -225,7 +225,7 @@ fn multi_scan_prefix_at_merges_across_multiple_ssts() {
 
     let snapshot = tree.read_snapshot();
     let prefixes: Vec<&[u8]> = vec![b"p:", b"q:", b"r:"];
-    let results = tree.multi_scan_prefix_at(snapshot, &prefixes).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &prefixes).unwrap();
 
     // p: spans both SSTs (p:1 in older, p:2 in newer).
     assert_eq!(results[0].len(), 2);
@@ -252,7 +252,7 @@ fn multi_scan_prefix_at_spans_layers_with_overlapping_entries() {
 
     let snapshot = tree.read_snapshot();
     let prefixes: Vec<&[u8]> = vec![b"p:"];
-    let results = tree.multi_scan_prefix_at(snapshot, &prefixes).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &prefixes).unwrap();
 
     assert_eq!(results[0].len(), 2);
     assert_eq!(results[0][0].0.as_ref(), b"p:1");
@@ -292,7 +292,7 @@ fn multi_get_at_correct_across_many_non_overlapping_ssts() {
     all.extend(absent_ids.iter().map(|i| format!("k:{i:08}")));
 
     let refs: Vec<&[u8]> = all.iter().map(|s| s.as_bytes()).collect();
-    let results = tree.multi_get_at(snapshot, &refs).unwrap();
+    let results = tree.multi_get_at(&snapshot, &refs).unwrap();
 
     for (i, id) in present_ids.iter().enumerate() {
         assert_eq!(
@@ -336,7 +336,7 @@ fn multi_scan_prefix_at_correct_across_many_non_overlapping_ssts() {
 
     // Scan three prefixes: one from block 1, one from block 3, one absent.
     let prefixes: Vec<&[u8]> = vec![b"p:01:", b"p:03:", b"p:99:"];
-    let results = tree.multi_scan_prefix_at(snapshot, &prefixes).unwrap();
+    let results = tree.multi_scan_prefix_at(&snapshot, &prefixes).unwrap();
 
     assert_eq!(results[0].len(), 5, "p:01: should yield 5 entries");
     assert_eq!(results[1].len(), 5, "p:03: should yield 5 entries");
@@ -365,7 +365,7 @@ fn multi_get_at_spans_multiple_ssts() {
 
     let snapshot = tree.read_snapshot();
     let inputs: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d"];
-    let results = tree.multi_get_at(snapshot, &inputs).unwrap();
+    let results = tree.multi_get_at(&snapshot, &inputs).unwrap();
     assert_eq!(
         results,
         vec![
@@ -411,8 +411,8 @@ fn put_batch_matches_individual_puts() {
     let snap_a = tree_a.read_snapshot();
     let snap_b = tree_b.read_snapshot();
     for (k, v) in &entries {
-        assert_eq!(tree_a.get_at(snap_a, k).unwrap(), Some(v.clone()));
-        assert_eq!(tree_b.get_at(snap_b, k).unwrap(), Some(v.clone()));
+        assert_eq!(tree_a.get_at(&snap_a, k).unwrap(), Some(v.clone()));
+        assert_eq!(tree_b.get_at(&snap_b, k).unwrap(), Some(v.clone()));
     }
 }
 
@@ -449,14 +449,14 @@ fn delete_batch_matches_individual_deletes() {
     let snap = tree.read_snapshot();
     for (k, _) in &entries[..20] {
         assert_eq!(
-            tree.get_at(snap, k).unwrap(),
+            tree.get_at(&snap, k).unwrap(),
             None,
             "should be tombstoned: {k:?}"
         );
     }
     for (k, v) in &entries[20..] {
         assert_eq!(
-            tree.get_at(snap, k).unwrap(),
+            tree.get_at(&snap, k).unwrap(),
             Some(v.clone()),
             "should remain live: {k:?}"
         );
@@ -483,7 +483,7 @@ fn batch_writes_survive_replay() {
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     let snap = tree.read_snapshot();
     for (k, v) in &entries {
-        assert_eq!(tree.get_at(snap, k).unwrap(), Some(v.clone()));
+        assert_eq!(tree.get_at(&snap, k).unwrap(), Some(v.clone()));
     }
 }
 

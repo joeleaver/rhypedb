@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use rhypedb_schema::FieldType;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
@@ -52,7 +53,7 @@ impl DatabaseCore {
                     })?;
 
             let prefix = KeyBuilder::reverse_edge_prefix(source_id, inv_rel_id);
-            return self.scan_prefix_at(snapshot, &prefix);
+            return self.scan_prefix_at(&snapshot, &prefix);
         }
 
         // Direct forward edge scan.
@@ -66,7 +67,7 @@ impl DatabaseCore {
             })?;
 
         let prefix = KeyBuilder::edge_prefix(source_id, rel_id);
-        self.scan_prefix_at(snapshot, &prefix)
+        self.scan_prefix_at(&snapshot, &prefix)
     }
 
     /// The ids [`get_links`](Self::get_links) would return, without decoding
@@ -110,7 +111,7 @@ impl DatabaseCore {
             KeyBuilder::edge_prefix(source_id, rel_id)
         };
         let snapshot = self.storage.read_snapshot();
-        let entries = self.storage.scan_prefix_at(snapshot, &prefix)?;
+        let entries = self.storage.scan_prefix_at(&snapshot, &prefix)?;
         Ok(entries
             .iter()
             .filter(|(k, _)| k.len() >= 8)
@@ -189,7 +190,7 @@ impl DatabaseCore {
         let prefix_refs: Vec<&[u8]> = prefix_bufs.iter().map(|p| p.as_ref()).collect();
 
         let snapshot = self.storage.read_snapshot();
-        let raw = self.storage.multi_scan_prefix_at(snapshot, &prefix_refs)?;
+        let raw = self.storage.multi_scan_prefix_at(&snapshot, &prefix_refs)?;
 
         // Return raw (id, value-bytes) pairs — no FieldMap construction. The
         // executor either hands the bytes to the fusion path's
@@ -319,7 +320,7 @@ impl DatabaseCore {
     /// scan. `None` where a source has no edge.
     pub(super) fn to_one_targets_at(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         rel_id: u64,
         source_ids: &[u64],
     ) -> EngineResult<Vec<Option<u64>>> {

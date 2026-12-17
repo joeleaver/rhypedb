@@ -2,6 +2,7 @@
 //! read snapshots, and the raw prefix scans the other read paths build on.
 
 use bytes::Bytes;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
@@ -33,7 +34,7 @@ impl DatabaseCore {
     /// object key prefix, so this is a real index scan — not a brute-force probe.
     pub fn scan_type(&self, type_name: &str) -> EngineResult<Vec<Object>> {
         let mut objects = Vec::new();
-        self.for_each_raw_object(type_name, self.storage.read_snapshot(), |id, data| {
+        self.for_each_raw_object(type_name, &self.storage.read_snapshot(), |id, data| {
             objects.push(self.decode_object(type_name, id, data));
             Ok::<_, EngineError>(true)
         })?;
@@ -51,7 +52,7 @@ impl DatabaseCore {
     pub fn for_each_raw_object<E: From<EngineError>>(
         &self,
         type_name: &str,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         mut f: impl FnMut(u64, &Bytes) -> Result<bool, E>,
     ) -> Result<(), E> {
         const CHUNK: usize = 1024;
@@ -97,7 +98,7 @@ impl DatabaseCore {
         let type_id = self.resolve_type_id(type_name)?;
         let prefix = KeyBuilder::object_prefix(type_id);
         let snapshot = self.storage.read_snapshot();
-        Ok(self.storage.count_prefix_at(snapshot, &prefix)?)
+        Ok(self.storage.count_prefix_at(&snapshot, &prefix)?)
     }
 
     /// Metering: total live objects across ALL types — a count-only keyspace scan
@@ -107,7 +108,7 @@ impl DatabaseCore {
     pub fn count_objects(&self) -> EngineResult<u64> {
         let snapshot = self.storage.read_snapshot();
         let prefix = KeyBuilder::all_objects_prefix();
-        Ok(self.storage.count_prefix_at(snapshot, &prefix)?)
+        Ok(self.storage.count_prefix_at(&snapshot, &prefix)?)
     }
 
     /// Metering: total live forward edges (relationship links) across all
@@ -116,7 +117,7 @@ impl DatabaseCore {
     pub fn count_edges(&self) -> EngineResult<u64> {
         let snapshot = self.storage.read_snapshot();
         let prefix = KeyBuilder::all_edges_prefix();
-        Ok(self.storage.count_prefix_at(snapshot, &prefix)?)
+        Ok(self.storage.count_prefix_at(&snapshot, &prefix)?)
     }
 
     /// Column-projected type scan: like [`scan_type`](Self::scan_type) but
@@ -129,7 +130,7 @@ impl DatabaseCore {
         fields: &[&str],
     ) -> EngineResult<Vec<Object>> {
         let mut objects = Vec::new();
-        self.for_each_raw_object(type_name, self.storage.read_snapshot(), |id, data| {
+        self.for_each_raw_object(type_name, &self.storage.read_snapshot(), |id, data| {
             objects.push(self.decode_object_projected(type_name, id, data, fields));
             Ok::<_, EngineError>(true)
         })?;
@@ -137,7 +138,7 @@ impl DatabaseCore {
     }
 
     /// One bounded, OOM-safe step of an ascending scan over every live object
-    /// of `type_name`, visible at the caller-pinned `snapshot`.
+    /// of `type_name`, visible at `snapshot`.
     ///
     /// Unlike [`scan_type`](Self::scan_type) — which materializes the whole
     /// type in memory — this walks the `o:<type_id>:` keyspace in chunks of at
@@ -152,12 +153,14 @@ impl DatabaseCore {
     /// a run of tombstoned object ids, returning few (or zero) live objects
     /// while more live objects remain past `next_cursor`.
     ///
-    /// Pin `snapshot` once via [`read_snapshot`](rhypedb_storage::lsm::LsmTree::read_snapshot)
-    /// across the whole walk so every chunk sees one MVCC point-in-time view.
+    /// Take one [`read_snapshot`](Self::read_snapshot) for the whole walk and every
+    /// chunk sees the same point in time. Compaction keeps what it sees for as
+    /// long as the walk lasts; a walk that need not be consistent across chunks
+    /// can take one per chunk instead.
     pub fn scan_chunk(
         &self,
         type_name: &str,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         cursor: u64,
         max_distinct: usize,
     ) -> EngineResult<ObjectChunk> {
@@ -170,7 +173,7 @@ impl DatabaseCore {
     pub fn scan_chunk_projected(
         &self,
         type_name: &str,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         cursor: u64,
         max_distinct: usize,
         fields: &[&str],
@@ -181,7 +184,7 @@ impl DatabaseCore {
     fn scan_chunk_inner(
         &self,
         type_name: &str,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         cursor: u64,
         max_distinct: usize,
         projection: Option<&[&str]>,
@@ -243,11 +246,14 @@ impl DatabaseCore {
         })
     }
 
-    /// A read snapshot handle (MVCC version) for the current committed state.
-    /// Pass it to the `*_at` read methods so a sequence of reads observes ONE
-    /// point-in-time view — e.g. the query planner pins one per filter and
-    /// threads it through every scan in a multi-index intersection / union.
-    pub fn read_snapshot(&self) -> u64 {
+    /// A snapshot of the current committed state. Pass it to the `*_at` read
+    /// methods so a sequence of reads observes ONE point-in-time view — e.g.
+    /// the query planner takes one per filter and threads it through every
+    /// scan in a multi-index intersection / union.
+    ///
+    /// It keeps every version it can see from being compacted away until it is
+    /// dropped, so drop it as soon as the reads that need it are done.
+    pub fn read_snapshot(&self) -> ReadSnapshot {
         self.storage.read_snapshot()
     }
 
@@ -287,7 +293,7 @@ impl DatabaseCore {
 
     /// Scan for keys with a given prefix at a snapshot version (used by the
     /// read-only fast path).
-    pub(super) fn scan_prefix_at(&self, snapshot: u64, prefix: &[u8]) -> EngineResult<Vec<(u64, FieldMap)>> {
+    pub(super) fn scan_prefix_at(&self, snapshot: &ReadSnapshot, prefix: &[u8]) -> EngineResult<Vec<(u64, FieldMap)>> {
         let entries = self.storage.scan_prefix_at(snapshot, prefix)?;
         Ok(Self::decode_edge_entries(entries))
     }

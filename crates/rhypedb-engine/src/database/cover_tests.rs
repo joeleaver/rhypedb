@@ -78,12 +78,12 @@ fn rewrite_covers_turns_legacy_covers_into_current_ones() {
     {
         let snap = old.storage().read_snapshot();
         let mut txn = old.storage().begin_txn();
-        for (key, value) in old.storage().scan_prefix_at(snap, b"r:").unwrap() {
+        for (key, value) in old.storage().scan_prefix_at(&snap, b"r:").unwrap() {
             if value.is_empty() {
                 continue;
             }
             let source = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
-            let blob = old.storage().get_at(snap, &KeyBuilder::object(msg_type, source)).unwrap();
+            let blob = old.storage().get_at(&snap, &KeyBuilder::object(msg_type, source)).unwrap();
             let mut f = deserialize_fields(&value);
             if let Some(blob) = blob {
                 f.extend(deserialize_fields(&blob)); // the source's own fields
@@ -91,15 +91,15 @@ fn rewrite_covers_turns_legacy_covers_into_current_ones() {
             f.insert("thread__cover_v".into(), Value::U64(0)); // a stale stamp
             old.storage().put(&mut txn, &key, serialize_fields(&f)).unwrap();
         }
-        for (key, _) in old.storage().scan_prefix_at(snap, b"i:").unwrap() {
+        for (key, _) in old.storage().scan_prefix_at(&snap, b"i:").unwrap() {
             let id = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
-            let blob = old.storage().get_at(snap, &KeyBuilder::object(msg_type, id)).unwrap().unwrap();
+            let blob = old.storage().get_at(&snap, &KeyBuilder::object(msg_type, id)).unwrap().unwrap();
             old.storage().put(&mut txn, &key, blob).unwrap(); // full copy at any size
         }
         old.storage().commit(&mut txn).unwrap();
     }
     let keyspace = |db: &Database, p: &[u8]| {
-        db.storage().scan_prefix_at(db.storage().read_snapshot(), p).unwrap()
+        db.storage().scan_prefix_at(&db.storage().read_snapshot(), p).unwrap()
     };
     assert_ne!(keyspace(&old, b"r:"), keyspace(&fresh, b"r:"), "legacy shape planted");
 
@@ -123,7 +123,7 @@ fn rewrite_covers_turns_legacy_covers_into_current_ones() {
         assert_eq!(gv.is_empty(), wv.is_empty(), "index entry {gk:?}");
         if !gv.is_empty() {
             let id = u64::from_be_bytes(gk[gk.len() - 8..].try_into().unwrap());
-            let blob = old.storage().get_at(snap, &KeyBuilder::object(msg_type, id)).unwrap().unwrap();
+            let blob = old.storage().get_at(&snap, &KeyBuilder::object(msg_type, id)).unwrap().unwrap();
             assert_eq!(gv, &blob);
         }
     }
@@ -193,7 +193,7 @@ fn cover_cap_storage_shape() {
     let field_id = db.field_ids()["Message.date"];
     let idx = db
         .storage()
-        .scan_prefix_at(snap, &KeyBuilder::field_index_prefix(type_id, field_id))
+        .scan_prefix_at(&snap, &KeyBuilder::field_index_prefix(type_id, field_id))
         .unwrap();
     assert_eq!(idx.len(), 2);
     assert!(!idx[0].1.is_empty(), "small row keeps its covering copy");

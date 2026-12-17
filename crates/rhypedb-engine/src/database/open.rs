@@ -27,7 +27,7 @@ const COVER_PEERS_FORMAT: u32 = 1;
 pub(super) fn open_cover_peers_state(storage: &LsmTree, schema: &Schema) -> EngineResult<bool> {
     let key = KeyBuilder::catalog_cover_peers();
     let snapshot = storage.read_snapshot();
-    if let Some(v) = storage.get_at(snapshot, &key)? {
+    if let Some(v) = storage.get_at(&snapshot, &key)? {
         return Ok(v.len() == 4 && u32::from_be_bytes(v[..4].try_into().unwrap()) >= COVER_PEERS_FORMAT);
     }
     // Readers only take peer ids of the CURRENT schema's to-one relations
@@ -54,7 +54,7 @@ pub(super) fn open_cover_peers_state(storage: &LsmTree, schema: &Schema) -> Engi
     let prefix = [rhypedb_storage::key::KeyPrefix::ReverseEdge as u8, rhypedb_storage::key::SEPARATOR];
     let mut start = prefix.to_vec();
     loop {
-        let chunk = storage.scan_chunk_raw(snapshot, &prefix, &start, 256)?;
+        let chunk = storage.scan_chunk_raw(&snapshot, &prefix, &start, 256)?;
         if !chunk.live.is_empty() {
             return Ok(false);
         }

@@ -2,6 +2,7 @@
 //! progress, rolling counts up into the plan, and finalizing a dry run or a
 //! cutover.
 
+use std::sync::Arc;
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_storage::key::KeyBuilder;
@@ -338,7 +339,7 @@ pub(crate) fn finalize_dry_run(storage: &LsmTree, plan_id: u64) -> EngineResult<
 pub(crate) fn finalize_migration_cutover(storage: &LsmTree, plan_id: u64) -> EngineResult<u64> {
     let _guard = CATALOG_INIT_LOCK.lock();
     let mut txn = storage.begin_txn();
-    let snap = txn.snapshot();
+    let snap = Arc::clone(txn.snapshot());
 
     let result = (|| -> EngineResult<u64> {
         let mut plan = require_migration_plan(storage, &txn, plan_id)?;
@@ -350,7 +351,7 @@ pub(crate) fn finalize_migration_cutover(storage: &LsmTree, plan_id: u64) -> Eng
                 })
             })?;
         let format_before = decode_format_version("c:F:", &fv_raw)?;
-        let cat = load_existing(storage, snap, format_before)?;
+        let cat = load_existing(storage, &snap, format_before)?;
         let qual = format!("{}.{}", plan.type_name, plan.field_name);
 
         let mut puts: Vec<(Bytes, Bytes)> = Vec::new();
@@ -407,6 +408,9 @@ pub(crate) fn finalize_migration_cutover(storage: &LsmTree, plan_id: u64) -> Eng
 
     match result {
         Ok(n) => {
+            // Released first: committing may compact, which would keep
+            // whatever a snapshot still held can see.
+            drop(snap);
             storage.commit(&mut txn)?;
             Ok(n)
         }

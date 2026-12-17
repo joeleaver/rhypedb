@@ -1,9 +1,11 @@
 //! The migration-plan lifecycle: partition ranges, scanning and selecting
 //! plans, creating a plan, and parking, rolling back or cancelling one.
 
+use std::sync::Arc;
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_schema::Schema;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 
@@ -37,7 +39,7 @@ pub(crate) fn partition_range(n: u8, id_upper_bound: u64, idx: u8) -> (u64, u64)
 /// Decode every `c:P:<id>` plan record visible at `snap`, ascending by id.
 pub(crate) fn scan_migration_plans(
     storage: &LsmTree,
-    snap: u64,
+    snap: &ReadSnapshot,
 ) -> EngineResult<Vec<MigrationPlan>> {
     let prefix = KeyBuilder::catalog_migration_plan_prefix();
     let mut plans = Vec::new();
@@ -156,7 +158,7 @@ pub(crate) fn create_migration_plan(
 ) -> EngineResult<CreatedMigration> {
     let _guard = CATALOG_INIT_LOCK.lock();
     let mut txn = storage.begin_txn();
-    let snap = txn.snapshot();
+    let snap = Arc::clone(txn.snapshot());
 
     let result = (|| -> EngineResult<CreatedMigration> {
         let fv_raw = storage
@@ -167,12 +169,12 @@ pub(crate) fn create_migration_plan(
                 })
             })?;
         let format = decode_format_version("c:F:", &fv_raw)?;
-        let cat = load_existing(storage, snap, format)?;
+        let cat = load_existing(storage, &snap, format)?;
 
         // Refuse a second migration on the same TYPE (any field) while one is
         // unsettled — the worker rewrites the whole object blob, so concurrent
         // plans on one type clobber each other (see active_plan_for_type).
-        let plans = scan_migration_plans(storage, snap)?;
+        let plans = scan_migration_plans(storage, &snap)?;
         if let Some((qualified, plan_id)) = active_plan_for_type(&plans, type_name) {
             return Err(EngineError::Catalog(
                 CatalogError::MigrationFieldHasActivePlan { qualified, plan_id },
@@ -225,6 +227,9 @@ pub(crate) fn create_migration_plan(
 
     match result {
         Ok(created) => {
+            // Released first: committing may compact, which would keep
+            // whatever a snapshot still held can see.
+            drop(snap);
             storage.commit(&mut txn)?;
             Ok(created)
         }

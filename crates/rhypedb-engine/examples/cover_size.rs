@@ -137,7 +137,7 @@ fn main() {
         (b'i', "field index i:"),
         (b'e', "edges       e:"),
     ] {
-        let rows = db.storage().scan_prefix_at(snap, &[prefix]).unwrap();
+        let rows = db.storage().scan_prefix_at(&snap, &[prefix]).unwrap();
         let bytes: u64 = rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
         total += bytes;
         println!("{name}  {:>8} rows  {:>9.1} MB", rows.len(), bytes as f64 / 1e6);

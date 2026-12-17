@@ -3,6 +3,7 @@
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_schema::Schema;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 
@@ -28,7 +29,7 @@ use super::*;
 pub(super) fn apply_relation_rename_verb(
     storage: &LsmTree,
     _schema: &Schema,
-    snap: u64,
+    snap: &ReadSnapshot,
     overlay: &WriteOverlay,
     cat: &mut Catalog,
     type_name: &str,

@@ -15,7 +15,7 @@
 //! twice the smallest range (or `FIRST_BUDGET`), so the choice reads about
 //! `2 × candidates × smallest range` keys, however large the others are.
 
-use rhypedb_engine::CompareOp as StorageOp;
+use rhypedb_engine::{CompareOp as StorageOp, ReadSnapshot};
 use rhypedb_engine::database::{Database, IndexProbe, IndexRangeCounter};
 
 use super::predicate::field_scalar_type;
@@ -43,7 +43,7 @@ pub(super) struct Driver<'a> {
 /// them.
 pub(super) fn pick_driver<'a>(
     db: &Database,
-    snapshot: u64,
+    snapshot: &ReadSnapshot,
     type_name: &str,
     generators: &[(u8, &'a Predicate)],
 ) -> QueryResult<Option<Driver<'a>>> {

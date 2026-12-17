@@ -174,7 +174,7 @@ fn scan_chunk_visits_every_object_ascending_and_bounded() {
     let mut collected: Vec<(u64, u32)> = Vec::new();
     let mut chunks = 0;
     loop {
-        let chunk = db.scan_chunk("Item", snapshot, cursor, max_distinct).unwrap();
+        let chunk = db.scan_chunk("Item", &snapshot, cursor, max_distinct).unwrap();
         assert!(chunk.objects.len() <= max_distinct, "chunk respects the cap");
         for obj in &chunk.objects {
             let Some(Value::U32(n)) = obj.fields.get("n") else {
@@ -216,7 +216,7 @@ fn scan_chunk_empty_type_terminates_immediately() {
     let schema = parse_schema(r#"type Item { n: u32 }"#).unwrap();
     let db = Database::open(schema, dir.path()).unwrap();
     let snapshot = db.storage.read_snapshot();
-    let chunk = db.scan_chunk("Item", snapshot, 0, 16).unwrap();
+    let chunk = db.scan_chunk("Item", &snapshot, 0, 16).unwrap();
     assert!(chunk.objects.is_empty());
     assert_eq!(chunk.next_cursor, None);
     assert!(!chunk.more, "exhausted range must report more=false");
@@ -249,7 +249,7 @@ fn scan_chunk_advances_past_long_tombstone_run() {
     let mut seen = std::collections::BTreeSet::new();
     let mut saw_empty_nonfinal_chunk = false;
     loop {
-        let chunk = db.scan_chunk("Item", snapshot, cursor, max_distinct).unwrap();
+        let chunk = db.scan_chunk("Item", &snapshot, cursor, max_distinct).unwrap();
         if chunk.objects.is_empty() && chunk.more {
             saw_empty_nonfinal_chunk = true;
         }
