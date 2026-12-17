@@ -29,10 +29,11 @@
 use std::cell::Cell;
 
 use rhypedb_authz::{Op, ResourceAccessor, RulesProgram};
+use rhypedb_engine::EngineError;
 use rhypedb_engine::database::GuardView;
 use rhypedb_engine::object::{FieldMap, value_to_query_json};
 
-use super::{denied, gate_write, relation_target, within_rule_budget};
+use super::{FailedRead, denied, gate_write, relation_target, within_rule_budget};
 use crate::error::QueryResult;
 use crate::executor::ExecContext;
 
@@ -46,6 +47,8 @@ pub(crate) struct WriteGate<'g> {
     /// Whether the LAST attempt's evaluation denied. Read by [`verdict`](Self::verdict) after the
     /// engine call returns; only a final, uncommitted attempt can leave it set.
     denied: Cell<bool>,
+    /// The storage error that kept the LAST attempt from being decided, if one did.
+    failed: Cell<Option<EngineError>>,
     /// Test hook: run once, on the first evaluation, after the attempt's snapshot was taken.
     #[cfg(test)]
     race: std::cell::RefCell<Option<Box<dyn FnOnce() + 'g>>>,
@@ -72,6 +75,7 @@ impl<'g> WriteGate<'g> {
             op,
             request,
             denied: Cell::new(false),
+            failed: Cell::new(None),
             #[cfg(test)]
             race: std::cell::RefCell::new(None),
         }))
@@ -94,6 +98,7 @@ impl<'g> WriteGate<'g> {
             op,
             request,
             denied: Cell::new(false),
+            failed: Cell::new(None),
             #[cfg(test)]
             race: std::cell::RefCell::new(None),
         })
@@ -102,9 +107,12 @@ impl<'g> WriteGate<'g> {
     /// Start an attempt: forget the previous attempt's decision.
     pub(crate) fn begin_attempt(&self) {
         self.denied.set(false);
+        self.failed.set(None);
     }
 
-    /// The rule's decision on the object `view` shows, at the write's snapshot.
+    /// The rule's decision on the object `view` shows, at the write's snapshot. Also `false` if a
+    /// read the rule makes fails: nothing may be written then, and [`verdict`](Self::verdict) says
+    /// why.
     pub(crate) fn allows(&self, view: &GuardView<'_>) -> bool {
         #[cfg(test)]
         if let Some(race) = self.race.borrow_mut().take() {
@@ -114,17 +122,26 @@ impl<'g> WriteGate<'g> {
             view,
             ctx: self.ctx,
             request: self.request,
+            failed: FailedRead::default(),
         };
         let allowed = self
             .rules
             .evaluate(self.op, view.type_name(), &self.ctx.principal, &res)
             .is_allow();
+        if let Some(e) = res.failed.take() {
+            self.failed.set(Some(e));
+            return false;
+        }
         self.denied.set(!allowed);
         allowed
     }
 
-    /// After the engine call: `PermissionDenied` if its final attempt was denied.
+    /// After the engine call: `PermissionDenied` if its final attempt was denied, or the storage
+    /// error if it could not be decided.
     pub(crate) fn verdict(&self, type_name: &str) -> QueryResult<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e.into());
+        }
         if self.denied.get() {
             return Err(denied(self.op, type_name));
         }
@@ -146,13 +163,14 @@ struct TxnResource<'v> {
     view: &'v GuardView<'v>,
     ctx: &'v ExecContext<'v>,
     request: Option<&'v FieldMap>,
+    failed: FailedRead,
 }
 
 impl TxnResource<'_> {
     /// Linked target ids for `rel`, or `None` = INDETERMINATE (read error, over budget, or too
     /// large), which the caller fails closed.
     fn linked_ids(&self, rel: &str) -> Option<Vec<u64>> {
-        let ids = self.view.link_ids(rel).ok()?;
+        let ids = self.failed.value(self.view.link_ids(rel))?;
         within_rule_budget(&self.ctx.governor, ids.len() as u64).then_some(ids)
     }
 
@@ -161,7 +179,7 @@ impl TxnResource<'_> {
     }
 
     fn target_scalar(&self, target_type: &str, id: u64, field: &str) -> Option<serde_json::Value> {
-        let fields = self.view.object_fields(target_type, id).ok()??;
+        let fields = self.failed.value(self.view.object_fields(target_type, id))??;
         fields.get(field).map(value_to_query_json)
     }
 }

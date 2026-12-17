@@ -20,12 +20,15 @@
 //! engine, bounded by both a hard cap and the query [`Governor`] so a rule can't become a fan-out
 //! DoS (P0-DBA-7).
 
+use std::cell::RefCell;
+
 use rhypedb_authz::{Decision, Op, ResourceAccessor, RulesProgram};
 use rhypedb_engine::database::Database;
+use rhypedb_engine::{EngineError, EngineResult};
 use rhypedb_engine::object::{value_to_query_json, FieldMap, Object};
 
 use crate::error::{QueryError, QueryResult};
-use crate::executor::{ExecContext, QueryOutput};
+use crate::executor::{ExecContext, QueryOutput, if_found};
 use crate::governor::Governor;
 
 mod write_gate;
@@ -45,13 +48,13 @@ const MAX_RULE_RELATION_TARGETS: usize = 1024;
 /// multi-row `Objects` result is filtered row-wise, and a `Single` (a create/update return value)
 /// the principal may not read collapses to `Done` (void, Firestore-style) rather than leaking. This
 /// is what stops an `update` return value from bypassing the read rule.
-pub(crate) fn apply_read_filter(ctx: &ExecContext<'_>, result: QueryOutput) -> QueryOutput {
-    let Some(rules) = &ctx.rules else {
-        return result;
-    };
-    match result {
+pub(crate) fn apply_read_filter(ctx: &ExecContext<'_>, result: QueryOutput) -> QueryResult<QueryOutput> {
+    if ctx.rules.is_none() {
+        return Ok(result);
+    }
+    Ok(match result {
         QueryOutput::Objects(mut objs) => {
-            filter_read(ctx, &mut objs);
+            filter_read(ctx, &mut objs)?;
             QueryOutput::Objects(objs)
         }
         // A ranked result is filtered row-wise too; scores ride along by id
@@ -60,7 +63,7 @@ pub(crate) fn apply_read_filter(ctx: &ExecContext<'_>, result: QueryOutput) -> Q
             let scores: std::collections::HashMap<u64, crate::executor::RowScore> =
                 rows.iter().map(|(o, s)| (o.id, *s)).collect();
             let mut objs: Vec<Object> = rows.into_iter().map(|(o, _)| o).collect();
-            filter_read(ctx, &mut objs);
+            filter_read(ctx, &mut objs)?;
             QueryOutput::Scored(
                 objs.into_iter()
                     .map(|o| {
@@ -72,18 +75,7 @@ pub(crate) fn apply_read_filter(ctx: &ExecContext<'_>, result: QueryOutput) -> Q
         }
         QueryOutput::Single(mut obj) => {
             obj.ensure_fields_deserialized();
-            let type_name = obj.type_name.clone();
-            let res = EngineResource {
-                db: ctx.db,
-                governor: &ctx.governor,
-                type_name: &type_name,
-                object: Some(&obj),
-                request: None,
-            };
-            if rules
-                .evaluate(Op::Read, &type_name, &ctx.principal, &res)
-                .is_allow()
-            {
+            if read_allowed(ctx, &obj)? {
                 QueryOutput::Single(obj)
             } else {
                 QueryOutput::Done
@@ -95,7 +87,7 @@ pub(crate) fn apply_read_filter(ctx: &ExecContext<'_>, result: QueryOutput) -> Q
         // Dropping rows here would shorten the page and skip them for good.
         page @ QueryOutput::Page { .. } => page,
         other => other,
-    }
+    })
 }
 
 /// Read-filter an INTERMEDIATE pipeline result (rules on; a no-op otherwise), so every step sees
@@ -131,7 +123,7 @@ pub(crate) fn read_filter_stage(ctx: &ExecContext<'_>, result: QueryOutput) -> Q
                 _ => 0,
             };
             ctx.governor.charge(rows as u64)?;
-            apply_read_filter(ctx, other)
+            apply_read_filter(ctx, other)?
         }
     };
     ctx.governor.check_exhausted()?;
@@ -152,8 +144,8 @@ pub(crate) fn readable_ids(
     ctx.governor.charge(ids.len() as u64)?;
     let mut keep = std::collections::HashSet::with_capacity(ids.len());
     for batch in ids.chunks(READ_CHECK_BATCH) {
-        let mut objs = ctx.db.get_many_lazy(type_name, batch).unwrap_or_default();
-        filter_read(ctx, &mut objs);
+        let mut objs = ctx.db.get_many_lazy(type_name, batch)?;
+        filter_read(ctx, &mut objs)?;
         keep.extend(objs.iter().map(|o| o.id));
         ctx.governor.check_deadline()?;
     }
@@ -171,6 +163,35 @@ pub(crate) struct EngineResource<'a> {
     object: Option<&'a Object>,
     /// The incoming write fields (`request.<field>`). `None` for read/delete/link/unlink.
     request: Option<&'a FieldMap>,
+    failed: FailedRead,
+}
+
+/// The first storage error met by the reads a rule makes. The evaluator has no
+/// way to return one, and takes a value it can't get as absent, which decides
+/// the rule on data that is there but could not be read: it could hide a row
+/// without a word, or let a name on a deny list through. So whoever evaluates a
+/// rule looks here before using the decision.
+#[derive(Default)]
+struct FailedRead(RefCell<Option<EngineError>>);
+
+impl FailedRead {
+    /// `read`'s value, remembering a storage error. Any other error means the
+    /// value is absent.
+    fn value<T>(&self, read: EngineResult<T>) -> Option<T> {
+        match read {
+            Ok(value) => Some(value),
+            Err(e) => {
+                if matches!(e, EngineError::Storage(_)) {
+                    self.0.borrow_mut().get_or_insert(e);
+                }
+                None
+            }
+        }
+    }
+
+    fn take(&self) -> Option<EngineError> {
+        self.0.take()
+    }
 }
 
 /// The target type of relation field `rel` on `type_name`, or `None` if it is not a relation.
@@ -192,6 +213,22 @@ fn within_rule_budget(governor: &Governor, examined: u64) -> bool {
 }
 
 impl<'a> EngineResource<'a> {
+    fn new(
+        ctx: &'a ExecContext<'a>,
+        type_name: &'a str,
+        object: Option<&'a Object>,
+        request: Option<&'a FieldMap>,
+    ) -> Self {
+        Self {
+            db: ctx.db,
+            governor: &ctx.governor,
+            type_name,
+            object,
+            request,
+            failed: FailedRead::default(),
+        }
+    }
+
     fn relation_target(&self, rel: &str) -> Option<String> {
         relation_target(self.db, self.type_name, rel)
     }
@@ -203,7 +240,7 @@ impl<'a> EngineResource<'a> {
     /// rule over a huge to-many edge trips the row budget instead of evading it.
     fn linked_ids(&self, rel: &str) -> Option<Vec<u64>> {
         let obj = self.object?;
-        let groups = self.db.get_links_many(self.type_name, &[obj.id], rel).ok()?;
+        let groups = self.failed.value(self.db.get_links_many(self.type_name, &[obj.id], rel))?;
         let examined: u64 = groups.iter().map(|g| g.len() as u64).sum();
         // Indeterminate ⇒ `None` ⇒ Absent ⇒ deny (see `within_rule_budget`).
         if !within_rule_budget(self.governor, examined) {
@@ -213,7 +250,7 @@ impl<'a> EngineResource<'a> {
     }
 
     fn target_scalar(&self, target_type: &str, id: u64, field: &str) -> Option<serde_json::Value> {
-        let mut tobj = self.db.get(target_type, id).ok()?;
+        let mut tobj = self.failed.value(self.db.get(target_type, id))?;
         tobj.ensure_fields_deserialized();
         tobj.fields.get(field).map(value_to_query_json)
     }
@@ -256,13 +293,7 @@ pub(crate) fn gate_create(
     fields: &FieldMap,
 ) -> QueryResult<()> {
     let Some(rules) = &ctx.rules else { return Ok(()) };
-    let res = EngineResource {
-        db: ctx.db,
-        governor: &ctx.governor,
-        type_name,
-        object: None,
-        request: Some(fields),
-    };
+    let res = EngineResource::new(ctx, type_name, None, Some(fields));
     decide(rules, Op::Create, type_name, ctx, &res)
 }
 
@@ -285,47 +316,48 @@ fn gate_write(
     for &id in ids {
         // Fetch the object as it exists BEFORE the write (P0-DBA-6). A missing object is left to the
         // engine call's own behavior (no object ⇒ nothing to authorize here).
-        let Ok(mut obj) = ctx.db.get(type_name, id) else {
+        let Some(mut obj) = if_found(ctx.db.get(type_name, id))? else {
             continue;
         };
         obj.ensure_fields_deserialized();
-        let res = EngineResource {
-            db: ctx.db,
-            governor: &ctx.governor,
-            type_name,
-            object: Some(&obj),
-            request,
-        };
+        let res = EngineResource::new(ctx, type_name, Some(&obj), request);
         decide(rules, op, type_name, ctx, &res)?;
     }
     Ok(())
 }
 
 /// Filter a terminal read result in place, dropping every object the principal may not read. No-op
-/// if rules are off.
-pub(crate) fn filter_read(ctx: &ExecContext<'_>, objs: &mut Vec<Object>) {
+/// if rules are off. An error (a rule could not be decided) leaves `objs` part filtered: don't use
+/// it then.
+pub(crate) fn filter_read(ctx: &ExecContext<'_>, objs: &mut Vec<Object>) -> QueryResult<()> {
     if ctx.rules.is_none() {
-        return;
+        return Ok(());
     }
+    let mut failed = None;
     objs.retain_mut(|obj| {
+        if failed.is_some() {
+            return false;
+        }
         obj.ensure_fields_deserialized();
-        read_allowed(ctx, obj)
+        read_allowed(ctx, obj).unwrap_or_else(|e| {
+            failed = Some(e);
+            false
+        })
     });
+    failed.map_or(Ok(()), Err)
 }
 
 /// Whether the principal may read `obj`, whose fields are deserialized. Always `true` when rules
-/// are off. One object at a time, for a reader that stops once it has enough readable rows (an
+/// are off, and an error if a read the rule makes fails. One object at a time, for a reader that stops once it has enough readable rows (an
 /// ordered page).
-pub(crate) fn read_allowed(ctx: &ExecContext<'_>, obj: &Object) -> bool {
-    let Some(rules) = &ctx.rules else { return true };
-    let res = EngineResource {
-        db: ctx.db,
-        governor: &ctx.governor,
-        type_name: &obj.type_name,
-        object: Some(obj),
-        request: None,
-    };
-    rules.evaluate(Op::Read, &obj.type_name, &ctx.principal, &res).is_allow()
+pub(crate) fn read_allowed(ctx: &ExecContext<'_>, obj: &Object) -> QueryResult<bool> {
+    let Some(rules) = &ctx.rules else { return Ok(true) };
+    let res = EngineResource::new(ctx, &obj.type_name, Some(obj), None);
+    let decision = rules.evaluate(Op::Read, &obj.type_name, &ctx.principal, &res);
+    match res.failed.take() {
+        Some(e) => Err(e.into()),
+        None => Ok(decision.is_allow()),
+    }
 }
 
 /// A [`ResourceAccessor`] over a change event's JSON field snapshot — no db, so relationship
@@ -403,7 +435,11 @@ fn decide(
     ctx: &ExecContext<'_>,
     res: &EngineResource<'_>,
 ) -> QueryResult<()> {
-    match rules.evaluate(op, type_name, &ctx.principal, res) {
+    let decision = rules.evaluate(op, type_name, &ctx.principal, res);
+    if let Some(e) = res.failed.take() {
+        return Err(e.into());
+    }
+    match decision {
         Decision::Allow => Ok(()),
         Decision::Deny => Err(denied(op, type_name)),
     }

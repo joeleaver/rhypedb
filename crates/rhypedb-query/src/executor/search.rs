@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use rhypedb_engine::object::Object;
 
-use super::{ExecContext, QueryOutput, RowScore};
+use super::{ExecContext, QueryOutput, RowScore, if_found};
 use crate::ast::SimilarQuery;
 use crate::error::{QueryError, QueryResult};
 
@@ -182,22 +182,20 @@ pub(super) fn run_similar(
     // ran for that hit (see `SimilarHit`), rides along separately as
     // `rerank_score`. Rank order is the vectorizer's (rerank order where the
     // cross-encoder ran). See "Ranked results" in the docs.
-    let rows: Vec<(Object, RowScore)> = results
+    let mut rows: Vec<(Object, RowScore)> = Vec::new();
+    for hit in results
         .iter()
         .filter(|hit| restrict.is_none_or(|set| set.contains(&hit.object_id)))
         .take(k)
-        .filter_map(|hit| {
-            ctx.db.get(type_name, hit.object_id).ok().map(|o| {
-                (
-                    o,
-                    RowScore {
-                        score: hit.distance,
-                        rerank_score: hit.rerank_score,
-                    },
-                )
-            })
-        })
-        .collect();
+    {
+        if let Some(object) = if_found(ctx.db.get(type_name, hit.object_id))? {
+            let score = RowScore {
+                score: hit.distance,
+                rerank_score: hit.rerank_score,
+            };
+            rows.push((object, score));
+        }
+    }
 
     Ok(QueryOutput::Scored(rows))
 }
@@ -258,15 +256,12 @@ pub(super) fn run_matches(
     .map_err(|e| fulltext_error(ctx, e))?;
 
     // Only the `k` hits are loaded (a plain `get`: retired fields stripped).
-    let rows: Vec<(Object, RowScore)> = hits
-        .iter()
-        .filter_map(|hit| {
-            ctx.db
-                .get(type_name, hit.object_id)
-                .ok()
-                .map(|o| (o, RowScore::plain(hit.score)))
-        })
-        .collect();
+    let mut rows: Vec<(Object, RowScore)> = Vec::with_capacity(hits.len());
+    for hit in &hits {
+        if let Some(object) = if_found(ctx.db.get(type_name, hit.object_id))? {
+            rows.push((object, RowScore::plain(hit.score)));
+        }
+    }
     Ok(QueryOutput::Scored(rows))
 }
 

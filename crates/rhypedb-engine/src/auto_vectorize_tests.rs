@@ -103,7 +103,7 @@ impl Fixture {
     }
 
     pub(super) fn pending(&self) -> usize {
-        self.vz.status().pending
+        self.vz.status().unwrap().pending
     }
 
     /// Run the embedding worker until the queue is empty; returns how many
@@ -249,7 +249,7 @@ fn a_write_with_no_vectorizer_attached_is_embedded_by_the_next_one() {
     assert_eq!(f.db.writes_awaiting_vectorizer(), 1);
 
     let next = f.reopen_vectorizer(SDL);
-    assert_eq!(next.status().pending, 1, "the open-time reconcile queued it");
+    assert_eq!(next.status().unwrap().pending, 1, "the open-time reconcile queued it");
     while next.process_pending().unwrap() > 0 {}
     assert_eq!(next.get_state("Note", early, "embedding").unwrap(), VectorState::Indexed);
 }
@@ -345,12 +345,12 @@ type Note {
     assert_eq!(f.pending(), 2, "both fields' jobs were staged");
     f.drain();
     assert_eq!(f.state(id), VectorState::Indexed, "the field it knows is embedded");
-    assert_eq!(f.vz.status().awaiting_reopen, 1, "the one it does not is counted");
+    assert_eq!(f.vz.status().unwrap().awaiting_reopen, 1, "the one it does not is counted");
 
     let next = Fixture::vectorizer_over(&reloaded, WITH_SUMMARY, &f.embedded);
     while next.process_pending().unwrap() > 0 {}
     assert_eq!(next.get_state("Note", id, "title_vec").unwrap(), VectorState::Indexed);
-    assert_eq!(next.status().awaiting_reopen, 0);
+    assert_eq!(next.status().unwrap().awaiting_reopen, 0);
 }
 
 #[test]

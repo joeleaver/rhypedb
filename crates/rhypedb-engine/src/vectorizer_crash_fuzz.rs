@@ -265,7 +265,7 @@ fn assert_fully_recovered(vz: &Vectorizer, storage: &LsmTree) {
         assert_indexed_and_searchable(vz, storage, oid);
     }
     assert_eq!(
-        vz.status().pending,
+        vz.status().unwrap().pending,
         0,
         "queue must be fully drained after recovery"
     );
@@ -342,7 +342,7 @@ fn run_process_crash_case(dir: &Path, site: crash_inject::Site, after_hits: u64)
     {
         let (storage, vz) = cold_reopen(dir, &schema, &type_ids, &field_ids);
         assert_eq!(
-            vz.status().pending,
+            vz.status().unwrap().pending,
             0,
             "reconcile must not re-enqueue already-Indexed objects",
         );

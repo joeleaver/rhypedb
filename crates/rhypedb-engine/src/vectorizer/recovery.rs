@@ -148,17 +148,16 @@ impl Vectorizer {
                 // Mirror process_batch's filter: re-enqueue only if the source row
                 // still exists and carries a string source value; otherwise the
                 // state is a true orphan (object deleted / source cleared) and is
-                // cleaned up so it isn't re-scanned every restart.
+                // cleaned up so it isn't re-scanned every restart. A row that
+                // can't be read may well exist, so that is an error.
                 let obj_key = KeyBuilder::object(type_id, object_id);
-                let has_source_text = match self.storage.get_at(&snapshot, &obj_key) {
-                    Ok(Some(data)) => {
+                let has_source_text =
+                    self.storage.get_at(&snapshot, &obj_key)?.is_some_and(|data| {
                         matches!(
                             deserialize_fields(&data).get(&tmpl.source_field),
                             Some(Value::String(_))
                         )
-                    }
-                    _ => false,
-                };
+                    });
 
                 // Only the open-time sweep runs alone, so only it may delete:
                 // a live sweep leaves an orphan to the worker.

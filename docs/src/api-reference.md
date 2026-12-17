@@ -91,6 +91,10 @@ Operational snapshot. `subscriptions` is the total change-feed subscriptions
 `events_dropped` is the cumulative count of change events dropped to slow
 subscribers (each paired with a `SubLagged` push — see [Subscriptions](#subscriptions)).
 
+`storage_error` is there only when the storage could not be read, for example
+because a data file is damaged. The numbers that needed it (`objects` and
+`edges`, or `vectors` and `vectorizer`) are then `null`, never `0`.
+
 ```json
 {
   "subscriptions": 2,

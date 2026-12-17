@@ -203,7 +203,7 @@ fn read_index(ctx: &ExecContext<'_>, plan: &IndexPlan<'_>, window: &Window<'_>) 
     let page = ctx.db.ordered_page_filtered(plan.type_name, &request, |object: &Object| {
         ctx.governor.charge(1)?;
         let matches = plan.predicates.iter().all(|p| evaluate_predicate(p, &object.fields));
-        Ok::<_, QueryError>(matches && crate::authz::read_allowed(ctx, object))
+        Ok::<_, QueryError>(matches && crate::authz::read_allowed(ctx, object)?)
     })?;
     ctx.governor.check_exhausted()?;
     let mut objects = page.objects;
@@ -221,12 +221,12 @@ fn sort_pipeline(ctx: &ExecContext<'_>, query: &Query, at: usize, window: &Windo
     let objects = match result {
         QueryOutput::IdSet { type_name, ids } => {
             ctx.governor.charge(ids.len() as u64)?;
-            materialize_ids(ctx.db, &type_name, &ids)
+            materialize_ids(ctx.db, &type_name, &ids)?
         }
         QueryOutput::IdSetWithFields { type_name, items } => {
             ctx.governor.charge(items.len() as u64)?;
             let ids: Vec<u64> = items.into_iter().map(|(id, _)| id).collect();
-            materialize_ids(ctx.db, &type_name, &ids)
+            materialize_ids(ctx.db, &type_name, &ids)?
         }
         other => {
             // A pipeline's rows are all of one type; a mismatch would sort by

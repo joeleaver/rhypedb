@@ -204,27 +204,26 @@ impl Vectorizer {
         let mut model_load_failed = false;
 
         for (model_name, batch_jobs) in &jobs_by_model {
-            // Pair each job with its source text, DROPPING jobs whose text
-            // can't be read (object gone, source not a string). Everything
+            // Pair each job with its source text, DROPPING jobs that have none
+            // (object gone, source not a string). Everything
             // below iterates these pairs, never `batch_jobs`, so a dropped
             // job can't shift its neighbours' embeddings onto the wrong
-            // objects.
+            // objects. A storage error is not "gone": it stops the batch, and
+            // every job not settled yet keeps its `Pending` state.
             let snapshot = self.storage.read_snapshot();
             let mut with_text: Vec<((VectorizeJob, u64), String)> = Vec::new();
             let mut textless: Vec<(VectorizeJob, u64)> = Vec::new();
             for claimed in batch_jobs {
                 let job = &claimed.0;
-                let text = self.type_ids.get(&job.type_name).and_then(|type_id| {
-                    let obj_key = KeyBuilder::object(*type_id, job.object_id);
-                    let data = self.storage.get_at(&snapshot, &obj_key).ok()??;
-                    match deserialize_fields(&data).remove(&job.source_field)? {
-                        Value::String(s) => Some(s),
-                        _ => None,
-                    }
-                });
-                match text {
-                    Some(text) => with_text.push((claimed.clone(), text)),
-                    None => textless.push(claimed.clone()),
+                let data = match self.type_ids.get(&job.type_name) {
+                    Some(type_id) => self
+                        .storage
+                        .get_at(&snapshot, &KeyBuilder::object(*type_id, job.object_id))?,
+                    None => None,
+                };
+                match data.and_then(|data| deserialize_fields(&data).remove(&job.source_field)) {
+                    Some(Value::String(text)) => with_text.push((claimed.clone(), text)),
+                    _ => textless.push(claimed.clone()),
                 }
             }
             // Embedding can take long, and reads nothing more here.

@@ -431,13 +431,11 @@ impl Vectorizer {
         // Recover next_job_id by scanning existing queue entries.
         let mut max_job_id = 0u64;
         let prefix = KeyBuilder::queue_prefix();
-        if let Ok(entries) = storage.scan_prefix_at(&storage.read_snapshot(), &prefix) {
-            for (key, _) in &entries {
-                if key.len() >= 10 {
-                    let id_bytes: [u8; 8] = key[2..10].try_into().unwrap();
-                    let job_id = u64::from_be_bytes(id_bytes);
-                    max_job_id = max_job_id.max(job_id);
-                }
+        for (key, _) in storage.scan_prefix_at(&storage.read_snapshot(), &prefix)? {
+            if key.len() >= 10 {
+                let id_bytes: [u8; 8] = key[2..10].try_into().unwrap();
+                let job_id = u64::from_be_bytes(id_bytes);
+                max_job_id = max_job_id.max(job_id);
             }
         }
 
