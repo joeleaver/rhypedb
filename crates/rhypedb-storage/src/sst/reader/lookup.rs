@@ -1,7 +1,6 @@
 use bytes::Bytes;
 
 use crate::Result;
-use crate::key::InternalKey;
 use crate::memtable::MemValue;
 
 use super::SstReader;
@@ -108,7 +107,8 @@ impl SstReader {
         while let Some(entry) = block.next()? {
             let key = block.key(&entry);
             if key == target_key {
-                return Ok(Some(block.value(&entry)));
+                block.check_next()?;
+                return Ok(Some(block.into_value(&entry)));
             }
             if key > target_key {
                 block.check_rest()?;
@@ -294,10 +294,13 @@ impl SstReader {
         version: u64,
         block_floor: usize,
     ) -> Result<(Option<MemValue>, usize)> {
-        let lo = InternalKey::new(user_key, version);
-        let lo = lo.as_bytes();
-        let hi = InternalKey::new(user_key, 0); // !0 = FF×8: user_key's largest internal key
-        let hi = hi.as_bytes();
+        let lo = [user_key, &(!version).to_be_bytes()].concat();
+        let lo = lo.as_slice();
+        // Whether `key` is past `user_key ‖ FF×8`, user_key's largest internal key.
+        let is_past = |key: &[u8]| match key.split_at_checked(user_key.len()) {
+            Some((head, rest)) if head == user_key => rest > &[0xFF; 8][..],
+            _ => key > user_key,
+        };
         let own_len = user_key.len() + 8;
 
         let start = block_floor
@@ -313,14 +316,15 @@ impl SstReader {
                 if key < lo {
                     continue;
                 }
-                if key > hi {
+                if is_past(key) {
                     block.check_rest()?;
                     return Ok((None, start));
                 }
                 if key.len() == own_len {
                     // In range and exactly user_key's length: one of its own
                     // entries, and the newest with version <= `version`.
-                    return Ok((Some(block.value(&entry)), start));
+                    block.check_next()?;
+                    return Ok((Some(block.into_value(&entry)), start));
                 }
             }
         }

@@ -53,17 +53,6 @@ impl SstEntryCursor<'_> {
             self.next_block += 1;
         }
     }
-
-    /// Check what is left of the block the last entry came from. A caller that
-    /// stops early because of where that entry's key lies (past the range it
-    /// wants) needs this: if the key is a damaged one, the entries it still
-    /// wants are behind it.
-    pub(super) fn check_rest_of_block(&mut self) -> Result<()> {
-        match &mut self.block {
-            Some(block) => block.check_rest(),
-            None => Ok(()),
-        }
-    }
 }
 
 impl Iterator for SstEntryCursor<'_> {
@@ -99,15 +88,9 @@ impl SstReader {
     /// Built for streaming merges (compaction), where materializing a file's
     /// entries would cost memory proportional to the file.
     pub fn entry_cursor(&self) -> SstEntryCursor<'_> {
-        self.entry_cursor_from(0)
-    }
-
-    /// [`entry_cursor`](Self::entry_cursor), starting at the first entry of
-    /// `block` (see [`seek_block`](Self::seek_block)).
-    pub(super) fn entry_cursor_from(&self, block: usize) -> SstEntryCursor<'_> {
         SstEntryCursor {
             reader: self,
-            next_block: block,
+            next_block: 0,
             block: None,
             failed: false,
             release_behind: false,

@@ -4,7 +4,6 @@ use crate::Result;
 use crate::memtable::MemValue;
 
 use super::SstReader;
-use super::block::version_of;
 
 /// One user key of a scan's result, with its newest visible version's value
 /// (`None` for a tombstone).
@@ -85,7 +84,7 @@ impl SstReader {
     /// scanning from the start of the file. Like every scan here, a damaged
     /// block it meets is `Err(SstCorrupted)`, never a result with rows missing.
     pub fn scan_prefix(&self, prefix: &[u8], version: u64) -> Result<Vec<Row>> {
-        self.scan_prefix_impl(prefix, version, usize::MAX)
+        self.scan_from_max(prefix, prefix, version, usize::MAX)
     }
 
     /// Seek-then-scan variant of `scan_prefix_max`: skip entries whose
@@ -103,42 +102,43 @@ impl SstReader {
         if max_distinct == 0 || !start_user_key.starts_with(prefix) {
             return Ok(Vec::new());
         }
+        let mut results: Vec<Row> = Vec::new();
 
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
-
-        let mut entries = self.entry_cursor_from(self.seek_block(start_user_key, 0));
-        while let Some(entry) = entries.next() {
-            let (key, value) = entry?;
-            let user_key = &key[..key.len() - 8];
-
-            if user_key < start_user_key {
-                continue;
-            }
-            if !user_key.starts_with(prefix) {
-                entries.check_rest_of_block()?;
-                break;
-            }
-
-            if version_of(&key) > version {
-                continue;
-            }
-
-            let same_key = last_user_key
-                .as_ref()
-                .is_some_and(|prev| prev.as_slice() == user_key);
-            if same_key {
-                continue;
-            }
-
-            if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last_user_key.as_deref(), user_key);
-            }
-            last_user_key = Some(user_key.to_vec());
-            let user_key_len = key.len() - 8;
-            results.push((key.slice(..user_key_len), value));
-            if results.len() >= max_distinct {
-                break;
+        for index in self.seek_block(start_user_key, 0)..self.index.len() {
+            let mut block = self.walk_block(index)?;
+            while let Some(entry) = block.next()? {
+                let user_key = block.user_key(&entry);
+                if user_key < start_user_key {
+                    continue;
+                }
+                if !user_key.starts_with(prefix) {
+                    block.check_rest()?;
+                    return Ok(results);
+                }
+                if block.version(&entry) > version {
+                    continue;
+                }
+                // Versions of a key are adjacent and newest first: only the last
+                // emitted key can repeat (no per-key copy to remember it).
+                let last = results.last().map(|(k, _)| k.as_ref());
+                if last == Some(user_key) {
+                    continue;
+                }
+                if cfg!(debug_assertions)
+                    && max_distinct != usize::MAX
+                    && crate::key::follows_its_extension(last, user_key)
+                {
+                    // A damaged key is an error. If it isn't one, the caller
+                    // broke the rule, and the walk ends here either way.
+                    let user_key = user_key.to_vec();
+                    block.check_rest()?;
+                    crate::key::debug_assert_prefix_free(last, &user_key);
+                }
+                results.push((block.user_key_bytes(&entry), block.value(&entry)));
+                if results.len() >= max_distinct {
+                    block.check_next()?;
+                    return Ok(results);
+                }
             }
         }
 
@@ -155,60 +155,7 @@ impl SstReader {
         version: u64,
         max_distinct: usize,
     ) -> Result<Vec<Row>> {
-        self.scan_prefix_impl(prefix, version, max_distinct)
-    }
-
-    fn scan_prefix_impl(
-        &self,
-        prefix: &[u8],
-        version: u64,
-        max_distinct: usize,
-    ) -> Result<Vec<Row>> {
-        if max_distinct == 0 {
-            return Ok(Vec::new());
-        }
-        let mut results: Vec<Row> = Vec::new();
-
-        let mut entries = self.entry_cursor_from(self.seek_block(prefix, 0));
-        while let Some(entry) = entries.next() {
-            let (key, value) = entry?;
-            let user_key = &key[..key.len() - 8];
-
-            // Skip entries before the prefix range.
-            if user_key < prefix {
-                continue;
-            }
-
-            // Stop past the prefix range.
-            if !user_key.starts_with(prefix) {
-                entries.check_rest_of_block()?;
-                break;
-            }
-
-            if version_of(&key) > version {
-                continue;
-            }
-
-            // Versions of a key are adjacent and newest first: only the last
-            // emitted key can repeat (no per-key copy to remember it).
-            let last = results.last().map(|(k, _)| k.as_ref());
-            if last == Some(user_key) {
-                continue;
-            }
-
-            if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last, user_key);
-            }
-            // Zero-copy slice into the iterator's key Bytes (which already
-            // shares the SstReader's data refcount).
-            let user_key_len = key.len() - 8;
-            results.push((key.slice(..user_key_len), value));
-            if results.len() >= max_distinct {
-                break;
-            }
-        }
-
-        Ok(results)
+        self.scan_from_max(prefix, prefix, version, max_distinct)
     }
 
     /// The block, at or after `from`, where a walk for user keys that are, or

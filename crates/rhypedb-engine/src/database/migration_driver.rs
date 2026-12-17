@@ -360,7 +360,7 @@ fn migration_driver_main(
 
 /// The plan, or `None` if there is none (any more). A plan that could not be
 /// read is an error: it is still there, with a migration to finish.
-fn plan_if_present(
+pub(super) fn plan_if_present(
     read: EngineResult<crate::catalog::MigrationPlan>,
 ) -> EngineResult<Option<crate::catalog::MigrationPlan>> {
     match read {

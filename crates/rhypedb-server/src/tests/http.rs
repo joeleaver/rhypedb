@@ -284,3 +284,36 @@ async fn ordered_page_carries_next_cursor_on_json_and_page_frame_on_tcp() {
     drop(client);
     let _ = handler.await;
 }
+
+/// A count that can't be taken is `null`, with the reason, never 0.
+#[tokio::test]
+async fn status_reports_a_damaged_file() {
+    const SDL: &str = "type User { name: String }";
+    let state = test_state_full(SDL, None);
+    let Json(healthy) = handle_status(State(Arc::clone(&state))).await;
+    assert_eq!(healthy["objects"], 0);
+    assert!(healthy.get("storage_error").is_none(), "{healthy}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Database::open(parse_schema(SDL).unwrap(), dir.path()).unwrap();
+    let db = open();
+    let ids: Vec<u64> = (0..60)
+        .map(|_| {
+            let name = ("name".to_string(), Value::String("ann".into()));
+            db.create("User", std::iter::once(name).collect()).unwrap().id
+        })
+        .collect();
+    db.storage().flush().unwrap();
+    let row = rhypedb_storage::key::KeyBuilder::object(db.type_ids()["User"], ids[30]);
+    drop(db);
+    rhypedb_engine::test_support::damage_row(dir.path(), &row);
+
+    let state = test_state_full(SDL, None);
+    state.db.store(open());
+    // The second answer comes from the cache.
+    for _ in 0..2 {
+        let Json(status) = handle_status(State(Arc::clone(&state))).await;
+        assert!(status["objects"].is_null() && status["edges"].is_null(), "{status}");
+        assert!(status["storage_error"].as_str().unwrap().contains("corrupt"), "{status}");
+    }
+}

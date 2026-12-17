@@ -37,3 +37,5 @@ bytes = { workspace = true }
 # authenticated principals directly. Only affects the test build (dev-deps never reach the
 # library or downstream consumers), so the production surface stays principal-from-token-only.
 rhypedb-authz = { workspace = true, features = ["test-support"] }
+# test-support exposes `damage_row`, so tests can make a stored row unreadable.
+rhypedb-engine = { workspace = true, features = ["test-support"] }
