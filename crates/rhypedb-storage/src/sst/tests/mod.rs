@@ -19,6 +19,7 @@ use super::{SstCompression, SstFileMeta, SstReader, SstWriter};
 mod compression;
 mod multi;
 mod pruning;
+mod ranges;
 mod round_trip;
 mod scan;
 mod zone;

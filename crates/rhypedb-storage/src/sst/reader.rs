@@ -325,7 +325,13 @@ impl SstReader {
                 };
                 if tag == META_TAG_OBJECT_IDS {
                     object_ids_range = Some(meta_offset + start..meta_offset + end);
-                } else if tag == META_TAG_RANGES && version_has_ranges(version) {
+                } else if tag == META_TAG_RANGES {
+                    // Ignored, it would bring deleted rows back.
+                    if !version_has_ranges(version) {
+                        return Err(Error::SstCorrupted(format!(
+                            "range tombstones in a file of version {version}"
+                        )));
+                    }
                     ranges = Some(ranges::decode(&m[start..end])?);
                 }
                 pos = end;
