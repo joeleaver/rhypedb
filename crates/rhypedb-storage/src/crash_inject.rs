@@ -24,13 +24,11 @@
 //! The storage objects (`Wal`, memtables, SST readers) are owned by the harness
 //! OUTSIDE the panicking closure, so the unwind drops only the in-flight
 //! operation's locals (lock guards, scratch buffers) — never flushing or
-//! finalizing anything a real crash would not. The one exception is the WAL's
-//! `BufWriter`, whose `Drop` would flush its un-flushed user-space buffer (the
-//! `Wal::append_txn` window between `write_all` and `flush`). The harness's
-//! teardown discards that buffer without flushing it
-//! (`LsmTree::discard_for_crash_recovery` → `Wal::forget_unflushed_buffer`),
-//! then lets a normal `drop` release the data-dir lock and close fds — modelling
-//! a process that died with dirty user-space buffers but whose already-`write`n
+//! finalizing anything a real crash would not. The WAL is written
+//! straight to its file, with no user-space buffer that a drop could flush. The
+//! harness calls `LsmTree::discard_for_crash_recovery`, which gives up the file
+//! deletions a drop would carry out, then lets a normal `drop` release the
+//! data-dir lock and close fds — modelling a process whose already-`write`n
 //! bytes remain in the OS page cache (i.e. SIGKILL semantics). Power-loss
 //! (bytes that never reached the platter) is modelled separately by truncating
 //! the WAL tail in the harness.
@@ -42,17 +40,11 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Site {
-    /// `Wal::append_txn`: after the batch `write_all`, before the `BufWriter`
-    /// flush. For a batch SMALLER than the `BufWriter` capacity (8 KiB) the
-    /// bytes are still in the user-space buffer, so a crash here loses the whole
-    /// in-flight transaction. A batch LARGER than the buffer is written straight
-    /// through to the OS page cache by `write_all`, so its footer may already be
-    /// durable and the txn can survive — still faithful to a real kill at this
-    /// instruction. The recovery oracle therefore predicts the outcome from the
-    /// on-disk WAL framing (is the footer present?), never from this site alone.
-    WalAfterWriteBeforeFlush,
-    /// `Wal::sync`: after the `BufWriter` flush (bytes now in the OS page
-    /// cache), before `sync_all` — survives an in-process kill, lost only on a
+    /// `Wal::append_txn`: the batch is encoded, and none of it written yet. A
+    /// crash here loses the whole in-flight transaction.
+    WalBeforeWrite,
+    /// `Wal::sync`: the batch is written (bytes now in the OS page cache),
+    /// before `sync_all` — survives an in-process kill, lost only on a
     /// real power loss.
     WalAfterFlushBeforeFsync,
     /// `Wal::sync`: after `sync_all` returns — the transaction's WAL records are
@@ -304,7 +296,7 @@ mod tests {
     use super::*;
 
     const ALL_SITES: [Site; SITE_COUNT] = [
-        Site::WalAfterWriteBeforeFlush,
+        Site::WalBeforeWrite,
         Site::WalAfterFlushBeforeFsync,
         Site::WalAfterFsync,
         Site::FlushAfterMemtableRotate,

@@ -158,7 +158,7 @@ A data directory is self-contained. After running, `/var/lib/rhypedb` contains:
 | --- | --- |
 | `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which records the live ones and the ones a compaction superseded (see [SST manifest](#sst-manifest)). |
 | `wal.log` | Write-ahead log for durability between flushes. |
-| `wal.log.tmp` | Present only briefly: the empty WAL a flush writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
+| `wal.log.tmp` | Present only briefly: the new WAL that a flush, or opening a store, writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
 | `schema.rhype` | The schema (written here by `restore`/`import`; the server otherwise reads `--schema`). |
 | `hnsw_<field>.bin` | Persisted HNSW vector index, one per indexed `Vector` field. Rebuilt from the raw vectors if missing or stale. |
 | `LOCK` | The single-writer advisory lock (see below). It also carries the token that tells the SST manifest whether anything else has opened the directory since it was written. |
@@ -273,6 +273,35 @@ because the disk is full, no acknowledged write is lost or hidden:
   or crash while the disk is full recovers every acknowledged write from it.
 - Once there is space again (or the I/O fault is fixed), the next write's retry
   succeeds and writes carry on. No restart is needed.
+
+### When a write to the WAL fails
+
+A commit is acknowledged once its record is in `wal.log` (and synced, unless
+`--no-sync` is set). If writing or syncing the record fails, because the disk is
+full or broken, the write returns the I/O error and:
+
+- Its bytes are cut off the end of `wal.log` before the error is returned, so the
+  write never takes effect, not even after a restart. Writes acknowledged before
+  and after it are safe, and reads keep working. One exception, with
+  `--no-sync`: those writes were acknowledged without a sync, and after a failed
+  sync the kernel may have dropped them from `wal.log`. They are then only in
+  memory until the next successful flush, and a crash of the process before then
+  loses them. No code can prevent that; it is the price of `--no-sync`.
+- After a failed *sync*, `wal.log` can't be trusted any more, since the kernel may
+  have dropped data it could not write. The next write first replaces the file by
+  flushing the memtable, and fails if that fails, as described above. Writes
+  resume by themselves once the disk has space or works again.
+- If the bytes can be neither cut off nor the file replaced, the error says that
+  **the outcome of this commit is unknown**. The write is not visible now, but may
+  be after a restart. No other write is accepted until the file has been
+  replaced, so once one succeeds the failed write is gone for good. If the server
+  restarts before that, check whether the write is there before repeating it.
+
+Opening a store first copies a `wal.log` that holds records to a new, synced file
+and renames that into place. A process that died may have left records that never
+reached the disk, and nothing may be acknowledged behind those. If the copy fails
+(the disk is full, say), the store still opens for reads, with a line on stderr,
+and the first write replaces the file or is refused.
 
 ## Authentication
 

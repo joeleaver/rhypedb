@@ -191,8 +191,10 @@ pub struct LsmCore {
     flush_lock: parking_lot::RwLock<()>,
     /// Set while a flush pass is under way and left set when one fails, until
     /// a later pass completes; while it is set, writes retry the flush first
-    /// and are refused if it fails (see [`flush`]). Changed only under
-    /// `flush_lock.write()`.
+    /// and are refused if it fails (see [`flush`]). Also set when the WAL has
+    /// to be replaced, which a flush does: by a commit that left it bad, and at
+    /// open. A commit sets it under `flush_lock.read()` inside the commit
+    /// critical section; otherwise it changes only under `flush_lock.write()`.
     flush_unfinished: std::sync::atomic::AtomicBool,
     next_sst_id: std::sync::atomic::AtomicU64,
     /// Serializes changes to the SST set with the manifest writes that record
@@ -268,6 +270,23 @@ impl LsmTree {
         let wal_was_legacy = Wal::file_is_legacy(&wal_path)?;
         let memtable = Arc::new(MemTable::new());
         let (records, valid_wal_len) = Wal::replay_with_valid_len(&wal_path)?;
+        // Commits are about to be acknowledged behind what was just recovered,
+        // so it must be durable first, whoever wrote it. The copy keeps only
+        // what replay used (all of a legacy file, which the flush below
+        // replaces). If it fails (a broken or full disk), the tree still opens
+        // for reads, and the first write replaces the WAL.
+        let settled = match wal_was_legacy {
+            true => std::fs::metadata(&wal_path).map_err(Into::into).map(|m| m.len()),
+            false => Ok(valid_wal_len),
+        }
+        .and_then(|len| Wal::settle(&wal_path, len));
+        if let Err(e) = &settled {
+            eprintln!(
+                "rhypedb: the WAL in {} could not be made durable at open ({e}); the next \
+                 write replaces it",
+                config.data_dir.display()
+            );
+        }
         for record in &records {
             max_version = max_version.max(record.version);
             match record.record_type {
@@ -319,7 +338,9 @@ impl LsmTree {
             wal: Some(Arc::new(parking_lot::Mutex::new(wal))),
             txn_manager,
             flush_lock: parking_lot::RwLock::new(()),
-            flush_unfinished: std::sync::atomic::AtomicBool::new(false),
+            flush_unfinished: std::sync::atomic::AtomicBool::new(
+                wal_was_legacy || settled.is_err(),
+            ),
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
             manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
             compaction_mutex: parking_lot::Mutex::new(()),
@@ -336,8 +357,10 @@ impl LsmTree {
         // One-time upgrade: persist the legacy-WAL records to an SST and
         // re-create the WAL with the framing magic (flush() replaces the WAL with
         // a fresh, framed one).
-        // The recovered records are non-empty (a non-empty legacy WAL always
-        // rebuilds a non-empty memtable), so the flush converts the file.
+        // `flush_unfinished` is set, so it replaces the file even when no record
+        // was recovered from it: the header of a new WAL, torn by a crash or a
+        // full disk, looks like a legacy file too, and commits appended behind
+        // it would be lost.
         if wal_was_legacy {
             core.flush()?;
         }
@@ -417,18 +440,14 @@ impl LsmCore {
         &self.config.data_dir
     }
 
-    /// Crash-fuzz teardown ONLY: model process death by discarding the WAL's
-    /// un-flushed user-space buffer (see [`Wal::forget_unflushed_buffer`])
-    /// WITHOUT flushing it. The caller then drops this `LsmTree` normally —
-    /// which releases the data-dir lock and closes fds, but does NOT resurrect
-    /// the lost in-flight bytes. Cold-reopen the data dir afterwards to exercise
-    /// recovery. Only OS-page-cache-resident bytes (already `write`n by a
-    /// completed `append_txn`) survive, as across a SIGKILL.
+    /// Crash-fuzz teardown ONLY: model process death by giving up the
+    /// deletions still owed, which dropping the tree would otherwise carry out.
+    /// The caller then drops this `LsmTree` normally, which releases the
+    /// data-dir lock and closes fds. Cold-reopen the data dir afterwards to
+    /// exercise recovery. (The WAL holds nothing back in user space, so there
+    /// is nothing of it to discard.)
     #[cfg(feature = "crash-fuzz")]
     pub fn discard_for_crash_recovery(&self) {
-        if let Some(wal) = &self.wal {
-            wal.lock().forget_unflushed_buffer();
-        }
         self.manifest.lock().forget();
     }
 
