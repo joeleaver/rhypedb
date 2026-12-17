@@ -22,31 +22,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
+use crate::snapshot::{ReadHolds, ReadSnapshot, SharedHolds};
 use crate::{Error, Result};
 
 pub(crate) mod range;
 
 use range::StatementWrites;
-
-/// Refcounted active-snapshot registry: snapshot version → number of live
-/// transactions holding it. Shared (`Arc`) between the manager and every
-/// [`Transaction`] it hands out, so a transaction can release its own hold on
-/// drop without a back-reference to the manager (see `Transaction::release`).
-type ActiveSnapshots = Arc<RwLock<HashMap<u64, u64>>>;
-
-/// Release one hold on `snapshot`, removing it from the active set only when
-/// the last transaction holding that version finishes.
-fn release_hold(active: &RwLock<HashMap<u64, u64>>, snapshot: u64) {
-    let mut guard = active.write();
-    if let Some(count) = guard.get_mut(&snapshot) {
-        *count -= 1;
-        if *count == 0 {
-            guard.remove(&snapshot);
-        }
-    }
-}
 
 /// Whether two sorted fingerprint slices share an element. Binary-searches the
 /// smaller in the larger: O(small · log large).
@@ -99,8 +82,9 @@ pub struct TransactionManager {
     visible_version: AtomicU64,
     /// Serializes the entire commit critical section (see `CommitState`).
     commit_mu: Mutex<CommitState>,
-    /// Active read snapshots, REFCOUNTED by snapshot version. Two transactions
-    /// can begin at the same visible version (no commit between their `begin`s),
+    /// The snapshots of live transactions, REFCOUNTED by snapshot version. Two
+    /// transactions can begin at the same visible version (no commit between
+    /// their `begin`s),
     /// so the same snapshot value can be held by several readers at once; a plain
     /// set would let one transaction's commit/abort evict a value another reader
     /// still holds, wrongly raising `min_active_snapshot()` and letting
@@ -114,7 +98,11 @@ pub struct TransactionManager {
     /// each such drop leaked a hold forever, pinning `min_active_snapshot()` at
     /// (typically) the recovery version, so compaction kept every version
     /// written since process start — unbounded disk growth on hot keys.
-    active_snapshots: ActiveSnapshots,
+    active_snapshots: SharedHolds,
+    /// The snapshots of read-only operations (see [`crate::snapshot`]). Apart
+    /// from `active_snapshots`, because only a transaction needs the conflict
+    /// log: a long read must not keep its entries.
+    read_holds: ReadHolds,
     /// Fingerprints keys for the conflict log (fixed per manager, so commit
     /// and check agree).
     key_hasher: ahash::RandomState,
@@ -138,7 +126,8 @@ impl TransactionManager {
                 logged_keys: 0,
                 trimmed_through: 0,
             }),
-            active_snapshots: Arc::new(RwLock::new(HashMap::new())),
+            active_snapshots: SharedHolds::default(),
+            read_holds: ReadHolds::new(),
             key_hasher: ahash::RandomState::new(),
             max_logged_keys: MAX_LOGGED_KEYS,
             max_logged_txns: MAX_LOGGED_TXNS,
@@ -156,27 +145,45 @@ impl TransactionManager {
                 logged_keys: 0,
                 trimmed_through: 0,
             }),
-            active_snapshots: Arc::new(RwLock::new(HashMap::new())),
+            active_snapshots: SharedHolds::default(),
+            read_holds: ReadHolds::new(),
             key_hasher: ahash::RandomState::new(),
             max_logged_keys: MAX_LOGGED_KEYS,
             max_logged_txns: MAX_LOGGED_TXNS,
         }
     }
 
-    /// Start a new transaction, returning its snapshot version.
+    /// Start a new transaction at a snapshot of the latest committed state.
+    ///
+    /// The snapshot is read and registered under one hold of the active-set
+    /// lock. Were it read first, commits finishing before it was registered
+    /// would not know of it: they could trim the conflict-log entries it needs
+    /// (its commit would then miss a conflict, a lost update), and compaction
+    /// could drop the versions it reads. Read under the lock, a snapshot that
+    /// some `min` over the active set missed is at least the version visible
+    /// when that `min` was taken, so every version it reads is kept. The log
+    /// trim runs before its commit is published, so it relies on one more
+    /// thing: the committer holds its own snapshot until after the publish,
+    /// which keeps the trim from dropping that commit's own entry.
     pub fn begin(&self) -> Transaction {
-        let snapshot = self.visible_version.load(Ordering::Acquire);
-        *self.active_snapshots.write().entry(snapshot).or_insert(0) += 1;
+        let snapshot = ReadSnapshot::register_shared(&self.active_snapshots, &self.visible_version);
         Transaction {
-            snapshot,
+            version: snapshot.version(),
+            snapshot: Some(Arc::new(snapshot)),
             writes: Vec::new(),
             index: HashMap::default(),
             read_guards: Vec::new(),
             conflict_tokens: Vec::new(),
             unchecked: HashSet::default(),
             statements: None,
-            hold: Some(Arc::clone(&self.active_snapshots)),
         }
+    }
+
+    /// Take a snapshot of the latest committed state for a read-only operation.
+    /// Takes no lock, and never makes a writer conflict or wait.
+    #[inline]
+    pub fn read_snapshot(&self) -> ReadSnapshot {
+        self.read_holds.acquire(&self.visible_version)
     }
 
     /// Commit a transaction's buffered writes.
@@ -203,7 +210,7 @@ impl TransactionManager {
     {
         if txn.writes.is_empty() {
             txn.release();
-            return Ok(txn.snapshot);
+            return Ok(txn.version);
         }
 
         // Fingerprint our keys once, outside the lock.
@@ -252,14 +259,14 @@ impl TransactionManager {
         // The log no longer holds every commit since our snapshot: one we
         // conflict with may have been trimmed for capacity. Refuse rather than
         // risk a silent lost update.
-        if txn.snapshot < state.trimmed_through {
+        if txn.version < state.trimmed_through {
             return Err(Error::WriteConflict);
         }
 
         // Conflict check: any transaction committed AFTER our snapshot that wrote
         // one of our keys. Held continuously through publish — no relock window.
         for committed in state.committed_log.iter() {
-            if committed.commit_version <= txn.snapshot {
+            if committed.commit_version <= txn.version {
                 continue;
             }
             if sorted_intersect(&check_set, &committed.write_set)
@@ -292,7 +299,8 @@ impl TransactionManager {
             write_set: write_set.into_boxed_slice(),
         });
 
-        // Trim entries no longer needed for conflict detection.
+        // Trim entries no longer needed for conflict detection. Only
+        // transactions need them, so read holds do not count here.
         let min_active = self
             .active_snapshots
             .read()
@@ -323,6 +331,8 @@ impl TransactionManager {
         self.visible_version.store(commit_version, Ordering::Release);
         drop(state);
 
+        // Only after the publish: the log trim above depends on this hold (see
+        // `begin`).
         txn.release();
         Ok(commit_version)
     }
@@ -333,24 +343,49 @@ impl TransactionManager {
         txn.release();
     }
 
-    /// Returns the minimum active snapshot version, or u64::MAX if none active.
-    /// Used to decide which old versions can be garbage-collected during compaction.
-    pub fn min_active_snapshot(&self) -> u64 {
-        self.active_snapshots
-            .read()
-            .keys()
-            .copied()
-            .min()
-            .unwrap_or(u64::MAX)
+    /// The version garbage collection may work up to: for every key, the
+    /// newest version at or below it is the oldest one any read, in progress
+    /// or yet to start, can need.
+    ///
+    /// It is the minimum of every registered snapshot AND the visible version,
+    /// so it is a real version even when nothing is registered. The visible
+    /// version is loaded first, and both the order and including it matter: a
+    /// snapshot registered after its registry was looked at is missed here,
+    /// but reads at that version or later (see [`crate::snapshot`] for reads,
+    /// [`begin`](Self::begin) for transactions).
+    pub fn gc_horizon(&self) -> u64 {
+        let visible = self.visible_version.load(Ordering::SeqCst);
+        visible.min(self.min_active_snapshot())
     }
 
-    /// Observability: `(distinct snapshot versions held, total holds)`. A
-    /// steadily non-zero count with a growing `current_version() -
-    /// min_active_snapshot()` lag is the signature of a leaked/long-lived txn
-    /// pinning compaction GC.
+    /// The oldest snapshot held, by a transaction or a read, or `u64::MAX` if
+    /// there is none. For observing what is held; garbage collection must use
+    /// [`gc_horizon`](Self::gc_horizon), which also covers the snapshots taken
+    /// while it looks.
+    pub fn min_active_snapshot(&self) -> u64 {
+        let mut min = u64::MAX;
+        self.for_each_hold(|version, _| min = min.min(version));
+        min
+    }
+
+    /// Observability: `(distinct snapshot versions held, total holds)`, over
+    /// transactions and reads. A steadily non-zero count with a growing
+    /// `current_version() - min_active_snapshot()` lag is the signature of a
+    /// leaked/long-lived txn or snapshot pinning compaction GC.
     pub fn active_snapshot_stats(&self) -> (usize, u64) {
-        let guard = self.active_snapshots.read();
-        (guard.len(), guard.values().sum())
+        let (mut versions, mut holds) = (HashSet::new(), 0);
+        self.for_each_hold(|version, count| {
+            versions.insert(version);
+            holds += count;
+        });
+        (versions.len(), holds)
+    }
+
+    fn for_each_hold(&self, mut f: impl FnMut(u64, u64)) {
+        for (&version, &count) in self.active_snapshots.read().iter() {
+            f(version, count);
+        }
+        self.read_holds.for_each(f);
     }
 
     /// Current reader-visible version (latest fully-applied + published commit).
@@ -371,8 +406,19 @@ impl TransactionManager {
 /// transaction) calls [`end_statement`](Self::end_statement) after each one:
 /// from then on its reads see every write of its FINISHED statements, layered
 /// over the snapshot, but still never the writes of the statement in progress.
+///
+/// Dropping an unfinished transaction is an abort: its writes are discarded and
+/// its snapshot released, so no code path (early `?` return, `drop(txn)`, panic
+/// unwind) can pin [`TransactionManager::gc_horizon`].
 pub struct Transaction {
-    snapshot: u64,
+    /// The version of `snapshot`, which outlives it.
+    version: u64,
+    /// The snapshot this transaction reads at, registered in the manager's
+    /// active set; `Some` until the txn is finished (commit/abort) or dropped,
+    /// and released when the last reference goes. It owns no write path, so
+    /// dropping an unfinished txn can only release the snapshot — its buffered
+    /// writes are discarded, never applied.
+    snapshot: Option<Arc<ReadSnapshot>>,
     /// Buffered writes, insertion-ordered with at most one entry per key
     /// (last-write-wins via `index`). `None` = tombstone. Drives both the WAL
     /// append and the memtable apply at commit, from the same sequence.
@@ -395,26 +441,40 @@ pub struct Transaction {
     /// [`end_statement`](Self::end_statement) (so a single-statement
     /// transaction pays nothing and reads exactly as before).
     statements: Option<Statements>,
-    /// The live hold on `snapshot` in the manager's active set; `Some` until the
-    /// txn is finished (commit/abort) or dropped. `take()`-on-release makes the
-    /// release exactly-once across commit/abort/drop. It owns no write path, so
-    /// dropping an unfinished txn can only release the snapshot — its buffered
-    /// writes are discarded, never applied.
-    hold: Option<ActiveSnapshots>,
 }
 
 impl Transaction {
-    pub fn snapshot(&self) -> u64 {
+    /// The snapshot this transaction reads at, for the tree's `*_at` reads.
+    /// Clone the `Arc` to keep reading at it while writing to the transaction;
+    /// the hold then lasts until the clone is dropped too.
+    ///
+    /// # Panics
+    ///
+    /// If the transaction has been committed or aborted: its hold is released,
+    /// so compaction may have dropped the versions a read at it would need.
+    /// Take a new snapshot instead.
+    pub fn snapshot(&self) -> &Arc<ReadSnapshot> {
         self.snapshot
+            .as_ref()
+            .expect("read at the snapshot of a transaction that has committed or aborted")
     }
 
-    /// Release this txn's snapshot hold (idempotent — the second call is a
-    /// no-op, so commit/abort followed by drop never double-decrements a
-    /// refcount another txn shares).
+    /// [`snapshot`](Self::snapshot), or `None` if the transaction has been
+    /// committed or aborted.
+    pub(crate) fn live_snapshot(&self) -> Option<&Arc<ReadSnapshot>> {
+        self.snapshot.as_ref()
+    }
+
+    /// The version this transaction's snapshot was taken at. Unlike
+    /// [`snapshot`](Self::snapshot), available after it finished.
+    pub fn snapshot_version(&self) -> u64 {
+        self.version
+    }
+
+    /// Give up this txn's snapshot (idempotent: commit/abort followed by drop
+    /// releases once).
     fn release(&mut self) {
-        if let Some(active) = self.hold.take() {
-            release_hold(&active, self.snapshot);
-        }
+        self.snapshot = None;
     }
 
     /// Buffer a put for `key` (last write per key wins).
@@ -570,20 +630,6 @@ struct Statements {
     visible: Arc<StatementWrites>,
     /// Indices into `writes` written since the last `end_statement`.
     dirty: Vec<usize>,
-}
-
-impl Drop for Transaction {
-    /// An unfinished txn releases its snapshot hold here — the structural
-    /// guarantee that no code path (early `?` return, explicit `drop(txn)`,
-    /// panic unwind) can pin `min_active_snapshot()` forever. Buffered writes
-    /// are simply discarded (equivalent to abort): Drop has no apply path.
-    ///
-    /// No warning: dropping an unfinished read-write txn is the normal shape of
-    /// every engine `?` error path, and this crate carries no logging dep (the
-    /// old unconditional `eprintln!` here was stderr noise on each such error).
-    fn drop(&mut self) {
-        self.release();
-    }
 }
 
 #[cfg(test)]

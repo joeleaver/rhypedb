@@ -17,7 +17,7 @@ impl Vectorizer {
         let state_key = KeyBuilder::vector_state(type_id, object_id, field_id);
 
         let snapshot = self.storage.read_snapshot();
-        match self.storage.get_at(snapshot, &state_key)? {
+        match self.storage.get_at(&snapshot, &state_key)? {
             Some(data) if !data.is_empty() => Ok(VectorState::from(data[0])),
             _ => Ok(VectorState::Pending),
         }
@@ -31,7 +31,7 @@ impl Vectorizer {
         let prefix = KeyBuilder::queue_prefix();
         let pending = self
             .storage
-            .scan_prefix_at(snapshot, &prefix)
+            .scan_prefix_at(&snapshot, &prefix)
             .map(|e| e.len())
             .unwrap_or(0);
 

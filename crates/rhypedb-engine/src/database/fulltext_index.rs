@@ -2,6 +2,7 @@
 //! lookup, the indexed and stored words of an object, staging a write's
 //! posting changes, and `fulltext_search` / `fulltext_candidates`.
 
+use rhypedb_storage::ReadSnapshot;
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -75,7 +76,7 @@ impl DatabaseCore {
         for &id in ids {
             for ff in &ffs {
                 let key = ff.keys.doc(id);
-                if let Some(v) = self.storage.get_at(snapshot, &key)? {
+                if let Some(v) = self.storage.get_at(&snapshot, &key)? {
                     total = total.saturating_add(crate::fulltext::decode_doc_len(&v).unwrap_or(0) as u64);
                 }
             }
@@ -329,7 +330,7 @@ impl DatabaseCore {
                 let mut per_term: Vec<crate::fulltext::search::PostingList> = Vec::new();
                 let mut current_term: Option<Bytes> = None;
                 self.scan_fulltext_postings(
-                    snapshot,
+                    &snapshot,
                     &range,
                     limits,
                     &mut postings_scanned,
@@ -375,7 +376,7 @@ impl DatabaseCore {
                 // Positions decoded for a phrase word are charged as rows too, BEFORE they
                 // are decoded: a high-frequency document carries up to MAX_ANALYZED_WORDS.
                 self.scan_fulltext_postings(
-                    snapshot,
+                    &snapshot,
                     &prefix,
                     limits,
                     &mut postings_scanned,
@@ -441,7 +442,7 @@ impl DatabaseCore {
     #[allow(clippy::too_many_arguments)]
     fn scan_fulltext_postings(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         prefix: &Bytes,
         limits: crate::fulltext::FulltextLimits,
         postings_scanned: &mut u64,

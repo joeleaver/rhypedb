@@ -72,7 +72,7 @@ fn reconcile_re_enqueues_orphaned_pending_job_on_restart() {
         assert_eq!(claimed.len(), 1, "claim removes the queue entry");
         let snap = storage.read_snapshot();
         let q = storage
-            .scan_prefix_at(snap, &KeyBuilder::queue_prefix())
+            .scan_prefix_at(&snap, &KeyBuilder::queue_prefix())
             .unwrap();
         assert!(q.is_empty(), "queue is empty after the claim (the orphan window)");
         assert_eq!(
@@ -85,7 +85,7 @@ fn reconcile_re_enqueues_orphaned_pending_job_on_restart() {
     let vz2 = Vectorizer::new(Arc::clone(&storage), schema, type_ids, field_ids).unwrap();
     let snap = storage.read_snapshot();
     let q = storage
-        .scan_prefix_at(snap, &KeyBuilder::queue_prefix())
+        .scan_prefix_at(&snap, &KeyBuilder::queue_prefix())
         .unwrap();
     assert_eq!(q.len(), 1, "reconcile re-enqueued the orphaned Pending job");
     let job = VectorizeJob::deserialize(&q[0].1).unwrap();
@@ -125,7 +125,7 @@ fn reconcile_does_not_double_enqueue_a_still_queued_job() {
     let _vz2 = Vectorizer::new(Arc::clone(&storage), schema, type_ids, field_ids).unwrap();
     let snap = storage.read_snapshot();
     let q = storage
-        .scan_prefix_at(snap, &KeyBuilder::queue_prefix())
+        .scan_prefix_at(&snap, &KeyBuilder::queue_prefix())
         .unwrap();
     assert_eq!(
         q.len(),
@@ -163,13 +163,13 @@ fn reconcile_skips_and_cleans_orphan_for_missing_object() {
     let _vz2 = Vectorizer::new(Arc::clone(&storage), schema, type_ids, field_ids).unwrap();
     let snap = storage.read_snapshot();
     let q = storage
-        .scan_prefix_at(snap, &KeyBuilder::queue_prefix())
+        .scan_prefix_at(&snap, &KeyBuilder::queue_prefix())
         .unwrap();
     assert!(q.is_empty(), "must not re-enqueue a job for a missing object");
     // The stale Pending state key (type 1, object 7, field 3) was cleaned up.
     let state_key = KeyBuilder::vector_state(1, 7, 3);
     assert!(
-        storage.get_at(snap, &state_key).unwrap().is_none(),
+        storage.get_at(&snap, &state_key).unwrap().is_none(),
         "stale orphan state should be cleaned up"
     );
 }

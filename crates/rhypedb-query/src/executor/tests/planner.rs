@@ -407,7 +407,7 @@ fn planner_unique_probe_excludes_non_eq_and_non_unique() {
     let snap = db.read_snapshot();
     // Non-Eq on a @unique field is not a point lookup.
     assert!(
-        unique_eq_probe(&db, snap, "Person", &predicate_of(r#"Person.filter(.slug > "a")"#))
+        unique_eq_probe(&db, &snap, "Person", &predicate_of(r#"Person.filter(.slug > "a")"#))
             .unwrap()
             .is_none()
     );
@@ -415,7 +415,7 @@ fn planner_unique_probe_excludes_non_eq_and_non_unique() {
     assert!(
         unique_eq_probe(
             &db,
-            snap,
+            &snap,
             "Person",
             &predicate_of(r#"Person.filter(.country == "US")"#)
         )
@@ -439,7 +439,7 @@ fn planner_unique_probe_excludes_float_eq_negative_zero() {
 
     let q = r#"M.filter(.ratio == 0.0)"#;
     assert!(
-        unique_eq_probe(&db, db.read_snapshot(), "M", &predicate_of(q))
+        unique_eq_probe(&db, &db.read_snapshot(), "M", &predicate_of(q))
             .unwrap()
             .is_none(),
         "float @unique Eq must be excluded from the unique probe"

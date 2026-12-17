@@ -41,7 +41,7 @@ impl DatabaseCore {
         let snapshot = self.storage.read_snapshot();
         let entries = self
             .storage
-            .scan_prefix_at(snapshot, &scan.prefix(source_id))?;
+            .scan_prefix_at(&snapshot, &scan.prefix(source_id))?;
 
         let mut out: Vec<(u64, Option<u64>)> = Vec::with_capacity(entries.len());
         let mut unresolved: Vec<usize> = Vec::new();
@@ -61,7 +61,7 @@ impl DatabaseCore {
         }
         if !unresolved.is_empty() {
             let ids: Vec<u64> = unresolved.iter().map(|&i| out[i].0).collect();
-            let peers = self.to_one_targets_at(snapshot, peer_rel.rel_id, &ids)?;
+            let peers = self.to_one_targets_at(&snapshot, peer_rel.rel_id, &ids)?;
             for (i, peer_id) in unresolved.into_iter().zip(peers) {
                 out[i].1 = peer_id;
             }
@@ -115,7 +115,7 @@ impl DatabaseCore {
         let snapshot = self.storage.read_snapshot();
         let entries = self
             .storage
-            .scan_prefix_at(snapshot, &scan.prefix(source_id))?;
+            .scan_prefix_at(&snapshot, &scan.prefix(source_id))?;
         let cover_name = format!("{}__cover", query.peer);
         let cover_v_name = format!("{}__cover_v", query.peer);
 
@@ -160,7 +160,7 @@ impl DatabaseCore {
         }
         if !unresolved.is_empty() {
             for peer_id in self
-                .to_one_targets_at(snapshot, peer_rel.rel_id, &unresolved)?
+                .to_one_targets_at(&snapshot, peer_rel.rel_id, &unresolved)?
                 .into_iter()
                 .flatten()
             {
@@ -180,7 +180,7 @@ impl DatabaseCore {
             .filter(|(_, copy)| copy.is_none())
             .map(|(id, _)| *id)
             .collect();
-        let stale_blobs = self.multi_get_objects_at(snapshot, peer_type_id, &stale)?;
+        let stale_blobs = self.multi_get_objects_at(&snapshot, peer_type_id, &stale)?;
 
         let mut candidates: Vec<(Option<Value>, u64, Bytes)> = Vec::with_capacity(peers.len());
         for (id, copy) in peers {

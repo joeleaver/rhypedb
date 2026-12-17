@@ -2,6 +2,7 @@
 //! lazy, at a snapshot), and decoding a raw object blob.
 
 use bytes::Bytes;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
@@ -19,7 +20,7 @@ impl DatabaseCore {
         let snapshot = self.storage.read_snapshot();
         let data =
             self.storage
-                .get_at(snapshot, &key)?
+                .get_at(&snapshot, &key)?
                 .ok_or_else(|| EngineError::ObjectNotFound {
                     type_name: type_name.into(),
                     object_id,
@@ -44,7 +45,7 @@ impl DatabaseCore {
     /// of a traversal, a missing target is "the edge pointed to a deleted
     /// object" and should drop silently, not abort the whole query.
     pub fn get_many(&self, type_name: &str, ids: &[u64]) -> EngineResult<Vec<Object>> {
-        self.get_many_at(self.storage.read_snapshot(), type_name, ids)
+        self.get_many_at(&self.storage.read_snapshot(), type_name, ids)
     }
 
     /// [`get_many`](Self::get_many) reading at a CALLER-supplied snapshot. Used
@@ -54,7 +55,7 @@ impl DatabaseCore {
     /// index data.
     pub fn get_many_at(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         ids: &[u64],
     ) -> EngineResult<Vec<Object>> {
@@ -74,7 +75,7 @@ impl DatabaseCore {
         ids: &[u64],
         fields: &[&str],
     ) -> EngineResult<Vec<Object>> {
-        self.get_many_decoded(self.storage.read_snapshot(), type_name, ids, |data| {
+        self.get_many_decoded(&self.storage.read_snapshot(), type_name, ids, |data| {
             deserialize_fields_projected(data, fields)
         })
     }
@@ -97,7 +98,7 @@ impl DatabaseCore {
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        let blobs = self.multi_get_objects_at(self.storage.read_snapshot(), type_id, &sorted)?;
+        let blobs = self.multi_get_objects_at(&self.storage.read_snapshot(), type_id, &sorted)?;
         let mut out = Columns {
             width: fields.len(),
             ids: Vec::with_capacity(sorted.len()),
@@ -114,7 +115,7 @@ impl DatabaseCore {
 
     fn get_many_decoded(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         ids: &[u64],
         decode: impl Fn(&Bytes) -> FieldMap,
@@ -165,7 +166,7 @@ impl DatabaseCore {
         sorted.dedup();
 
         let snapshot = self.storage.read_snapshot();
-        let values = self.multi_get_objects_at(snapshot, type_id, &sorted)?;
+        let values = self.multi_get_objects_at(&snapshot, type_id, &sorted)?;
 
         // While a field-type migration is in flight, the `o:` blob carries
         // `<field>__shadow` siblings the wire path must never ship. The lazy
@@ -245,7 +246,7 @@ impl DatabaseCore {
         let snapshot = self.storage.read_snapshot();
         let data =
             self.storage
-                .get_at(snapshot, &key)?
+                .get_at(&snapshot, &key)?
                 .ok_or_else(|| EngineError::ObjectNotFound {
                     type_name: type_name.into(),
                     object_id,
@@ -266,7 +267,7 @@ impl DatabaseCore {
     /// buffer instead of one allocation per id.
     pub(super) fn multi_get_objects_at(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_id: u64,
         ids: &[u64],
     ) -> EngineResult<Vec<Option<Bytes>>> {

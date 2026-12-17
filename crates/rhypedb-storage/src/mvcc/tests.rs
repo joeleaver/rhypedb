@@ -68,7 +68,7 @@ fn read_only_transactions_always_commit() {
     let mut txn = tm.begin();
     // No writes buffered.
     let version = tm.commit(&mut txn, noop_apply).unwrap();
-    assert_eq!(version, txn.snapshot());
+    assert_eq!(version, txn.snapshot_version());
     // A read-only commit consumes no version.
     assert_eq!(tm.current_version(), 0);
 }
@@ -99,7 +99,7 @@ fn min_active_snapshot_tracking() {
     let tm = TransactionManager::new();
     let txn1 = tm.begin();
     let _txn2 = tm.begin();
-    assert_eq!(tm.min_active_snapshot(), txn1.snapshot());
+    assert_eq!(tm.min_active_snapshot(), txn1.snapshot_version());
 }
 
 #[test]
@@ -139,11 +139,11 @@ fn shared_snapshot_refcount_survives_one_drop() {
     let tm = TransactionManager::new();
     let a = tm.begin();
     let b = tm.begin();
-    assert_eq!(a.snapshot(), b.snapshot());
+    assert_eq!(a.snapshot_version(), b.snapshot_version());
     assert_eq!(tm.active_snapshot_stats(), (1, 2));
     drop(a);
     // b still holds the shared snapshot value.
-    assert_eq!(tm.min_active_snapshot(), b.snapshot());
+    assert_eq!(tm.min_active_snapshot(), b.snapshot_version());
     assert_eq!(tm.active_snapshot_stats(), (1, 1));
     drop(b);
     assert_eq!(tm.min_active_snapshot(), u64::MAX);
@@ -170,7 +170,7 @@ fn commit_or_abort_then_drop_releases_exactly_once() {
     drop(aborted);
 
     assert_eq!(tm.active_snapshot_stats(), (1, 1));
-    assert_eq!(tm.min_active_snapshot(), witness.snapshot());
+    assert_eq!(tm.min_active_snapshot(), witness.snapshot_version());
     drop(witness);
     assert_eq!(tm.min_active_snapshot(), u64::MAX);
 }
@@ -406,4 +406,63 @@ fn a_later_checked_write_of_the_key_is_checked_again() {
         checked_last(&mut fg);
         assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
     }
+}
+
+/// `begin` must read its snapshot under the lock it registers it with. Here it
+/// is held up at that lock while a commit is published: a snapshot read before
+/// the lock would be older than one the commit's log trim, or a compaction,
+/// had already stopped protecting. (The sleep only gives a `begin` that reads
+/// too early time to do so; correct code passes at any timing.)
+#[test]
+fn begin_reads_its_snapshot_under_the_active_set_lock() {
+    let tm = TransactionManager::recover_at_version(10);
+    std::thread::scope(|s| {
+        let active = tm.active_snapshots.write();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let tm = &tm;
+        let begun = s.spawn(move || {
+            started.send(()).unwrap();
+            tm.begin()
+        });
+        has_started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tm.visible_version.store(11, Ordering::Release);
+        drop(active);
+
+        let txn = begun.join().unwrap();
+        assert_eq!(txn.snapshot_version(), 11);
+        assert_eq!(tm.min_active_snapshot(), 11);
+    });
+}
+
+/// A read hold costs writers nothing: the conflict log is trimmed as if it
+/// were not there, and only real conflicts fail. (A transaction's snapshot
+/// does keep the log's entries: it needs them to commit.)
+#[test]
+fn a_read_hold_neither_keeps_the_conflict_log_nor_fails_writers() {
+    let tm = TransactionManager::new();
+    let commit = |key: &'static str| {
+        let mut txn = tm.begin();
+        txn.record_put(Bytes::from(key), Bytes::from("v"));
+        tm.commit(&mut txn, noop_apply).unwrap();
+    };
+    commit("k");
+    let held = tm.read_snapshot();
+    for _ in 0..1000 {
+        commit("k");
+    }
+    let logged = tm.commit_mu.lock().committed_log.len();
+    assert!(logged <= 2, "the log kept {logged} commits");
+    assert_eq!(tm.gc_horizon(), held.version());
+
+    let (mut a, mut b, mut c) = (tm.begin(), tm.begin(), tm.begin());
+    a.record_put(Bytes::from("k"), Bytes::from("a"));
+    b.record_put(Bytes::from("k"), Bytes::from("b"));
+    c.record_put(Bytes::from("other"), Bytes::from("c"));
+    tm.commit(&mut a, noop_apply).unwrap();
+    assert!(matches!(
+        tm.commit(&mut b, noop_apply),
+        Err(Error::WriteConflict)
+    ));
+    tm.commit(&mut c, noop_apply).unwrap();
 }

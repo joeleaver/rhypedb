@@ -278,11 +278,11 @@ fn try_filter_scan_routes_datetime_literals() {
     let snap = db.read_snapshot();
     // Int and RFC 3339 string literals push down (Some) and find the 3 rows > 0.
     let pushed_int =
-        try_filter_scan(&db, snap, "Event", &compare(Literal::Int(0)), None).unwrap();
+        try_filter_scan(&db, &snap, "Event", &compare(Literal::Int(0)), None).unwrap();
     assert_eq!(pushed_int.as_ref().map(|v| v.len()), Some(3));
     let pushed_str = try_filter_scan(
         &db,
-        snap,
+        &snap,
         "Event",
         &compare(Literal::String("1970-01-01T00:00:00Z".into())),
         None,
@@ -299,7 +299,7 @@ fn try_filter_scan_routes_datetime_literals() {
         Literal::Null,
     ] {
         assert!(
-            try_filter_scan(&db, snap, "Event", &compare(lit.clone()), None)
+            try_filter_scan(&db, &snap, "Event", &compare(lit.clone()), None)
                 .unwrap()
                 .is_none(),
             "literal {lit:?} should fall back to the full scan"

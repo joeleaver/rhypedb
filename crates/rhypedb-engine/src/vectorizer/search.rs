@@ -143,7 +143,7 @@ impl Vectorizer {
                     let snapshot = self.storage.read_snapshot();
                     for (obj_id, _dist) in &candidates {
                         let obj_key = KeyBuilder::object(type_id, *obj_id);
-                        if let Ok(Some(data)) = self.storage.get_at(snapshot, &obj_key) {
+                        if let Ok(Some(data)) = self.storage.get_at(&snapshot, &obj_key) {
                             let fields = deserialize_fields(&data);
                             if let Some(Value::String(text)) = fields.get(&source_field) {
                                 candidate_texts.push((*obj_id, text.clone()));
@@ -330,7 +330,7 @@ impl Vectorizer {
             .map(|id| KeyBuilder::vector(type_id, *id, field_id))
             .collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(|b| b.as_ref()).collect();
-        let vals = self.storage.multi_get_at(snapshot, &key_refs).ok()?;
+        let vals = self.storage.multi_get_at(&snapshot, &key_refs).ok()?;
 
         let mut scored: Vec<(u64, f32)> = ids
             .iter()

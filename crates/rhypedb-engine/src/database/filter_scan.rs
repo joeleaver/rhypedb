@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use rhypedb_schema::{FieldType, ScalarType};
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
@@ -46,7 +47,7 @@ impl DatabaseCore {
         limit: Option<usize>,
     ) -> EngineResult<Vec<Object>> {
         self.filter_scan_at(
-            self.storage.read_snapshot(),
+            &self.storage.read_snapshot(),
             type_name,
             field_name,
             op,
@@ -63,7 +64,7 @@ impl DatabaseCore {
     #[allow(clippy::too_many_arguments)]
     pub fn filter_scan_at(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         field_name: &str,
         op: rhypedb_storage::zone::CompareOp,
@@ -243,7 +244,7 @@ impl DatabaseCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn filter_scan_via_index(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         type_id: u64,
         field_id: u64,
@@ -356,7 +357,7 @@ impl DatabaseCore {
     /// the post-strip value the old `scan_type` path saw.
     pub(super) fn filter_scan_fallback<F>(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         field_name: &str,
         limit: Option<usize>,

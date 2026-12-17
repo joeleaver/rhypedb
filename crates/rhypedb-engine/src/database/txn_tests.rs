@@ -86,7 +86,7 @@ fn a_message_its_content_and_its_label_commit_as_one() {
     assert_eq!(tx.len(), 3);
     let done = tx.commit().unwrap();
 
-    assert_eq!(done.version, db.storage.read_snapshot());
+    assert_eq!(done.version, db.head_version());
     assert!(matches!(&done.results[0], TxnOpResult::Created(o) if o.id == message));
     assert!(matches!(&done.results[1], TxnOpResult::Created(o) if o.id == content));
     assert!(matches!(done.results[2], TxnOpResult::Linked));
@@ -148,14 +148,14 @@ fn a_failure_at_any_step_applies_nothing() {
             .unwrap()
             .id;
         let generation = db.object_version("Message", existing);
-        let before = db.storage.read_snapshot();
+        let before = db.head_version();
 
         let mut tx = db.write_txn();
         let want = failing_txn(&mut tx, fail_at, (inbox, existing));
         let err = tx.commit().unwrap_err();
         assert_eq!(err.to_string(), want.to_string(), "fail_at {fail_at}");
 
-        assert_eq!(db.storage.read_snapshot(), before, "fail_at {fail_at}: nothing committed");
+        assert_eq!(db.head_version(), before, "fail_at {fail_at}: nothing committed");
         assert_eq!(field(&db, "Message", existing, "subject"), Some(s("original text")));
         assert!(db.get_link_ids("Message", existing, "labels").unwrap().is_empty());
         // The in-memory generation bump of the update was rolled back.
@@ -377,8 +377,8 @@ fn concurrent_transactions_are_never_seen_half_done() {
             let mut checks = 0;
             while !done.load(Ordering::Acquire) || checks == 0 {
                 let at = db.storage.read_snapshot();
-                let count = |t| db.storage.count_prefix_at(at, &KeyBuilder::object_prefix(t)).unwrap();
-                assert_eq!(count(message_t), count(content_t), "a half-applied transaction at {at}");
+                let count = |t| db.storage.count_prefix_at(&at, &KeyBuilder::object_prefix(t)).unwrap();
+                assert_eq!(count(message_t), count(content_t), "a half-applied transaction at {at:?}");
                 checks += 1;
             }
         });
@@ -450,10 +450,10 @@ fn an_empty_transaction_commits_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     label(&db, "inbox");
-    let before = db.storage.read_snapshot();
+    let before = db.head_version();
     let tx = db.write_txn();
     assert!(tx.is_empty());
     let done = tx.commit().unwrap();
     assert!(done.results.is_empty());
-    assert_eq!(db.storage.read_snapshot(), before);
+    assert_eq!(db.head_version(), before);
 }

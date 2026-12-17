@@ -77,14 +77,14 @@ pub(crate) fn verify_recovered(
         db2.commit(&mut t).unwrap();
     }
     assert_eq!(
-        db2.get_at(db2.read_snapshot(), sentinel).unwrap().as_deref(),
+        db2.get_at(&db2.read_snapshot(), sentinel).unwrap().as_deref(),
         Some(&b"durable"[..])
     );
     drop(db2);
 
     let db3 = LsmTree::open(harness_config(dir)).unwrap();
     assert_eq!(
-        db3.get_at(db3.read_snapshot(), sentinel).unwrap().as_deref(),
+        db3.get_at(&db3.read_snapshot(), sentinel).unwrap().as_deref(),
         Some(&b"durable"[..]),
         "post-recovery commit lost on reopen — torn WAL tail not cleaned (seed={seed} site={site:?})"
     );

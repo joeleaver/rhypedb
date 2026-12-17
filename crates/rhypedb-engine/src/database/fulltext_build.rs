@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use bytes::Bytes;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 
@@ -172,7 +173,12 @@ pub(super) struct FulltextOpenPlan {
     pub(super) tasks: Vec<FulltextTask>,
 }
 
-fn read_marker(storage: &LsmTree, snapshot: u64, type_id: u64, field_id: u64) -> EngineResult<Option<BuildMarker>> {
+fn read_marker(
+    storage: &LsmTree,
+    snapshot: &ReadSnapshot,
+    type_id: u64,
+    field_id: u64,
+) -> EngineResult<Option<BuildMarker>> {
     Ok(storage
         .get_at(snapshot, &KeyBuilder::catalog_fulltext_marker(type_id, field_id))?
         .and_then(|v| BuildMarker::decode(&v)))

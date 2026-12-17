@@ -5,6 +5,7 @@
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_schema::{FieldType, Schema};
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 
@@ -159,7 +160,7 @@ pub(crate) fn run_migrations(
 
     // STEP 1: read current applied count.
     let snap = storage.read_snapshot();
-    let current_version = match storage.get_at(snap, &KeyBuilder::catalog_migration_version())? {
+    let current_version = match storage.get_at(&snap, &KeyBuilder::catalog_migration_version())? {
         Some(bytes) => {
             if bytes.len() != 8 {
                 return Err(EngineError::Catalog(CatalogError::Truncated {
@@ -189,7 +190,7 @@ pub(crate) fn run_migrations(
         if ord >= current_version {
             break;
         }
-        let applied = read_migration_log_entry(storage, snap, ord)?;
+        let applied = read_migration_log_entry(storage, &snap, ord)?;
         if applied.name != mig.name {
             return Err(EngineError::Catalog(CatalogError::MigrationNameMismatch {
                 ordinal: ord,
@@ -198,6 +199,9 @@ pub(crate) fn run_migrations(
             }));
         }
     }
+
+    // A migration can rewrite a whole type, and reads at its own snapshots.
+    drop(snap);
 
     // STEP 4: apply pending migrations.
     let mut report = MigrationLogReport {
@@ -249,7 +253,7 @@ pub(crate) fn run_migrations(
 
 fn read_migration_log_entry(
     storage: &LsmTree,
-    snap: u64,
+    snap: &ReadSnapshot,
     ordinal: u64,
 ) -> EngineResult<AppliedMigration> {
     let raw = storage

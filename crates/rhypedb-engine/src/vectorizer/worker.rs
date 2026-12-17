@@ -216,7 +216,7 @@ impl Vectorizer {
                 let job = &claimed.0;
                 let text = self.type_ids.get(&job.type_name).and_then(|type_id| {
                     let obj_key = KeyBuilder::object(*type_id, job.object_id);
-                    let data = self.storage.get_at(snapshot, &obj_key).ok()??;
+                    let data = self.storage.get_at(&snapshot, &obj_key).ok()??;
                     match deserialize_fields(&data).remove(&job.source_field)? {
                         Value::String(s) => Some(s),
                         _ => None,
@@ -227,6 +227,8 @@ impl Vectorizer {
                     None => textless.push(claimed.clone()),
                 }
             }
+            // Embedding can take long, and reads nothing more here.
+            drop(snapshot);
 
             // Jobs dropped above are orphans NOW (object deleted, or source
             // cleared / no longer a string — a job is staged in its object's

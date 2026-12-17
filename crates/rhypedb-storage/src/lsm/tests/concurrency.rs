@@ -44,13 +44,13 @@ fn compaction_preserves_concurrently_flushed_data() {
         let snap = tree.read_snapshot();
         let mut miss_single = 0;
         for id in 0..n {
-            if tree.get_at(snap, &key(id)).unwrap().is_none() {
+            if tree.get_at(&snap, &key(id)).unwrap().is_none() {
                 miss_single += 1;
             }
         }
         let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
         let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-        let batch = tree.multi_get_at(snap, &refs).unwrap();
+        let batch = tree.multi_get_at(&snap, &refs).unwrap();
         let miss_batch = batch.iter().filter(|v| v.is_none()).count();
         (miss_single, miss_batch)
     };
@@ -62,7 +62,7 @@ fn compaction_preserves_concurrently_flushed_data() {
     let (ms_settled, mb_settled) = count_misses();
     // Scans must also see every key (data is on disk, not just point-read).
     let snap = tree.read_snapshot();
-    let scanned = tree.scan_prefix_at(snap, b"v:").unwrap().len();
+    let scanned = tree.scan_prefix_at(&snap, b"v:").unwrap().len();
 
     assert_eq!(
         (ms_imm, mb_imm, ms_settled, mb_settled),
@@ -87,7 +87,7 @@ fn compaction_preserves_concurrently_flushed_data() {
     })
     .unwrap();
     let snap = reopened.read_snapshot();
-    let reopened_scanned = reopened.scan_prefix_at(snap, b"v:").unwrap().len();
+    let reopened_scanned = reopened.scan_prefix_at(&snap, b"v:").unwrap().len();
     assert_eq!(
         reopened_scanned, n as usize,
         "keys lost across reopen after background compaction"
@@ -188,7 +188,7 @@ fn concurrent_disjoint_writers_no_committed_loss() {
         let mut wrong = 0u64;
         for t in 0..THREADS {
             for l in 0..PER_THREAD {
-                match tree.get_at(snap, &key(t, l)).unwrap() {
+                match tree.get_at(&snap, &key(t, l)).unwrap() {
                     None => misses += 1,
                     Some(v) if v != val(t, l) => wrong += 1,
                     Some(_) => {}
@@ -207,7 +207,7 @@ fn concurrent_disjoint_writers_no_committed_loss() {
     // Quiesce compaction, then scan must also see every key.
     tree.wait_for_compaction();
     let snap = tree.read_snapshot();
-    let scanned = tree.scan_prefix_at(snap, b"o:").unwrap().len();
+    let scanned = tree.scan_prefix_at(&snap, b"o:").unwrap().len();
     assert_eq!(scanned, total, "scan lost committed keys");
 
     // Durability across reopen.
@@ -229,7 +229,7 @@ fn concurrent_disjoint_writers_no_committed_loss() {
         "concurrent disjoint writers lost/corrupted committed keys across reopen"
     );
     let snap = reopened.read_snapshot();
-    let scanned = reopened.scan_prefix_at(snap, b"o:").unwrap().len();
+    let scanned = reopened.scan_prefix_at(&snap, b"o:").unwrap().len();
     assert_eq!(scanned, total, "scan lost committed keys across reopen");
 }
 
@@ -302,7 +302,7 @@ fn concurrent_conflicting_writers_no_torn_values() {
     let snap = tree.read_snapshot();
     for k in 0..KEYS {
         let v = tree
-            .get_at(snap, &key(k))
+            .get_at(&snap, &key(k))
             .unwrap()
             .unwrap_or_else(|| panic!("key {k} missing after concurrent contention"));
         assert_eq!(v.len(), 3, "key {k} has a torn value: {v:?}");
@@ -346,7 +346,7 @@ fn aborted_txn_data_visibility_probe() {
 
     let snap = tree.read_snapshot();
     let visible = (0..200u64)
-        .filter(|&k| tree.get_at(snap, &key(k)).unwrap().is_some())
+        .filter(|&k| tree.get_at(&snap, &key(k)).unwrap().is_some())
         .count();
 
     // Buffered + dropped on abort → never visible.
@@ -385,7 +385,7 @@ fn aborted_txn_data_does_not_resurrect_after_later_commit() {
 
     let snap0 = tree.read_snapshot();
     assert!(
-        tree.get_at(snap0, ghost).unwrap().is_none(),
+        tree.get_at(&snap0, ghost).unwrap().is_none(),
         "ghost visible pre-commit"
     );
 
@@ -398,7 +398,7 @@ fn aborted_txn_data_does_not_resurrect_after_later_commit() {
     // The ghost stays gone — no resurrection.
     let snap1 = tree.read_snapshot();
     assert!(
-        tree.get_at(snap1, ghost).unwrap().is_none(),
+        tree.get_at(&snap1, ghost).unwrap().is_none(),
         "aborted ghost resurrected after a later commit (Step-B regression)"
     );
 }
@@ -441,7 +441,7 @@ fn same_key_conflict_loser_must_not_overwrite_committed_winner() {
     // The committed winner's value must survive — not the aborted loser's.
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, k).unwrap().as_deref(),
+        tree.get_at(&snap, k).unwrap().as_deref(),
         Some(&b"WINNER"[..]),
         "committed winner's value was overwritten by the aborted loser"
     );
@@ -473,7 +473,7 @@ fn same_key_multiple_writes_in_one_txn_last_wins_across_reopen() {
     tree.commit(&mut txn).unwrap();
 
     let snap = tree.read_snapshot();
-    assert_eq!(tree.get_at(snap, k).unwrap().as_deref(), Some(&b"v2"[..]));
+    assert_eq!(tree.get_at(&snap, k).unwrap().as_deref(), Some(&b"v2"[..]));
 
     // Reopen → replay the WAL → same final value.
     drop(tree);
@@ -489,7 +489,7 @@ fn same_key_multiple_writes_in_one_txn_last_wins_across_reopen() {
     .unwrap();
     let snap = reopened.read_snapshot();
     assert_eq!(
-        reopened.get_at(snap, k).unwrap().as_deref(),
+        reopened.get_at(&snap, k).unwrap().as_deref(),
         Some(&b"v2"[..]),
         "last-write-wins not preserved across WAL replay"
     );
@@ -546,9 +546,9 @@ fn multi_record_txn_atomic_across_reopen_with_concurrent_flush() {
     .unwrap();
     let snap = reopened.read_snapshot();
     for t in 0..TXNS {
-        let p = reopened.get_at(snap, &pk(t)).unwrap().is_some();
-        let a = reopened.get_at(snap, &i1(t)).unwrap().is_some();
-        let b = reopened.get_at(snap, &i2(t)).unwrap().is_some();
+        let p = reopened.get_at(&snap, &pk(t)).unwrap().is_some();
+        let a = reopened.get_at(&snap, &i1(t)).unwrap().is_some();
+        let b = reopened.get_at(&snap, &i2(t)).unwrap().is_some();
         assert!(
             p == a && a == b,
             "txn {t} torn across reopen: p={p} i1={a} i2={b}"
@@ -556,7 +556,7 @@ fn multi_record_txn_atomic_across_reopen_with_concurrent_flush() {
     }
     // All txns committed cleanly (no crash injected), so all must be present.
     assert!(
-        reopened.get_at(snap, &pk(TXNS - 1)).unwrap().is_some(),
+        reopened.get_at(&snap, &pk(TXNS - 1)).unwrap().is_some(),
         "committed txns lost across reopen"
     );
 }

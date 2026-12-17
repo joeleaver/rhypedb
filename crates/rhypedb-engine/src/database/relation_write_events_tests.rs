@@ -133,7 +133,7 @@ fn create_with_an_inline_relation_publishes_the_targets_inverse_link() {
         ]
     );
     assert_one_commit(&events, Some(7));
-    assert_eq!(events[0].version, db.storage.read_snapshot());
+    assert_eq!(events[0].version, db.head_version());
     // Each end's fields as of the commit: the target's own, the new post's.
     let alice_event = events.iter().find(|e| e.type_name == "User").unwrap();
     assert_eq!(field(&alice_event.fields, "name"), Some("alice"));

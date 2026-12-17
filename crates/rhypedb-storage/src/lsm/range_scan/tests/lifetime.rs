@@ -59,9 +59,9 @@ fn the_scan_holds_the_snapshot_until_it_ends() {
     // Dropped early, read to the end, and over an empty range.
     for (rows, upper) in [(1, Unbounded), (3, Unbounded), (1, Bound::Excluded(&b""[..]))] {
         let mut txn = tree.begin_txn();
-        let snapshot = txn.snapshot();
+        let snapshot = txn.snapshot_version();
         let mut scan = tree.scan_range(&txn, Unbounded, upper, FORWARD).unwrap();
-        assert_eq!(held(&tree), 2);
+        assert_eq!(held(&tree), 1);
         tree.abort(&mut txn);
         drop(txn);
         assert_eq!(tree.txn_manager().min_active_snapshot(), snapshot);
@@ -80,13 +80,16 @@ fn compaction_keeps_the_held_versions() {
     write(&tree, [("a", Some("old"))]);
     tree.flush().unwrap();
     let txn = tree.begin_txn();
-    let snapshot = txn.snapshot();
+    let snapshot = txn.snapshot_version();
     let scan = tree.scan_range(&txn, Unbounded, Unbounded, FORWARD).unwrap();
     drop(txn);
     write(&tree, [("a", Some("new"))]);
     tree.flush().unwrap();
     tree.compact().unwrap();
-    assert_eq!(tree.get_at(snapshot, b"a").unwrap().as_deref(), Some(&b"old"[..]));
+    let view = tree.levels();
+    let [sst] = &view.ssts[..] else { panic!("compacted into one file") };
+    let kept = sst.get_versioned(b"a", snapshot).unwrap();
+    assert_eq!(kept, Some(Some(Bytes::from_static(b"old"))));
     drop(scan);
 }
 

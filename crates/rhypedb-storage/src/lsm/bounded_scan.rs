@@ -15,6 +15,7 @@ use bytes::Bytes;
 
 use super::LsmTree;
 use crate::Result;
+use crate::snapshot::ReadSnapshot;
 
 /// One bounded, tombstone-aware step of a resumable range scan
 /// (`LsmTree::scan_chunk_raw`). Built for chunked work that must walk an
@@ -47,7 +48,7 @@ pub struct ChunkScan {
 }
 impl LsmTree {
     /// Bounded prefix scan: the first `max_live` LIVE user keys under
-    /// `prefix` (each at its latest version visible at `version`), ascending.
+    /// `prefix` (each at its latest version visible at `snapshot`), ascending.
     /// Built for `LIMIT N` push-down on secondary indexes, whose keys sort by
     /// (encoded value, object id).
     ///
@@ -58,11 +59,11 @@ impl LsmTree {
     /// never the whole prefix (see [`LsmTree::scan_from_at_limited`]).
     pub fn scan_prefix_at_limited(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         max_live: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_from_at_limited(version, prefix, prefix, max_live)
+        self.scan_from_at_limited(snapshot, prefix, prefix, max_live)
     }
 
     /// Seek-then-scan bounded range scan: the first `max_live` LIVE user keys
@@ -81,7 +82,7 @@ impl LsmTree {
     /// O(log run) steps rather than one tiny step per tombstone.
     pub fn scan_from_at_limited(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         start_user_key: &[u8],
         max_live: usize,
@@ -93,7 +94,7 @@ impl LsmTree {
         let mut start = Bytes::copy_from_slice(start_user_key);
         let mut window = max_live;
         loop {
-            let chunk = self.scan_chunk_raw(version, prefix, &start, window)?;
+            let chunk = self.scan_chunk_raw(snapshot, prefix, &start, window)?;
             let met_tombstones = chunk.visited - chunk.live.len();
             let missing = max_live - out.len();
             out.extend(chunk.live.into_iter().take(missing));
@@ -127,7 +128,7 @@ impl LsmTree {
     /// debug-build guard that enforces it.
     pub fn scan_chunk_raw(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         start_user_key: &[u8],
         max_distinct: usize,
@@ -140,6 +141,7 @@ impl LsmTree {
                 visited: 0,
             });
         }
+        let version = snapshot.version();
         let mut merged: std::collections::BTreeMap<Bytes, Option<Bytes>> =
             std::collections::BTreeMap::new();
         // A source is "saturated" when it returns a full `max_distinct`

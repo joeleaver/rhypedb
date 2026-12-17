@@ -35,15 +35,15 @@ fn snapshot_to_roundtrip_reopens_with_same_data() {
     let restored = LsmTree::open(test_config(snap_dir.path())).unwrap();
     let s = restored.read_snapshot();
     assert_eq!(
-        restored.get_at(s, b"k:a").unwrap().as_deref(),
+        restored.get_at(&s, b"k:a").unwrap().as_deref(),
         Some(&b"va"[..])
     );
     assert_eq!(
-        restored.get_at(s, b"k:b").unwrap().as_deref(),
+        restored.get_at(&s, b"k:b").unwrap().as_deref(),
         Some(&b"vb"[..])
     );
     assert_eq!(
-        restored.get_at(s, b"k:c").unwrap().as_deref(),
+        restored.get_at(&s, b"k:c").unwrap().as_deref(),
         Some(&b"vc"[..])
     );
 }
@@ -75,11 +75,11 @@ fn snapshot_is_independent_point_in_time() {
     let restored = LsmTree::open(test_config(snap_dir.path())).unwrap();
     let s = restored.read_snapshot();
     assert_eq!(
-        restored.get_at(s, b"k:1").unwrap().as_deref(),
+        restored.get_at(&s, b"k:1").unwrap().as_deref(),
         Some(&b"before"[..])
     );
     assert_eq!(
-        restored.get_at(s, b"k:2").unwrap(),
+        restored.get_at(&s, b"k:2").unwrap(),
         None,
         "a write made AFTER the snapshot must not appear in it"
     );
@@ -124,7 +124,7 @@ fn prefix_family() -> Vec<Vec<u8>> {
 
 /// Writes v1 of every key, then v2 of every key, recording the snapshot
 /// between them. Returns (snapshot after v1, snapshot after v2).
-fn write_prefix_family(tree: &LsmTree, keys: &[Vec<u8>]) -> (u64, u64) {
+fn write_prefix_family(tree: &LsmTree, keys: &[Vec<u8>]) -> (ReadSnapshot, ReadSnapshot) {
     for k in keys {
         let mut txn = tree.begin_txn();
         let mut v = b"v1:".to_vec();
@@ -143,7 +143,7 @@ fn write_prefix_family(tree: &LsmTree, keys: &[Vec<u8>]) -> (u64, u64) {
     (s1, tree.read_snapshot())
 }
 
-fn expect_family(tree: &LsmTree, keys: &[Vec<u8>], snap: u64, tag: &str, ctx: &str) {
+fn expect_family(tree: &LsmTree, keys: &[Vec<u8>], snap: &ReadSnapshot, tag: &str, ctx: &str) {
     let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
     let batch = tree.multi_get_at(snap, &refs).unwrap();
     for (i, k) in keys.iter().enumerate() {
@@ -153,12 +153,12 @@ fn expect_family(tree: &LsmTree, keys: &[Vec<u8>], snap: u64, tag: &str, ctx: &s
         assert_eq!(
             got.as_deref(),
             Some(want.as_slice()),
-            "{ctx}: get_at({k:?}) at snapshot {snap}"
+            "{ctx}: get_at({k:?}) at {snap:?}"
         );
         assert_eq!(
             batch[i].as_deref(),
             Some(want.as_slice()),
-            "{ctx}: multi_get_at[{k:?}] at snapshot {snap}"
+            "{ctx}: multi_get_at[{k:?}] at {snap:?}"
         );
     }
     // A key nobody wrote, sitting inside the family's range, stays a miss.
@@ -178,27 +178,24 @@ fn check_prefix_family(compression: SstCompression) {
     let keys = prefix_family();
     let (s1, s2) = write_prefix_family(&tree, &keys);
 
-    expect_family(&tree, &keys, s1, "v1:", "memtable");
-    expect_family(&tree, &keys, s2, "v2:", "memtable");
+    expect_family(&tree, &keys, &s1, "v1:", "memtable");
+    expect_family(&tree, &keys, &s2, "v2:", "memtable");
 
     tree.flush().unwrap();
-    expect_family(&tree, &keys, s1, "v1:", "one SST");
-    expect_family(&tree, &keys, s2, "v2:", "one SST");
+    expect_family(&tree, &keys, &s1, "v1:", "one SST");
+    expect_family(&tree, &keys, &s2, "v2:", "one SST");
 
-    // Pin s2 with a live transaction so compaction must keep the versions
-    // it sees (unpinned old versions are legitimately GC'd).
-    let pin = tree.begin_txn();
-    assert_eq!(pin.snapshot(), s2);
+    // Compaction below must keep what s2 sees: the snapshot holds it.
     // Reverse order of writes into a second SST, then merge both.
     let rev: Vec<Vec<u8>> = keys.iter().rev().cloned().collect();
     let (_, s3) = write_prefix_family(&tree, &rev);
     tree.flush().unwrap();
-    expect_family(&tree, &keys, s2, "v2:", "two SSTs, old snapshot");
-    expect_family(&tree, &keys, s3, "v2:", "two SSTs");
+    expect_family(&tree, &keys, &s2, "v2:", "two SSTs, old snapshot");
+    expect_family(&tree, &keys, &s3, "v2:", "two SSTs");
+    drop(s1);
     tree.compact().unwrap();
-    expect_family(&tree, &keys, s2, "v2:", "compacted, old snapshot");
-    expect_family(&tree, &keys, s3, "v2:", "compacted");
-    drop(pin);
+    expect_family(&tree, &keys, &s2, "v2:", "compacted, old snapshot");
+    expect_family(&tree, &keys, &s3, "v2:", "compacted");
     drop(tree);
 
     let mut cfg = test_config(dir.path());
@@ -207,7 +204,7 @@ fn check_prefix_family(compression: SstCompression) {
     expect_family(
         &reopened,
         &keys,
-        reopened.read_snapshot(),
+        &reopened.read_snapshot(),
         "v2:",
         "reopened",
     );
@@ -249,7 +246,7 @@ fn multi_get_at_prefix_families_across_blocks() {
         probe.push(b"k".to_vec()); // misses
         probe.push(b"k1000".to_vec());
         let refs: Vec<&[u8]> = probe.iter().map(|k| k.as_slice()).collect();
-        let got = tree.multi_get_at(snap, &refs).unwrap();
+        let got = tree.multi_get_at(&snap, &refs).unwrap();
         for (i, k) in probe.iter().enumerate() {
             let want = if i < keys.len() {
                 Some(k.as_slice())
@@ -258,7 +255,7 @@ fn multi_get_at_prefix_families_across_blocks() {
             };
             assert_eq!(got[i].as_deref(), want, "{compression:?} multi_get {k:?}");
             assert_eq!(
-                tree.get_at(snap, k).unwrap().as_deref(),
+                tree.get_at(&snap, k).unwrap().as_deref(),
                 want,
                 "{compression:?} get {k:?}"
             );
@@ -350,7 +347,7 @@ fn unbounded_scans_return_user_key_order_for_prefix_related_keys() {
     for flush in [false, true] {
         let (_dir, tree) = prefix_related_tree(flush);
         let got: Vec<Vec<u8>> = tree
-            .scan_prefix_at(tree.read_snapshot(), b"p:")
+            .scan_prefix_at(&tree.read_snapshot(), b"p:")
             .unwrap()
             .into_iter()
             .map(|(k, _)| k.to_vec())
@@ -371,7 +368,7 @@ fn unbounded_scans_return_user_key_order_for_prefix_related_keys() {
 #[should_panic(expected = "not prefix-free")]
 fn bounded_scan_over_prefix_related_keys_trips_the_debug_guard() {
     let (_dir, tree) = prefix_related_tree(true);
-    let _ = tree.scan_chunk_raw(tree.read_snapshot(), b"p:", b"p:", 10);
+    let _ = tree.scan_chunk_raw(&tree.read_snapshot(), b"p:", b"p:", 10);
 }
 
 /// `live_object_ids` against a full scan of the object keyspace, over
@@ -387,7 +384,7 @@ fn live_object_ids_matches_a_full_object_scan() {
     fn scan_live(tree: &LsmTree) -> BTreeMap<u64, BTreeSet<u64>> {
         let prefix = [crate::key::KeyPrefix::Object as u8, crate::key::SEPARATOR];
         let mut out: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        for (k, _) in tree.scan_prefix_at(tree.read_snapshot(), &prefix).unwrap() {
+        for (k, _) in tree.scan_prefix_at(&tree.read_snapshot(), &prefix).unwrap() {
             let (t, id) = crate::idsum::object_key_ids(&k).expect("object key");
             out.entry(t).or_default().insert(id);
         }

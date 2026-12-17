@@ -8,6 +8,7 @@ mod concurrency;
 mod failed_flush;
 mod keys_and_snapshots;
 mod manifest;
+mod read_holds;
 mod recovery;
 mod rollback;
 mod statements;
@@ -17,6 +18,7 @@ use bytes::Bytes;
 
 use super::*;
 use crate::Error;
+use crate::ReadSnapshot;
 use crate::sst::SstWriter;
 
 fn test_config(dir: &Path) -> LsmConfig {

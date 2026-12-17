@@ -279,8 +279,9 @@ pub(crate) async fn handle_status(
 
     // MVCC snapshot pinning. Compaction keeps every version newer than the
     // oldest registered snapshot, so a non-zero `active_snapshots` paired with an
-    // ever-growing `oldest_snapshot_lag` (versions behind head) means a txn is
-    // pinning GC and disk use will grow on hot keys. Healthy idle: 0 / 0.
+    // ever-growing `oldest_snapshot_lag` (versions behind head) means a
+    // transaction or a read (an export to a slow client, say) is pinning GC and
+    // disk use will grow on hot keys. Healthy idle: 0 / 0.
     {
         let tm = db.storage().txn_manager();
         let (distinct, holds) = tm.active_snapshot_stats();

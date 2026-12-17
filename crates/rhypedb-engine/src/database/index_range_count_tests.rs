@@ -83,7 +83,7 @@ fn check(db: &Database, field: &str, op: CompareOp, probe: IndexProbe<'_>, scann
     let what = format!("{field} {op:?} {probe:?} (scan: {scanned})");
     for budget in [0, 1, scanned.saturating_sub(1), scanned, scanned + 1, usize::MAX] {
         let mut c = counter();
-        c.advance(db, snapshot, budget).unwrap();
+        c.advance(db, &snapshot, budget).unwrap();
         assert_eq!(c.matches(), scanned.min(budget), "{what} budget {budget}");
         assert_eq!(c.is_exhausted(), budget > 0 && scanned <= budget, "{what} budget {budget}");
         assert!(c.entries_read() <= budget.saturating_add(1), "{what} budget {budget}");
@@ -93,7 +93,7 @@ fn check(db: &Database, field: &str, op: CompareOp, probe: IndexProbe<'_>, scann
     let mut step = 1;
     while !c.is_exhausted() {
         let before = c.matches();
-        c.advance(db, snapshot, step).unwrap();
+        c.advance(db, &snapshot, step).unwrap();
         if !c.is_exhausted() {
             assert_eq!(c.matches(), before + step, "{what} step {step}");
         }
@@ -110,34 +110,34 @@ fn counts_equal_the_index_scan_for_every_kind_and_op() {
     for op in OPS {
         for target in -5..=5i64 {
             let n = db
-                .filter_scan_at(snap, "Row", "i", op, target, None)
+                .filter_scan_at(&snap, "Row", "i", op, target, None)
                 .unwrap()
                 .len();
             check(&db, "i", op, IndexProbe::Int(target), n);
             let t = target * 86_400_000;
             let n = db
-                .filter_scan_at(snap, "Row", "t", op, t, None)
+                .filter_scan_at(&snap, "Row", "t", op, t, None)
                 .unwrap()
                 .len();
             check(&db, "t", op, IndexProbe::Int(t), n);
         }
         for target in [0, 999, 1_000, 2_500, 4_000, 9_000, i64::MAX] {
             let n = db
-                .filter_scan_at(snap, "Row", "u", op, target, None)
+                .filter_scan_at(&snap, "Row", "u", op, target, None)
                 .unwrap()
                 .len();
             check(&db, "u", op, IndexProbe::Int(target), n);
         }
         for target in [true, false] {
             let n = db
-                .filter_scan_bool_at(snap, "Row", "b", op, target, None)
+                .filter_scan_bool_at(&snap, "Row", "b", op, target, None)
                 .unwrap()
                 .len();
             check(&db, "b", op, IndexProbe::Bool(target), n);
         }
         for target in [-2.0, -1.5, -0.0, 0.0, 1.0, 2.5, 3.0] {
             let n = db
-                .filter_scan_float_at(snap, "Row", "f", op, target, None)
+                .filter_scan_float_at(&snap, "Row", "f", op, target, None)
                 .unwrap()
                 .len();
             check(&db, "f", op, IndexProbe::Float(target), n);
@@ -145,7 +145,7 @@ fn counts_equal_the_index_scan_for_every_kind_and_op() {
         for target in STRINGS.iter().copied().chain(["", "a\0a", "aa", "c"]) {
             for field in ["s", "c"] {
                 let n = db
-                    .filter_scan_str_at(snap, "Row", field, op, target, None)
+                    .filter_scan_str_at(&snap, "Row", field, op, target, None)
                     .unwrap()
                     .len();
                 check(&db, field, op, IndexProbe::Str(target), n);
@@ -186,7 +186,7 @@ fn ranges_at_the_ends_of_the_integer_domain() {
     let snap = db.read_snapshot();
     let count = |op, target| {
         let mut c = db.index_range_counter("Row", "n", op, IndexProbe::Int(target)).unwrap().unwrap();
-        c.advance(&db, snap, 10).unwrap();
+        c.advance(&db, &snap, 10).unwrap();
         assert!(c.is_exhausted());
         c.matches()
     };

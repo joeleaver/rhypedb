@@ -11,8 +11,10 @@ pub mod mem;
 pub mod error;
 pub mod mvcc;
 mod range;
+pub mod snapshot;
 pub mod zone;
 pub mod time;
 
 pub use error::{Error, Result};
+pub use snapshot::ReadSnapshot;
 pub use sst::SstCompression;

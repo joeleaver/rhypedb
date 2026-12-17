@@ -95,7 +95,7 @@ fn a_pair_that_makes_a_key_come_twice_panics() {
         write(&tree, [("a", Some(value))]);
     }
     let txn = tree.begin_txn();
-    assert_eq!(txn.snapshot(), 3);
+    assert_eq!(txn.snapshot_version(), 3);
     // Sorts between versions 2 and 1 of `a`.
     write(&tree, [(b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFD", Some("later"))]);
     for _ in 0..2 {

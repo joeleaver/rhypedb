@@ -2,9 +2,11 @@
 //! recovery or load-and-reconcile; the deterministic backfill of a fresh or
 //! legacy database; and loading an initialized catalog into a [`Catalog`].
 
+use std::sync::Arc;
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_schema::{FieldType, Schema};
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 use std::collections::HashMap;
@@ -95,7 +97,7 @@ fn load_or_initialize_attempt(
     // produce duplicate IDs — the exact failure mode adversary A0
     // flagged in the design review.
     let mut txn = storage.begin_txn();
-    let snap = txn.snapshot();
+    let snap = Arc::clone(txn.snapshot());
 
     let result = (|| -> EngineResult<(Catalog, bool)> {
         let format_present = storage.get(&txn, &KeyBuilder::catalog_format())?;
@@ -119,7 +121,7 @@ fn load_or_initialize_attempt(
                         max_supported: CATALOG_FORMAT_CURRENT,
                     }));
                 }
-                let mut cat = load_existing(storage, snap, v)?;
+                let mut cat = load_existing(storage, &snap, v)?;
 
                 let stored_digest = storage
                     .get(&txn, &KeyBuilder::catalog_digest())?
@@ -144,7 +146,7 @@ fn load_or_initialize_attempt(
                 Ok((cat, true))
             }
             _ => {
-                let cat = recover_partial_into_txn(storage, schema, &mut txn, snap)?;
+                let cat = recover_partial_into_txn(storage, schema, &mut txn, &snap)?;
                 Ok((cat, true))
             }
         }
@@ -153,6 +155,9 @@ fn load_or_initialize_attempt(
     match result {
         Ok((cat, wrote)) => {
             if wrote {
+                // Released first: committing may compact, which would keep
+                // whatever a snapshot still held can see.
+                drop(snap);
                 storage.commit(&mut txn)?;
             } else {
                 storage.abort(&mut txn);
@@ -251,7 +256,7 @@ pub(super) fn recover_partial_into_txn(
     storage: &LsmTree,
     schema: &Schema,
     txn: &mut rhypedb_storage::mvcc::Transaction,
-    snap: u64,
+    snap: &ReadSnapshot,
 ) -> EngineResult<Catalog> {
     // Blanket-clear the catalog keyspace, THEN re-backfill from the live
     // schema. EXEMPT the shadow-field migration keys (`c:P:` plans, the
@@ -297,7 +302,7 @@ pub(super) fn recover_partial_into_txn(
 // LOAD EXISTING — initialized catalog → in-memory Catalog struct
 // =====================================================================
 
-pub(super) fn load_existing(storage: &LsmTree, snap: u64, format_version: u64) -> EngineResult<Catalog> {
+pub(super) fn load_existing(storage: &LsmTree, snap: &ReadSnapshot, format_version: u64) -> EngineResult<Catalog> {
     let mut cat = Catalog {
         format_version,
         ..Catalog::default()
@@ -430,7 +435,7 @@ pub(super) fn load_existing(storage: &LsmTree, snap: u64, format_version: u64) -
 
 fn read_counter(
     storage: &LsmTree,
-    snap: u64,
+    snap: &ReadSnapshot,
     key_debug: &str,
     key_fn: fn() -> Bytes,
 ) -> EngineResult<u64> {

@@ -143,6 +143,8 @@ mod migration_parallel_tests;
 #[cfg(test)]
 mod migration_resume_tests;
 #[cfg(test)]
+mod read_hold_tests;
+#[cfg(test)]
 mod read_tests;
 #[cfg(test)]
 mod rename_relation_tests;

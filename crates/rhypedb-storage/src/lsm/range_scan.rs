@@ -14,10 +14,11 @@ use bytes::Bytes;
 
 use crate::memtable::MemTable;
 use crate::mvcc::Transaction;
-use crate::mvcc::range::{SnapshotHold, StatementWrites};
+use crate::mvcc::range::StatementWrites;
 use crate::range::{KeyRange, guard};
 use crate::range::visible::{VisibleCursor, VisibleEntry};
 use crate::range::window::WindowCursor;
+use crate::snapshot::ReadSnapshot;
 use crate::sst::SstRangeCursor;
 use crate::{Error, Result};
 
@@ -67,7 +68,7 @@ impl LsmCore {
     /// same state, after `txn` commits, aborts or is dropped, and across
     /// flushes and compactions. Statements that `txn` finishes after this call
     /// do not show in it. In return, while it is open it holds:
-    /// - its own hold on the transaction's snapshot: compaction keeps every
+    /// - a share in the transaction's hold on its snapshot: compaction keeps every
     ///   version that snapshot or a newer one sees, so files shrink less;
     /// - the memtables it still reads from, so their memory is not freed when
     ///   they are flushed;
@@ -130,13 +131,14 @@ impl LsmCore {
         upper: Bound<&[u8]>,
         opts: RangeScanOptions,
     ) -> Result<RangeScan> {
-        // Held before the sources are taken, so nothing the snapshot sees can
-        // be compacted away in between.
-        let hold = txn.hold_snapshot().ok_or(Error::TransactionAborted)?;
+        // Taken before the sources, so nothing the snapshot sees can be compacted
+        // away in between. Sharing the transaction's hold leaves no moment at which
+        // the snapshot is held by neither.
+        let hold = Arc::clone(txn.live_snapshot().ok_or(Error::TransactionAborted)?);
         let range = KeyRange::new(lower, upper);
         let mut sources = Vec::new();
         if !range.is_empty() {
-            let snapshot = txn.snapshot();
+            let snapshot = hold.version();
             let view = self.read_view();
             // Oldest source first: a source's place is its age.
             sources.extend(view.ssts.iter().map(|sst| {
@@ -255,7 +257,7 @@ pub struct RangeScan {
     last_key: Option<Bytes>,
     /// Keeps the snapshot's versions from being compacted away. `None` once
     /// the scan has ended.
-    hold: Option<SnapshotHold>,
+    hold: Option<Arc<ReadSnapshot>>,
 }
 
 impl RangeScan {
