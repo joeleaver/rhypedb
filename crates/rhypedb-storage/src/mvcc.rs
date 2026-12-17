@@ -167,8 +167,10 @@ impl TransactionManager {
     /// (its commit would then miss a conflict, a lost update), and compaction
     /// could drop the versions it reads. Read under the lock, a snapshot that
     /// some `min` over the active set missed is at least the version visible
-    /// when that `min` was taken, so whatever was discarded is older than it
-    /// needs.
+    /// when that `min` was taken, so every version it reads is kept. The log
+    /// trim runs before its commit is published, so it relies on one more
+    /// thing: the committer holds its own snapshot until after the publish,
+    /// which keeps the trim from dropping that commit's own entry.
     pub fn begin(&self) -> Transaction {
         let snapshot = {
             let mut active = self.active_snapshots.write();
@@ -332,6 +334,8 @@ impl TransactionManager {
         self.visible_version.store(commit_version, Ordering::Release);
         drop(state);
 
+        // Only after the publish: the log trim above depends on this hold (see
+        // `begin`).
         txn.release();
         Ok(commit_version)
     }
