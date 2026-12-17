@@ -407,3 +407,30 @@ fn a_later_checked_write_of_the_key_is_checked_again() {
         assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
     }
 }
+
+/// `begin` must read its snapshot under the lock it registers it with. Here it
+/// is held up at that lock while a commit is published: a snapshot read before
+/// the lock would be older than one the commit's log trim, or a compaction,
+/// had already stopped protecting. (The sleep only gives a `begin` that reads
+/// too early time to do so; correct code passes at any timing.)
+#[test]
+fn begin_reads_its_snapshot_under_the_active_set_lock() {
+    let tm = TransactionManager::recover_at_version(10);
+    std::thread::scope(|s| {
+        let active = tm.active_snapshots.write();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let tm = &tm;
+        let begun = s.spawn(move || {
+            started.send(()).unwrap();
+            tm.begin()
+        });
+        has_started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tm.visible_version.store(11, Ordering::Release);
+        drop(active);
+
+        let txn = begun.join().unwrap();
+        assert_eq!(txn.snapshot(), 11);
+        assert_eq!(tm.min_active_snapshot(), 11);
+    });
+}
