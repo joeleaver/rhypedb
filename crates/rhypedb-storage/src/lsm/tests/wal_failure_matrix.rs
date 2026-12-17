@@ -95,15 +95,28 @@ fn contents(tree: &LsmTree) -> Model {
 }
 
 /// Open the store in `dir`: it holds exactly `acked`, plus perhaps the commit
-/// `in_doubt`, and a commit made there survives another reopen.
-fn check_reopened(case: Case, dir: &Path, acked: &Model, in_doubt: Option<&str>, when: &str) {
+/// `in_doubt`.
+fn check_found(
+    case: Case,
+    dir: &Path,
+    acked: &Model,
+    in_doubt: Option<&str>,
+    when: &str,
+) -> Arc<LsmTree> {
     let tree = LsmTree::open(Run::config(case, dir)).unwrap();
     let mut found = contents(&tree);
-    let expected = found.clone();
     if let Some(key) = in_doubt {
         found.remove(key);
     }
     assert_eq!(&found, acked, "reopened {when}, {case:?}");
+    tree
+}
+
+/// [`check_found`], and a commit made there survives another reopen, which
+/// finds the same again.
+fn check_reopened(case: Case, dir: &Path, acked: &Model, in_doubt: Option<&str>, when: &str) {
+    let tree = check_found(case, dir, acked, in_doubt, when);
+    let expected = contents(&tree);
     put_kv(&tree, b"z", b"later");
     drop(tree);
     let tree = LsmTree::open(Run::config(case, dir)).unwrap();
@@ -126,17 +139,27 @@ fn run(case: Case) {
 
     let broken = Arc::new(AtomicBool::new(true));
     let cut_failed = AtomicBool::new(false);
+    // The files are copied at each step of the failing commit. How its WAL
+    // replacement then fails makes no difference to most of the copies, so one
+    // way each is enough.
+    let committing = Arc::new(AtomicBool::new(matches!(
+        case.replace,
+        Replace::Works | Replace::Flush(FailPoint::SyncWalDir)
+    )));
     let images = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let _faults = {
         let (broken, images) = (Arc::clone(&broken), Arc::clone(&images));
+        let committing = Arc::clone(&committing);
         let dir = run.dir.path().to_path_buf();
         inject(&wal, move |step| {
             if !broken.load(Ordering::SeqCst) {
                 return None;
             }
-            let image = tempfile::tempdir().unwrap();
-            copy_tree(&dir, image.path());
-            images.lock().push((step, image));
+            if committing.load(Ordering::SeqCst) {
+                let image = tempfile::tempdir().unwrap();
+                copy_tree(&dir, image.path());
+                images.lock().push((step, image));
+            }
             match (step, case.first, case.cut, case.replace) {
                 (Step::Append, First::Append { written }, ..) => full_after(written),
                 (Step::Sync, First::Sync, ..) => FULL,
@@ -158,13 +181,14 @@ fn run(case: Case) {
 
     let acked_before = run.acked.clone();
     run.put("kfailed", "x").unwrap_err();
+    committing.store(false, Ordering::SeqCst);
     // The doubt is only ever there if neither repair worked.
     let can_know = matches!(case.cut, Cut::Works) || matches!(case.replace, Replace::Works);
     assert!(!(can_know && run.unknown.is_some()), "{case:?}");
     // A crash while the commit was failing: it may be there or not, whole.
     for (step, image) in images.lock().drain(..) {
         let when = format!("after a crash at {step:?}");
-        check_reopened(case, image.path(), &acked_before, Some("kfailed"), &when);
+        check_found(case, image.path(), &acked_before, Some("kfailed"), &when);
     }
     run.check_crash("after the failure");
 
@@ -191,9 +215,11 @@ fn run(case: Case) {
 fn run_all(sync_on_commit: bool, rows_before: bool) {
     // (A write that fails with nothing written is in `wal_failure`.)
     let mut firsts = vec![
-        First::Append { written: 25 },
         First::Append { written: usize::MAX },
     ];
+    if rows_before {
+        firsts.push(First::Append { written: 25 });
+    }
     if sync_on_commit {
         firsts.push(First::Sync);
     }

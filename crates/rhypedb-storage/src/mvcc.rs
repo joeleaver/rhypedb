@@ -284,9 +284,8 @@ impl TransactionManager {
         // failed apply burns this version rather than reusing it: its batch may
         // be in the WAL, and if it can be neither cut off nor the WAL replaced,
         // a reopen may replay it. Reusing the version could then alias that
-        // batch. Burning it
-        // (a harmless gap in committed versions) keeps every persisted batch at a
-        // unique version.
+        // batch. Burning it (a harmless gap in committed versions) keeps every
+        // persisted batch at a unique version.
         let commit_version = state.next_version;
         state.next_version = commit_version + 1;
 

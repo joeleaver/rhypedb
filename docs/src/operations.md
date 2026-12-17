@@ -289,8 +289,9 @@ full or broken, the write returns the I/O error and:
   resume by themselves once the disk has space or works again.
 - If the bytes can be neither cut off nor the file replaced, the error says that
   **the outcome of this commit is unknown**. The write is not visible now, but may
-  be after a restart. Check before repeating it. No other write is accepted
-  until the file has been replaced.
+  be after a restart. No other write is accepted until the file has been
+  replaced, so once one succeeds the failed write is gone for good. If the server
+  restarts before that, check whether the write is there before repeating it.
 
 Opening a store first writes the records in `wal.log` back and syncs them, so
 that nothing is acknowledged behind records that a process which died had not

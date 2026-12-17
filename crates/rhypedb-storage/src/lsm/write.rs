@@ -93,9 +93,10 @@ impl LsmCore {
     /// There is one exception. If the failed write can neither be cut off nor
     /// the WAL replaced, nobody can know whether a reopen will find the
     /// transaction. It is not visible in this process, and the error is the
-    /// I/O error with a message that says the outcome is unknown: look whether
-    /// the transaction is there after a reopen before repeating it. Nothing is
-    /// acknowledged on top of it. (A process that dies inside this call leaves
+    /// I/O error with a message that says the outcome is unknown. Nothing is
+    /// acknowledged on top of it: once any later write succeeds, the WAL has
+    /// been replaced and the transaction is gone for good; if the tree is
+    /// reopened before that, look whether it is there before repeating it. (A process that dies inside this call leaves
     /// the same doubt, as it always does.)
     ///
     /// After a failed fsync, or a failed write that could not be cut off, the
