@@ -117,22 +117,6 @@ pub(crate) fn debug_assert_prefix_free(prev: Option<&[u8]>, next: &[u8]) {
     );
 }
 
-/// The same guard for the ordered range scan ([`crate::lsm::RangeScan`]), which
-/// walks either way and checks its MERGED keys: consecutive keys `prev` and
-/// `next`, tombstones included, must not prefix one another in either order.
-/// Walking back, internal order puts a prefix BEFORE its extensions, and the
-/// merge of several sources can bring the pair together either way round.
-#[inline]
-pub(crate) fn debug_assert_prefix_free_either_way(prev: Option<&[u8]>, next: &[u8]) {
-    debug_assert!(
-        !prev.is_some_and(|p| p != next && (p.starts_with(next) || next.starts_with(p))),
-        "range scan over a keyspace that is not prefix-free: one of the consecutive keys {:?} \
-         and {:?} is a prefix of the other; range scans require fixed-length or terminated keys",
-        prev.unwrap_or_default(),
-        next
-    );
-}
-
 /// Encodes an internal key with a version suffix for MVCC.
 ///
 /// Format: `<user_key><version_u64_be>`

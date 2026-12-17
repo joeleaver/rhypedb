@@ -1,5 +1,5 @@
 //! Range scan tests: a seeded comparison with a model ([`model`]), then one
-//! file per property: bounds, laziness, lifetime, corruption.
+//! file per property: bounds, the prefix-free guard, laziness, lifetime, corruption.
 
 use std::ops::Bound;
 use std::path::Path;
@@ -13,6 +13,8 @@ use crate::range::count_reads;
 use crate::sst::SstCompression;
 
 mod bounds;
+#[cfg(debug_assertions)]
+mod broken_rule;
 mod corrupt;
 mod lazy;
 mod lifetime;

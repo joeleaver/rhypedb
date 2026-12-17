@@ -11,8 +11,8 @@ use rand::{Rng, SeedableRng};
 use super::*;
 use crate::mvcc::Transaction;
 
-type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-type Row = (Vec<u8>, Vec<u8>);
+pub(super) type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+pub(super) type Row = (Vec<u8>, Vec<u8>);
 
 #[derive(Clone, Copy, Debug)]
 enum Store {
@@ -60,7 +60,7 @@ fn random_bound(rng: &mut StdRng) -> Bound<Vec<u8>> {
     if rng.random_bool(0.5) { Bound::Included(key) } else { Bound::Excluded(key) }
 }
 
-fn expected(model: &Model, lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>, opts: RangeScanOptions) -> Vec<Row> {
+pub(super) fn expected(model: &Model, lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>, opts: RangeScanOptions) -> Vec<Row> {
     let in_range = |key: &Vec<u8>| {
         (match lower {
             Bound::Included(b) => key >= b,

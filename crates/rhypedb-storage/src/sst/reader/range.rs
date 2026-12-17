@@ -38,6 +38,7 @@ impl SparseIndex {
 }
 
 /// Where one entry lies in its decoded block.
+#[derive(Clone)]
 struct EntrySpan {
     key_start: usize,
     /// End of the key and start of the value.
@@ -47,6 +48,7 @@ struct EntrySpan {
 }
 
 /// A decoded, checked block. Never empty.
+#[derive(Clone)]
 struct Block {
     index: usize,
     data: Bytes,
@@ -110,6 +112,7 @@ impl SstReader {
 }
 
 /// See the [module docs](self).
+#[derive(Clone)]
 pub(crate) struct SstRangeCursor {
     reader: Arc<SstReader>,
     direction: ScanDirection,

@@ -15,7 +15,7 @@ use bytes::Bytes;
 use crate::memtable::MemTable;
 use crate::mvcc::Transaction;
 use crate::mvcc::range::{SnapshotHold, StatementWrites};
-use crate::range::KeyRange;
+use crate::range::{KeyRange, guard};
 use crate::range::visible::{VisibleCursor, VisibleEntry};
 use crate::range::window::WindowCursor;
 use crate::sst::SstRangeCursor;
@@ -99,8 +99,19 @@ impl LsmCore {
     /// ROWS. One of the pair being outside the range does not help: with `a`,
     /// `a1` and `a2` stored, walking back over `a1..a3` meets `a` first and ends
     /// there, with nothing. Deleted keys count until compaction removes them.
-    /// So don't store `m:1` beside `m:1:…`. Debug builds panic when a scan meets
-    /// such a pair, also at the ends of its range; release builds do not check.
+    /// So don't store `m:1` beside `m:1:…`.
+    ///
+    /// Release builds do not check this. In debug builds, a scan read to its end
+    /// panics if such a pair would make it return wrong rows, or if it has both
+    /// keys in its range and its snapshot sees both (deleted or not). It does not
+    /// notice:
+    /// - a pair that does this scan no harm, with a key outside the range or not
+    ///   seen by the snapshot. The same pair can harm another scan, or this one
+    ///   once the two keys have been flushed or compacted into one file;
+    /// - what it had not come to yet when it was dropped. That includes a walk in
+    ///   pages: each page is a scan of its own, and a key that sorts behind its
+    ///   extensions can fall between two pages;
+    /// - a pair in a damaged SST block that only the check would have read.
     ///
     /// # Errors
     ///
@@ -275,7 +286,7 @@ impl RangeScan {
             self.heads.pop();
         }
         if cfg!(debug_assertions) {
-            crate::key::debug_assert_prefix_free_either_way(self.last_key.as_deref(), &entry.key);
+            guard::assert_prefix_free_step(self.last_key.as_deref(), &entry.key);
             self.last_key = Some(entry.key.clone());
         }
         Ok(Some(entry))

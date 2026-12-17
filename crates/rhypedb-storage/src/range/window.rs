@@ -33,6 +33,7 @@ pub(crate) trait WindowSource {
     );
 }
 
+#[derive(Clone)]
 pub(crate) struct WindowCursor<S> {
     source: S,
     direction: ScanDirection,

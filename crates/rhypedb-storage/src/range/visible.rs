@@ -6,9 +6,10 @@ use std::ops::Bound;
 use bytes::Bytes;
 
 use crate::Result;
+use crate::key::InternalKey;
 use crate::memtable::MemValue;
 
-use super::{InternalCursor, KeyRange, RawEntry, ScanDirection, split_internal, uncounted};
+use super::{InternalCursor, KeyRange, RawEntry, ScanDirection, guard, split_internal};
 
 /// A user key's deciding entry in one source.
 pub(crate) struct VisibleEntry {
@@ -39,7 +40,7 @@ pub(crate) struct VisibleCursor<C> {
     read_ahead: Option<VisibleEntry>,
 }
 
-impl<C: InternalCursor> VisibleCursor<C> {
+impl<C: InternalCursor + Clone> VisibleCursor<C> {
     pub(crate) fn new(entries: C, snapshot: u64, direction: ScanDirection) -> Self {
         Self {
             entries,
@@ -103,14 +104,15 @@ impl<C: InternalCursor> VisibleCursor<C> {
             .seek(Bound::Included(bound), ScanDirection::Forward)?;
         if let Some((key, _)) = at_bound {
             let (user_key, _) = split_internal(&key)?;
-            if !range.is_above(&user_key) {
-                // Version 0, the oldest, has the greatest internal key.
-                let oldest = crate::key::InternalKey::new(&user_key, 0).into_bytes();
-                return self
-                    .entries
-                    .seek(Bound::Included(&oldest), ScanDirection::Reverse);
+            let in_range = !range.is_above(&user_key);
+            // Version 0, the oldest, has the greatest internal key.
+            let end = if in_range { InternalKey::new(&user_key, 0).into_bytes() } else { key };
+            if cfg!(debug_assertions) {
+                guard::assert_none_behind(self.entries.clone(), self.snapshot, &end, range);
             }
-            uncounted(|| self.debug_assert_no_prefix_in_range(&user_key, range));
+            if in_range {
+                return self.entries.seek(Bound::Included(&end), ScanDirection::Reverse);
+            }
         }
         self.entries
             .seek(Bound::Excluded(bound), ScanDirection::Reverse)
@@ -120,7 +122,10 @@ impl<C: InternalCursor> VisibleCursor<C> {
     fn next_forward(&mut self, range: &KeyRange) -> Result<Option<VisibleEntry>> {
         while let Some(entry) = self.read(range)? {
             if range.is_above(&entry.key) {
-                uncounted(|| self.debug_assert_no_prefix_in_range(&entry.key, range));
+                if cfg!(debug_assertions) {
+                    let end = InternalKey::new(&entry.key, entry.version).into_bytes();
+                    guard::assert_none_behind(self.entries.clone(), self.snapshot, &end, range);
+                }
                 return Ok(None);
             }
             if entry.version > self.snapshot
@@ -152,56 +157,16 @@ impl<C: InternalCursor> VisibleCursor<C> {
                 return Ok(newest);
             }
             if range.is_below(&entry.key) {
-                uncounted(|| self.debug_assert_no_extension_behind(&entry.key));
+                if cfg!(debug_assertions) {
+                    guard::assert_none_in_front(self.entries.clone(), &entry.key, range);
+                }
                 return Ok(None);
+            }
+            if cfg!(debug_assertions) {
+                guard::assert_not_above(&entry.key, range);
             }
             if entry.version <= self.snapshot {
                 newest = Some(entry);
-            }
-        }
-    }
-
-    /// `above`, a stored key above the range, is where this source's part of
-    /// the range was taken to end. A key in the range that prefixes `above`
-    /// sorts behind it and would be lost: panic in debug builds, as the
-    /// prefix-free rule (see [`super`]) is broken. Moves the cursor.
-    fn debug_assert_no_prefix_in_range(&mut self, above: &[u8], range: &KeyRange) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        for prefix in (0..above.len()).map(|len| &above[..len]) {
-            if range.is_below(prefix) || range.is_above(prefix) {
-                continue;
-            }
-            let newest = crate::key::InternalKey::new(prefix, self.snapshot).into_bytes();
-            if let Ok(Some((found, _))) =
-                self.entries.seek(Bound::Included(&newest), ScanDirection::Forward)
-                && let Ok((found, _)) = split_internal(&found)
-            {
-                assert_ne!(
-                    found, prefix,
-                    "range scan over a keyspace that is not prefix-free: {prefix:?} is in the \
-                     range and a prefix of the stored key {above:?}",
-                );
-            }
-        }
-    }
-
-    /// The same for a walk back that ended at `below`, a stored key below the
-    /// range: keys that extend it sort in front of it, and may be in the range.
-    fn debug_assert_no_extension_behind(&mut self, below: &[u8]) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        while let Ok(Some((key, _))) = self.entries.step() {
-            let Ok((key, _)) = split_internal(&key) else { return };
-            if key != below {
-                assert!(
-                    !key.starts_with(below),
-                    "range scan over a keyspace that is not prefix-free: {below:?} is a prefix \
-                     of the stored key {key:?}",
-                );
-                return;
             }
         }
     }

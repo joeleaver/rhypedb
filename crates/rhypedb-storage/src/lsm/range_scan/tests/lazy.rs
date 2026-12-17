@@ -48,9 +48,8 @@ fn one_row_of_a_huge_range_reads_a_few_blocks() {
             let (ids, read) = take(&tree, lower, upper, opts, 1);
             assert_eq!(ids, [want]);
             // Per SST, at most the block at the bound, the one after it and the
-            // one before it, out of 250 (in debug builds the prefix-free guard
-            // makes it read some of them again). Per memtable, two small windows.
-            let per_sst = if cfg!(debug_assertions) { 5 } else { 3 };
+            // one before it, out of 250. Per memtable, two small windows.
+            let per_sst = 3;
             assert!((1..=3 * per_sst).contains(&read.blocks), "{read:?}");
             assert!((1..=2 * 12).contains(&read.entries), "{read:?}");
 

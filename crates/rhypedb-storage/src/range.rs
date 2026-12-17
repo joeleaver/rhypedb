@@ -10,9 +10,11 @@
 //! [`crate::key::debug_assert_prefix_free`]), and then every key's versions are
 //! adjacent, newest first. That must hold for EVERY stored key, also those
 //! outside a scan's range: the walk ends at the first key past the range, which
-//! proves nothing if a key inside it can sort further on. They do NOT agree between a stored key and a bound,
-//! because a bound may extend a stored key: with `p` stored and the bound
-//! `b = p‖00`, `p` is below `b`, yet `p‖!version` sorts after it.
+//! proves nothing if a key inside it can sort further on.
+//!
+//! The orders do NOT agree between a stored key and a bound, because a bound may
+//! extend a stored key: with `p` stored and the bound `b = p‖00`, `p` is below
+//! `b`, yet `p‖!version` sorts after it.
 //!
 //! What still holds, for a bound `b` used as a raw seek target:
 //! - every entry of a user key `>= b` is at or after `b`;
@@ -21,8 +23,9 @@
 //!   those of every key above `b`. So it is always the FIRST thing found at
 //!   the seek point, never hidden behind it.
 //!
-//! [`visible::VisibleCursor`] relies on exactly these two facts, and in debug
-//! builds checks, wherever it ends a walk, that no key broke them.
+//! [`visible::VisibleCursor`] relies on exactly these two facts. In debug builds
+//! [`guard`] panics if stored keys that are not prefix-free make a scan that is
+//! read to its end return wrong rows.
 
 use std::ops::Bound;
 
@@ -31,6 +34,7 @@ use bytes::Bytes;
 use crate::memtable::MemValue;
 use crate::{Error, Result};
 
+pub(crate) mod guard;
 pub(crate) mod visible;
 pub(crate) mod window;
 

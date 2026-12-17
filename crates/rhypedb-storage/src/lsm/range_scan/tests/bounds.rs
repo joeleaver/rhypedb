@@ -1,10 +1,10 @@
-//! Bounds that don't line up with stored keys, and the prefix-free rule.
+//! Bounds that don't line up with stored keys.
 
 use super::*;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 /// Run `check` with the same rows in the memtable, in an SST, and split.
-fn in_every_layer(rows: &[&'static [u8]], check: impl Fn(&LsmTree)) {
+pub(super) fn in_every_layer(rows: &[&'static [u8]], check: impl Fn(&LsmTree)) {
     for flush_after in [None, Some(rows.len() / 2), Some(rows.len())] {
         let tree = in_memory();
         for (i, row) in rows.iter().enumerate() {
@@ -112,62 +112,4 @@ fn resuming_after_the_last_key_visits_every_key_once() {
         }
         assert_eq!(seen, (0..100).collect::<Vec<_>>());
     }
-}
-
-/// The guard must fire wherever the two keys live, in either direction.
-#[cfg(debug_assertions)]
-#[test]
-fn a_keyspace_that_is_not_prefix_free_panics_in_debug_builds() {
-    for split in [false, true] {
-        for opts in [FORWARD, REVERSE] {
-            let tree = in_memory();
-            write(&tree, [("a", Some("v"))]);
-            if split {
-                tree.flush().unwrap();
-            }
-            write(&tree, [("a1", Some("v")), ("a2", Some("v"))]);
-            let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                keys(&tree, Unbounded, Unbounded, opts)
-            }));
-            let panic = scan.expect_err("must not return rows out of order");
-            let message = panic.downcast_ref::<String>().unwrap();
-            assert!(message.contains("not prefix-free"), "{message}");
-        }
-    }
-}
-
-/// Also when one key of the pair is outside the range, where the scan would
-/// end before it reached the rows inside.
-#[cfg(debug_assertions)]
-#[test]
-fn a_prefix_pair_across_the_end_of_the_range_panics_in_debug_builds() {
-    in_every_layer(&[b"a", b"a1", b"a2", b"b"], |tree| {
-        for (lower, upper, opts) in [
-            // `a` is met first and is below the range.
-            (Included(&b"a1"[..]), Excluded(&b"a3"[..]), REVERSE),
-            // `a1` is met first and is above the range.
-            (Included(b"a"), Included(b"a"), FORWARD),
-            (Included(b"a"), Included(b"a"), REVERSE),
-            (Unbounded, Excluded(b"a1"), FORWARD),
-        ] {
-            let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                keys(tree, lower, upper, opts)
-            }));
-            // Keys that live in different sources don't hide one another.
-            let Err(panic) = scan else {
-                let all = scan.unwrap();
-                let mut want = vec![b"a".to_vec(), b"a1".to_vec(), b"a2".to_vec()];
-                let range = crate::range::KeyRange::new(lower, upper);
-                want.retain(|k| !range.is_below(k) && !range.is_above(k));
-                if opts == REVERSE {
-                    want.reverse();
-                }
-                assert_eq!(all, want, "{lower:?} {upper:?} {opts:?}");
-                assert!(tree.sst_count() == 1 && !tree.levels().active.is_empty());
-                continue;
-            };
-            let message = panic.downcast_ref::<String>().unwrap();
-            assert!(message.contains("not prefix-free"), "{message}");
-        }
-    });
 }
