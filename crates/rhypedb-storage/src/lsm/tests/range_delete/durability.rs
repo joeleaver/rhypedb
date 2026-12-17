@@ -7,17 +7,21 @@ use crate::wal::{RecordType, Wal, WalRecord};
 
 /// A copy of the directory of a tree still open: what a crash at this moment
 /// would leave.
-fn crash_copy(dir: &Path) -> tempfile::TempDir {
+fn crash_copy(tree: &LsmTree) -> tempfile::TempDir {
+    let dir = &tree.config.data_dir;
     let copy = tempfile::tempdir().unwrap();
     std::fs::create_dir(copy.path().join("sst")).unwrap();
     for sub in ["", "sst"] {
         for entry in std::fs::read_dir(dir.join(sub)).unwrap() {
             let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
+            // Windows lets only the handle that holds the lock read LOCK.
+            if entry.file_type().unwrap().is_file() && entry.file_name() != "LOCK" {
                 std::fs::copy(entry.path(), copy.path().join(sub).join(entry.file_name())).unwrap();
             }
         }
     }
+    let stamp = tree.dir_guard.as_ref().unwrap().stamp();
+    std::fs::write(copy.path().join("LOCK"), stamp).unwrap();
     copy
 }
 
@@ -62,7 +66,7 @@ fn a_store_that_deleted_a_range_is_marked_for_good() {
     del_range(&tree, b"a", b"z");
 
     // A crash now leaves the range delete in the WAL alone.
-    let crashed = crash_copy(dir.path());
+    let crashed = crash_copy(&tree);
     let replayed = Wal::replay(crashed.path().join("wal.log")).unwrap();
     assert!(replayed.iter().any(|r| r.record_type == RecordType::RangeDelete));
     assert!(refuses_older_releases(crashed.path()));
@@ -171,7 +175,7 @@ fn a_failed_flush_keeps_the_range_delete_and_its_retry_writes_it() {
 
         let want = pairs(&[("a", "1")]);
         assert_eq!(rows(&tree, b""), want, "{point:?}");
-        assert_eq!(rows(&open(crash_copy(dir.path()).path()), b""), want, "{point:?}");
+        assert_eq!(rows(&open(crash_copy(&tree).path()), b""), want, "{point:?}");
         // The next commit finishes the flush first, and lands after it.
         put_kv(&tree, b"k", b"2");
         let want = pairs(&[("a", "1"), ("k", "2")]);
@@ -211,7 +215,7 @@ fn a_range_delete_fails_whole_if_the_store_cannot_be_marked() {
         assert_eq!(rows(&tree, b""), before);
 
         // Reopened there, it is a store that never deleted a range.
-        let copy = crash_copy(dir.path());
+        let copy = crash_copy(&tree);
         let reopened = open(copy.path());
         assert_eq!(rows(&reopened, b""), before);
         drop(reopened);
@@ -222,7 +226,7 @@ fn a_range_delete_fails_whole_if_the_store_cannot_be_marked() {
         }
         tree.set_fail_hook(None);
         del_range(&tree, b"k", b"l");
-        assert!(refuses_older_releases(crash_copy(dir.path()).path()));
+        assert!(refuses_older_releases(crash_copy(&tree).path()));
         at_every_stage(dir.path(), tree, |tree, stage| {
             assert_eq!(rows(tree, b""), pairs(&[("a", "1")]), "{stage}");
         });
