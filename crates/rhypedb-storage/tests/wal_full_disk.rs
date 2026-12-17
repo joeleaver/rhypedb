@@ -37,7 +37,30 @@ fn present(tree: &LsmTree) -> Vec<&'static str> {
 }
 
 #[test]
-fn a_commit_cut_short_by_a_full_disk_harms_no_other() {
+fn a_full_disk_costs_no_acknowledged_commit() {
+    a_commit_cut_short_harms_no_other();
+    a_store_opens_for_reads_when_its_wal_cannot_be_copied();
+}
+
+/// Open copies the WAL, which takes room. Without it the store still opens,
+/// reads, and refuses writes until there is some.
+fn a_store_opens_for_reads_when_its_wal_cannot_be_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    put(&LsmTree::open(LsmConfig::new(dir.path())).unwrap(), "before", 100_000).unwrap();
+    limit_file_size(Some(10_000));
+    let opened = LsmTree::open(LsmConfig::new(dir.path()));
+    let refused = opened.as_ref().map(|tree| put(tree, "failed", 10));
+    limit_file_size(None);
+    assert!(refused.unwrap().is_err());
+    let tree = opened.unwrap();
+    assert_eq!(present(&tree), ["before"]);
+    put(&tree, "after0", 10).unwrap();
+    drop(tree);
+    let tree = LsmTree::open(LsmConfig::new(dir.path())).unwrap();
+    assert_eq!(present(&tree), ["before", "after0"]);
+}
+
+fn a_commit_cut_short_harms_no_other() {
     let mut wrong = Vec::new();
     // The failed commit is larger than any user-space buffer, then smaller; it
     // is followed by commits, then by nothing but a close.

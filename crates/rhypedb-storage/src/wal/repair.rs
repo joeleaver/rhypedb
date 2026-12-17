@@ -12,15 +12,14 @@
 //! report the next fsync as a success all the same, so no later fsync of this
 //! file proves that anything written to it before is durable. Such a WAL stays
 //! bad until the tree has replaced it with a fresh file (see
-//! [`FreshWal`](super::FreshWal)), which it does by flushing: every row
+//! [`FreshWal`]), which it does by flushing: every row
 //! acknowledged since the last flush is in the memtables.
 
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use super::faults::{self, Step};
-use super::{WAL_MAGIC, Wal};
+use super::{FreshWal, WAL_MAGIC, Wal};
 use crate::{Error, Result};
 
 /// What is known of the bytes of a failed write.
@@ -98,26 +97,30 @@ impl Wal {
     ///
     /// The process that wrote it may have died between a write and its fsync,
     /// or after the fsync failed. What it wrote then reads back from the page
-    /// cache, is replayed, and looks no different from the rest; but a power
-    /// failure could lose it and leave a hole in front of commits acknowledged
-    /// since, and an fsync now would not notice. So the bytes are written back
-    /// over themselves, which makes the kernel write them out again, and then
-    /// synced. That changes nothing in the file, takes no new space on most
-    /// filesystems, and can be interrupted at any point. An empty WAL, as a
-    /// flush leaves it, has nothing to settle.
+    /// cache, is replayed, and looks no different from the rest; but the kernel
+    /// may never write it out, and an fsync now would not say so. A power
+    /// failure would leave a hole there, in front of every commit acknowledged
+    /// since. So the WAL is copied to a new file, which is synced and renamed
+    /// over it. At any point before the rename the old WAL is whole and in
+    /// place. A header-only WAL, as a flush leaves it, has nothing to lose.
+    ///
+    /// If this fails, the WAL that has the name still holds everything, but
+    /// must be replaced before anything is appended to it.
     pub(crate) fn settle(path: &Path) -> Result<()> {
-        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        let contents = match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            opened => opened?,
+            contents => contents?,
         };
-        if file.metadata()?.len() <= WAL_MAGIC.len() as u64 {
+        if contents.len() <= WAL_MAGIC.len() {
             return Ok(());
         }
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        file.seek(SeekFrom::Start(0))?;
-        faults::write_all(&mut file, path, Step::Settle, &data)?;
-        faults::sync(&file, path, Step::Settle)?;
-        Ok(())
+        FreshWal::write(path, &contents, [Step::SettleWrite, Step::SettleSync])?.install_with(
+            |from, to| {
+                faults::check(path, Step::SettleRename)?;
+                Ok(std::fs::rename(from, to)?)
+            },
+        )?;
+        faults::check(path, Step::SettleSyncDir)?;
+        FreshWal::sync_dir(path)
     }
 }

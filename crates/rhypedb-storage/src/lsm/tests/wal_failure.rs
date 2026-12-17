@@ -276,50 +276,100 @@ fn a_failed_transaction_can_be_committed_again() {
     assert_eq!(reopened(dir.path()), rows(&[("ka", "a1")]));
 }
 
-/// Opening a store syncs the WAL it recovers before anything is acknowledged
-/// behind it. If that fails, reads work and the first write replaces the WAL.
+/// A commit's fsync fails, the process dies before it can take the batch off,
+/// and the next one reads the batch from the page cache, though it will never
+/// reach the disk. Commits acknowledged after that must not depend on it.
 #[test]
-fn open_makes_the_recovered_wal_durable_or_replaces_it() {
+fn commits_after_a_reopen_survive_the_loss_of_a_batch_that_was_never_synced() {
+    use std::io::{Seek, SeekFrom, Write};
     let dir = tempfile::tempdir().unwrap();
-    let settles = Arc::new(AtomicUsize::new(0));
-    let count = |fail: bool| {
-        let settles = Arc::clone(&settles);
-        settles.store(0, Ordering::SeqCst);
-        inject(&wal_path(dir.path()), move |step| {
-            if step == Step::Settle {
-                settles.fetch_add(1, Ordering::SeqCst);
-                return if fail { FULL } else { None };
-            }
-            None
-        })
-    };
+    let path = wal_path(dir.path());
     {
-        let _counting = count(false);
         let tree = LsmTree::open(config(dir.path())).unwrap();
         put_kv(&tree, b"ka", b"a1");
-    }
-    assert_eq!(settles.load(Ordering::SeqCst), 0, "a new store has nothing to settle");
-    let before = std::fs::read(wal_path(dir.path())).unwrap();
-    {
-        let _counting = count(false);
-        drop(LsmTree::open(config(dir.path())).unwrap());
-    }
-    assert_eq!(settles.load(Ordering::SeqCst), 2, "written back, then synced");
-    assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), before);
+        let start = std::fs::metadata(&path).unwrap().len();
+        let faults = inject(&path, |step| {
+            matches!(step, Step::Sync | Step::Cut | Step::FreshWrite).then_some(FULL?)
+        });
+        assert!(says_unknown(&try_put(&tree, "kfailed", b"maybe").unwrap_err()));
+        drop(faults);
+        let end = std::fs::metadata(&path).unwrap().len();
+        // The file whose pages were dropped, whatever it is called later.
+        let mut never_written = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        drop(tree);
 
-    let failing = count(true);
-    let tree = LsmTree::open(config(dir.path())).unwrap();
-    drop(failing);
-    assert_eq!(scan(&tree), rows(&[("ka", "a1")]));
-    tree.set_fail_hook(Some(Arc::new(|_| Err(disk_full()))));
-    assert!(is_disk_full(&try_put(&tree, "krefused", b"never").unwrap_err()));
-    assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), before, "nothing appended");
-    tree.set_fail_hook(None);
-    put_kv(&tree, b"kb", b"b1");
-    drop(tree);
-    assert_eq!(Wal::replay(wal_path(dir.path())).unwrap().len(), 1, "a new WAL, with `kb`");
-    let _counting = count(false);
-    assert_eq!(reopened(dir.path()), rows(&[("ka", "a1"), ("kb", "b1")]));
+        let tree = LsmTree::open(config(dir.path())).unwrap();
+        let mut found = scan(&tree);
+        assert_eq!(found, rows(&[("ka", "a1"), ("kfailed", "maybe")]));
+        put_kv(&tree, b"kz", b"z1");
+        found.extend(rows(&[("kz", "z1")]));
+        drop(tree);
+
+        // The power goes: the pages are gone from that file.
+        never_written.seek(SeekFrom::Start(start)).unwrap();
+        never_written.write_all(&vec![0; (end - start) as usize]).unwrap();
+        assert_eq!(reopened(dir.path()), found);
+    }
+}
+
+/// Opening a store replaces the WAL it recovers with a synced copy. If any step
+/// of that fails, reads work, nothing is appended to the WAL, and the first
+/// write that can replaces it. A crash at any step loses nothing.
+#[test]
+fn open_replaces_the_recovered_wal_at_every_failure_and_crash() {
+    const STEPS: [Step; 4] =
+        [Step::SettleWrite, Step::SettleSync, Step::SettleRename, Step::SettleSyncDir];
+    let reached: Arc<parking_lot::Mutex<Vec<Step>>> = Arc::default();
+    let is_settle = |step: &Step| STEPS.contains(step);
+    for failing in [None, Some(0), Some(1), Some(2), Some(3)].map(|i| i.map(|i: usize| STEPS[i])) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = wal_path(dir.path());
+        let inject_here = || {
+            reached.lock().clear();
+            let (reached, files) = (Arc::clone(&reached), dir.path().to_path_buf());
+            inject(&path, move |step| {
+                if !is_settle(&step) {
+                    return None;
+                }
+                reached.lock().push(step);
+                if Some(step) == failing {
+                    // Part of the copy is written when the write fails.
+                    let image = tempfile::tempdir().unwrap();
+                    copy_tree(&files, image.path());
+                    assert_eq!(reopened(image.path()), rows(&[("ka", "a1")]), "{step:?}");
+                    return full_after(20);
+                }
+                None
+            })
+        };
+        {
+            let _faults = inject_here();
+            let tree = LsmTree::open(config(dir.path())).unwrap();
+            assert!(reached.lock().is_empty(), "a new store has nothing to copy");
+            put_kv(&tree, b"ka", b"a1");
+        }
+        let before = std::fs::read(&path).unwrap();
+        let faults = inject_here();
+        let tree = LsmTree::open(config(dir.path())).unwrap();
+        drop(faults);
+        let upto = failing.map_or(STEPS.len(), |f| f as usize - STEPS[0] as usize + 1);
+        assert_eq!(*reached.lock(), STEPS[..upto]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!dir.path().join("wal.log.tmp").exists());
+        assert_eq!(scan(&tree), rows(&[("ka", "a1")]));
+
+        if failing.is_some() {
+            tree.set_fail_hook(Some(Arc::new(|_| Err(disk_full()))));
+            assert!(is_disk_full(&try_put(&tree, "krefused", b"never").unwrap_err()));
+            assert_eq!(std::fs::read(&path).unwrap(), before, "nothing appended");
+            tree.set_fail_hook(None);
+        }
+        put_kv(&tree, b"kb", b"b1");
+        drop(tree);
+        let logged = Wal::replay(&path).unwrap().len();
+        assert_eq!(logged, if failing.is_some() { 1 } else { 2 }, "{failing:?}");
+        assert_eq!(reopened(dir.path()), rows(&[("ka", "a1"), ("kb", "b1")]));
+    }
 }
 
 /// A new WAL whose header was torn (by a crash, or a disk that was full when

@@ -21,6 +21,7 @@ pub struct FreshWal {
     tmp: PathBuf,
     path: PathBuf,
     file: File,
+    len: u64,
 }
 
 /// The sibling a fresh WAL for `path` is written to before it replaces it.
@@ -34,6 +35,12 @@ impl FreshWal {
     /// Write a durable, empty framed WAL beside the one at `path`. A file
     /// left at the temporary path by an earlier failure or crash is replaced.
     pub fn prepare(path: &Path) -> Result<Self> {
+        Self::write(path, WAL_MAGIC, [Step::FreshWrite, Step::FreshSync])
+    }
+
+    /// Write `contents`, a whole WAL, to a durable file beside the one at
+    /// `path`. `steps` are the write and the fsync, for a test to fail.
+    pub(super) fn write(path: &Path, contents: &[u8], steps: [Step; 2]) -> Result<Self> {
         let tmp = fresh_tmp_path(path);
         let written = (|| {
             let mut file = OpenOptions::new()
@@ -41,8 +48,8 @@ impl FreshWal {
                 .write(true)
                 .truncate(true)
                 .open(&tmp)?;
-            faults::write_all(&mut file, path, Step::FreshWrite, WAL_MAGIC)?;
-            faults::sync(&file, path, Step::FreshSync)?;
+            faults::write_all(&mut file, path, steps[0], contents)?;
+            faults::sync(&file, path, steps[1])?;
             Ok(file)
         })();
         match written {
@@ -50,6 +57,7 @@ impl FreshWal {
                 tmp,
                 path: path.to_path_buf(),
                 file,
+                len: contents.len() as u64,
             }),
             Err(e) => {
                 remove_tmp(&tmp);
@@ -79,7 +87,7 @@ impl FreshWal {
             remove_tmp(&self.tmp);
             return Err(e);
         }
-        Ok(Wal::at(self.path, self.file, WAL_MAGIC.len() as u64))
+        Ok(Wal::at(self.path, self.file, self.len))
     }
 
     /// Give up on this fresh WAL: remove it, leaving the live one in place.

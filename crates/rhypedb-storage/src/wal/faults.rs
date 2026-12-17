@@ -8,8 +8,8 @@
 //! drives another thread. Outside `cfg(test)` there is no hook and these are
 //! the plain file operations.
 //!
-//! What happens once the fresh file is written (the rename and the directory
-//! sync) and the rest of a flush have their own `FailPoint`s in `lsm::pause`.
+//! A flush has its own `FailPoint`s, in `lsm::pause`, for what it does once the
+//! fresh file is written: the rename, the directory sync, and the rest.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -30,8 +30,14 @@ pub(crate) enum Step {
     FreshWrite,
     /// The fsync of the fresh WAL, before it is renamed into place.
     FreshSync,
-    /// Writing a recovered WAL's bytes back, or their fsync (`Wal::settle`).
-    Settle,
+    /// Copying a recovered WAL to a new file at open (`Wal::settle`).
+    SettleWrite,
+    /// The fsync of that copy.
+    SettleSync,
+    /// Renaming the copy over the WAL.
+    SettleRename,
+    /// Syncing the directory after that rename.
+    SettleSyncDir,
 }
 
 /// `file.write_all(buf)`, as `step` of the WAL at `path`.
@@ -49,23 +55,26 @@ pub(super) fn write_all(file: &mut File, path: &Path, step: Step, buf: &[u8]) ->
 /// `file.sync_all()`, as `step` of the WAL at `path`.
 #[inline(always)]
 pub(super) fn sync(file: &File, path: &Path, step: Step) -> io::Result<()> {
-    #[cfg(test)]
-    if let Some(fault) = hook::at(path, step) {
-        return Err(fault.kind.into());
-    }
-    let _ = (path, step);
+    check(path, step)?;
     file.sync_all()
 }
 
 /// `file.set_len(len)`, as `step` of the WAL at `path`.
 #[inline(always)]
 pub(super) fn set_len(file: &File, path: &Path, step: Step, len: u64) -> io::Result<()> {
+    check(path, step)?;
+    file.set_len(len)
+}
+
+/// Reach `step` of the WAL at `path`, whose operation the caller does itself.
+#[inline(always)]
+pub(super) fn check(path: &Path, step: Step) -> io::Result<()> {
     #[cfg(test)]
     if let Some(fault) = hook::at(path, step) {
         return Err(fault.kind.into());
     }
     let _ = (path, step);
-    file.set_len(len)
+    Ok(())
 }
 
 #[cfg(test)]

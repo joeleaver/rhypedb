@@ -158,7 +158,7 @@ A data directory is self-contained. After running, `/var/lib/rhypedb` contains:
 | --- | --- |
 | `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which records the live ones and the ones a compaction superseded (see [SST manifest](#sst-manifest)). |
 | `wal.log` | Write-ahead log for durability between flushes. |
-| `wal.log.tmp` | Present only briefly: the empty WAL a flush writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
+| `wal.log.tmp` | Present only briefly: the new WAL that a flush, or opening a store, writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
 | `schema.rhype` | The schema (written here by `restore`/`import`; the server otherwise reads `--schema`). |
 | `hnsw_<field>.bin` | Persisted HNSW vector index, one per indexed `Vector` field. Rebuilt from the raw vectors if missing or stale. |
 | `LOCK` | The single-writer advisory lock (see below). It also carries the token that tells the SST manifest whether anything else has opened the directory since it was written. |
@@ -293,10 +293,11 @@ full or broken, the write returns the I/O error and:
   replaced, so once one succeeds the failed write is gone for good. If the server
   restarts before that, check whether the write is there before repeating it.
 
-Opening a store first writes the records in `wal.log` back and syncs them, so
-that nothing is acknowledged behind records that a process which died had not
-made durable. If that fails, the store still opens for reads, with a line on
-stderr, and the first write replaces the file.
+Opening a store first copies a `wal.log` that holds records to a new, synced file
+and renames that into place. A process that died may have left records that never
+reached the disk, and nothing may be acknowledged behind those. If the copy fails
+(the disk is full, say), the store still opens for reads, with a line on stderr,
+and the first write replaces the file or is refused.
 
 ## Authentication
 
