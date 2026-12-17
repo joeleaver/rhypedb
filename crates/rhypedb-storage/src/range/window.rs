@@ -14,7 +14,7 @@ use bytes::Bytes;
 
 use crate::Result;
 
-use super::{InternalCursor, KeyRange, RawEntry, ReadCount, ScanDirection, note_read};
+use super::{InternalCursor, RawEntry, ReadCount, ScanDirection, note_read};
 
 const FIRST_WINDOW: usize = 4;
 const MAX_WINDOW: usize = 64;
@@ -91,16 +91,11 @@ impl<S: WindowSource> WindowCursor<S> {
 }
 
 impl<S: WindowSource> InternalCursor for WindowCursor<S> {
-    fn seek(
-        &mut self,
-        from: Bound<&[u8]>,
-        direction: ScanDirection,
-        _range: &KeyRange,
-    ) -> Result<Option<RawEntry>> {
+    fn seek(&mut self, from: Bound<&[u8]>, direction: ScanDirection) -> Result<Option<RawEntry>> {
         Ok(self.seek_window(from, direction))
     }
 
-    fn step(&mut self, _range: &KeyRange) -> Result<Option<RawEntry>> {
+    fn step(&mut self) -> Result<Option<RawEntry>> {
         Ok(self.step_window())
     }
 }

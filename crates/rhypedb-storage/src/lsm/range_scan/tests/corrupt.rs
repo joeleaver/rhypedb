@@ -54,9 +54,10 @@ fn assert_stops_at_block_5(tree: &LsmTree) {
         assert!(scan.next().is_none());
         assert_eq!(tree.txn_manager().active_snapshot_stats().1, 0);
     }
-    // Ranges that don't need the block still work.
-    let (a, b) = (id_key(0), id_key(79));
-    assert_eq!(keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(), 80);
+    // Ranges that don't need the block still work. (One up to 79 does: only the
+    // block can confirm that nothing more is in range.)
+    let (a, b) = (id_key(0), id_key(78));
+    assert_eq!(keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(), 79);
     let (a, b) = (id_key(97), id_key(ROWS));
     assert_eq!(keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(), 63);
 }
@@ -122,4 +123,69 @@ fn a_first_key_that_is_not_the_one_in_the_index() {
         bytes[at + 15] ^= 1;
     });
     assert_stops_at_block_5(&tree);
+}
+
+/// The index says where a block starts, so a wrong key there could make a scan
+/// pass the block by. The block itself is intact.
+#[test]
+fn a_damaged_index_key() {
+    for compression in [SstCompression::None, SstCompression::Lz4] {
+        // Block 5 holds ids 80..96; its index key becomes a later one, or (one
+        // version up) an earlier one, leaving the index in order.
+        for damage in [|key: &mut [u8]| key[7] = 95, |key: &mut [u8]| key[15] -= 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let tree = damaged(dir.path(), compression, |bytes| {
+                let footer_start = bytes.len() - 100;
+                let at = bytes[..footer_start].windows(8).rposition(|w| w == id_key(80)).unwrap();
+                damage(&mut bytes[at..at + 16]);
+            });
+            assert_stops_at_block_5(&tree);
+            // Bounds inside the block, so that the index decides where to look.
+            for id in 81..96 {
+                let (low, high, at) = (id_key(0), id_key(ROWS), id_key(id));
+                for (lower, upper) in [(&low, &at), (&at, &high)] {
+                    for opts in [FORWARD, REVERSE] {
+                        let txn = tree.begin_txn();
+                        let scan = tree
+                            .scan_range(&txn, Bound::Included(lower), Bound::Included(upper), opts)
+                            .unwrap();
+                        assert!(scan.last().unwrap().is_err(), "{id} {opts:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The walk back over the bound's own key starts at its oldest version. A
+/// damaged index key must not make it start a block early, in the middle of the
+/// versions, and miss the one an old snapshot sees.
+#[test]
+fn a_damaged_index_key_among_the_versions_of_the_bound() {
+    use crate::range::KeyRange;
+    use crate::range::visible::VisibleCursor;
+    use crate::sst::{SstRangeCursor, SstReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tree = LsmTree::open(config(dir.path(), SstCompression::None)).unwrap();
+    // Versions 20 down to 1: the last 4 are in the second and last block.
+    let key = id_key(7);
+    for _ in 0..20 {
+        write(&tree, [(key, Some("v"))]);
+    }
+    tree.flush().unwrap();
+    let path = crate::lsm::tests::sst_files(dir.path()).pop().unwrap();
+    let decide = || {
+        let reader = Arc::new(SstReader::open(&path).unwrap());
+        let mut cursor = VisibleCursor::new(SstRangeCursor::new(reader), 3, ScanDirection::Reverse);
+        cursor.next(&KeyRange::new(Unbounded, Bound::Included(&key)))
+    };
+    assert_eq!(decide().unwrap().unwrap().version, 3);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let indexed = crate::key::InternalKey::new(&key, 4).into_bytes();
+    let at = bytes.windows(16).rposition(|w| w == indexed).unwrap();
+    bytes[at + 7] = 8;
+    std::fs::write(&path, bytes).unwrap();
+    assert!(matches!(decide(), Err(Error::SstCorrupted(_))));
 }

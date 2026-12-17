@@ -72,7 +72,13 @@ impl LsmCore {
     /// - the memtables it still reads from, so their memory is not freed when
     ///   they are flushed;
     /// - the SSTs it still reads from: a file that a compaction has replaced
-    ///   keeps its disk space until the scan lets go of it.
+    ///   keeps its disk space until the scan lets go of it;
+    /// - the commit conflict log since its snapshot, as an open transaction
+    ///   does, up to that log's size limits.
+    ///
+    /// And if `txn` finishes another statement while the scan is open, its
+    /// finished writes are copied once, so ending a statement per row scanned
+    /// costs time quadratic in the number of writes.
     ///
     /// Each source is released when the scan has read it to the end of the
     /// range, and all of it when the scan ends, fails or is dropped. Don't park
@@ -86,20 +92,26 @@ impl LsmCore {
     /// inverted range yields nothing. To resume after a key, pass it as
     /// `Bound::Excluded`.
     ///
-    /// The STORED keys in the range must be prefix-free: no stored key a strict
-    /// prefix of another, as with fixed-length keys or terminated variable
-    /// parts. Versions are stored as a key suffix, so a key that prefixes
-    /// another sorts after it on disk, and a streaming scan would return the two
-    /// out of order, or miss one. Debug builds panic when a scan meets such a
-    /// pair; release builds do not check.
+    /// The STORED keys must be prefix-free: no stored key a strict prefix of
+    /// another, as with fixed-length keys or terminated variable parts. Versions
+    /// are stored as a key suffix, so a key that prefixes another sorts after it
+    /// on disk, and a streaming scan would return the two out of order, or MISS
+    /// ROWS. One of the pair being outside the range does not help: with `a`,
+    /// `a1` and `a2` stored, walking back over `a1..a3` meets `a` first and ends
+    /// there, with nothing. Deleted keys count until compaction removes them.
+    /// So don't store `m:1` beside `m:1:…`. Debug builds panic when a scan meets
+    /// such a pair, also at the ends of its range; release builds do not check.
     ///
     /// # Errors
     ///
     /// [`Error::TransactionAborted`] if `txn` has already committed or aborted:
-    /// its snapshot is no longer protected from compaction. While iterating, a
-    /// corrupt SST block yields an `Err` in place of the rows it would have
-    /// decided, and the scan ends there. So a scan that ends without an `Err`
-    /// has read its whole range.
+    /// its snapshot is no longer protected from compaction. While iterating, an
+    /// SST block that can't be decoded, is out of order or doesn't match the
+    /// file's index yields an `Err` in place of the rows it would have decided,
+    /// and the scan ends there; it never ends early without one. SST files have
+    /// no checksums, though: damage that leaves a block well formed and in order,
+    /// such as a changed byte in a value, goes unnoticed, as it does in every
+    /// other read.
     pub fn scan_range(
         &self,
         txn: &Transaction,

@@ -8,7 +8,9 @@
 //! !version` compared as raw bytes. The two orders agree on the stored keys as
 //! long as those are prefix-free (no stored key a strict prefix of another, see
 //! [`crate::key::debug_assert_prefix_free`]), and then every key's versions are
-//! adjacent, newest first. They do NOT agree between a stored key and a bound,
+//! adjacent, newest first. That must hold for EVERY stored key, also those
+//! outside a scan's range: the walk ends at the first key past the range, which
+//! proves nothing if a key inside it can sort further on. They do NOT agree between a stored key and a bound,
 //! because a bound may extend a stored key: with `p` stored and the bound
 //! `b = p‖00`, `p` is below `b`, yet `p‖!version` sorts after it.
 //!
@@ -19,7 +21,8 @@
 //!   those of every key above `b`. So it is always the FIRST thing found at
 //!   the seek point, never hidden behind it.
 //!
-//! [`visible::VisibleCursor`] relies on exactly these two facts.
+//! [`visible::VisibleCursor`] relies on exactly these two facts, and in debug
+//! builds checks, wherever it ends a walk, that no key broke them.
 
 use std::ops::Bound;
 
@@ -100,19 +103,11 @@ pub(crate) trait InternalCursor {
     /// lower bound `from`; walking [`Reverse`](ScanDirection::Reverse), the
     /// last entry inside the upper bound `from`. `from` is an INTERNAL-key
     /// position.
-    ///
-    /// Walking forward, the cursor may answer `None` instead of reading on once
-    /// it can tell that everything left is above `range`.
-    fn seek(
-        &mut self,
-        from: Bound<&[u8]>,
-        direction: ScanDirection,
-        range: &KeyRange,
-    ) -> Result<Option<RawEntry>>;
+    fn seek(&mut self, from: Bound<&[u8]>, direction: ScanDirection) -> Result<Option<RawEntry>>;
 
     /// The next entry in the direction of the last seek (`None` at the end, and
-    /// from then on), with the same licence to stop early.
-    fn step(&mut self, range: &KeyRange) -> Result<Option<RawEntry>>;
+    /// from then on).
+    fn step(&mut self) -> Result<Option<RawEntry>>;
 }
 
 /// Split an internal key into its user key and version.
@@ -159,6 +154,16 @@ pub(crate) fn note_read(read: ReadCount) {
     });
     #[cfg(not(test))]
     let _ = read;
+}
+
+/// Run `f`, a debug-build check, without counting what it reads.
+pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    let before = READ_COUNT.with(|c| c.get());
+    let out = f();
+    #[cfg(test)]
+    READ_COUNT.with(|c| c.set(before));
+    out
 }
 
 /// Run `f` and report what range scans read on this thread meanwhile.

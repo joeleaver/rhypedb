@@ -50,7 +50,7 @@ fn del_k(tree: &LsmTree, k: &[u8]) {
 }
 
 /// The `.sst` files in `dir/sst`, sorted.
-fn sst_files(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn sst_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("sst"))
         .unwrap()
         .map(|e| e.unwrap().path())

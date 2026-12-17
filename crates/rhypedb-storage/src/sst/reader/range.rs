@@ -1,19 +1,20 @@
 //! A bidirectional, owned cursor over one SST, for the range scan.
 //!
 //! It decodes one block at a time, whole, and checks it before handing out any
-//! of its entries. Corruption is therefore an error, never a short or misplaced
-//! result: an entry that overruns the block, bytes left over at its end, keys
-//! out of order, or a block that does not start with the key the sparse index
-//! gives for it.
+//! of its entries: an entry that overruns the block, bytes left over at its
+//! end, keys out of order, or a block that does not start with the key the
+//! sparse index gives for it is an error. It never skips or ends on the word of
+//! the index alone, so a damaged index key is found too.
+//!
+//! The file format has no checksums, so damage that leaves a block well formed
+//! and in order (a changed value byte, say) can't be seen here.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::range::{
-    InternalCursor, KeyRange, RawEntry, ReadCount, ScanDirection, internal_user_key, note_read,
-};
+use crate::range::{InternalCursor, RawEntry, ReadCount, ScanDirection, note_read};
 use crate::sst::format::TOMBSTONE_MARKER;
 use crate::{Error, Result};
 
@@ -142,15 +143,10 @@ impl SstRangeCursor {
         self.block.as_ref().map(|b| b.entry(at))
     }
 
-    /// The first entry of block `index`, unless there is no such block or it
-    /// starts above the range. (Its first key is in the index, so that is known
-    /// without reading it; and once one entry is above the range, so is every
-    /// later one.)
-    fn enter_forward(&mut self, index: usize, range: &KeyRange) -> Result<Option<RawEntry>> {
+    /// The first entry of block `index`, if there is such a block.
+    fn enter_forward(&mut self, index: usize) -> Result<Option<RawEntry>> {
         self.at = None;
-        if index >= self.reader.index.len()
-            || range.is_above(internal_user_key(self.reader.index.key(index))?)
-        {
+        if index >= self.reader.index.len() {
             return Ok(None);
         }
         self.load(index)?;
@@ -159,12 +155,7 @@ impl SstRangeCursor {
 }
 
 impl InternalCursor for SstRangeCursor {
-    fn seek(
-        &mut self,
-        from: Bound<&[u8]>,
-        direction: ScanDirection,
-        range: &KeyRange,
-    ) -> Result<Option<RawEntry>> {
+    fn seek(&mut self, from: Bound<&[u8]>, direction: ScanDirection) -> Result<Option<RawEntry>> {
         self.direction = direction;
         self.at = None;
         // Entries in front of the position sought: before its first entry
@@ -182,29 +173,42 @@ impl InternalCursor for SstRangeCursor {
         let blocks = self.reader.index.partition_point(in_front);
         let Some(index) = blocks.checked_sub(1) else {
             return match direction {
-                ScanDirection::Forward => self.enter_forward(0, range),
+                ScanDirection::Forward => self.enter_forward(0),
                 ScanDirection::Reverse => Ok(None),
             };
         };
+        // The index alone says where the next block starts. If the answer depends
+        // on that (the whole of this block is in front), read the next block
+        // too, which checks it: a damaged index key must not hide rows. Walking
+        // forward, entering it does that.
+        let next_is_checked = self.block.as_ref().is_some_and(|b| b.index == index + 1);
         let block = self.load(index)?;
         let count = block.entries.len();
         let before = (0..count).take_while(|&i| in_front(block.key(i))).count();
+        if direction == ScanDirection::Reverse
+            && before == count
+            && index + 1 < self.reader.index.len()
+            && !next_is_checked
+        {
+            self.load(index + 1)?;
+            self.load(index)?;
+        }
         match direction {
-            ScanDirection::Forward if before == count => self.enter_forward(index + 1, range),
+            ScanDirection::Forward if before == count => self.enter_forward(index + 1),
             ScanDirection::Forward => Ok(self.entry_at(before)),
             // The block's first key is in front, so `before` is at least 1.
             ScanDirection::Reverse => Ok(self.entry_at(before - 1)),
         }
     }
 
-    fn step(&mut self, range: &KeyRange) -> Result<Option<RawEntry>> {
+    fn step(&mut self) -> Result<Option<RawEntry>> {
         let (Some(at), Some(block)) = (self.at, &self.block) else {
             return Ok(None);
         };
         let (index, count) = (block.index, block.entries.len());
         match self.direction {
             ScanDirection::Forward if at + 1 < count => Ok(self.entry_at(at + 1)),
-            ScanDirection::Forward => self.enter_forward(index + 1, range),
+            ScanDirection::Forward => self.enter_forward(index + 1),
             ScanDirection::Reverse if at > 0 => Ok(self.entry_at(at - 1)),
             ScanDirection::Reverse => {
                 self.at = None;
