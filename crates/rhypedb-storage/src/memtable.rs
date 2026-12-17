@@ -105,16 +105,14 @@ impl MemTable {
         prefixes: &[&[u8]],
         version: u64,
     ) -> Vec<Vec<(Bytes, MemValue)>> {
-        prefixes
-            .iter()
-            .map(|p| self.scan_prefix(p, version))
-            .collect()
+        prefixes.iter().map(|p| self.scan_prefix(p, version)).collect()
     }
 
     /// Approximate heap bytes held by this memtable: every entry's key and
     /// value bytes plus [`ENTRY_OVERHEAD`].
     pub fn approximate_size(&self) -> usize {
-        self.size_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.size_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Number of entries (every version of every key, tombstones included) —
@@ -130,9 +128,7 @@ impl MemTable {
 
     /// Iterate all entries in sorted order. Used for flushing to SST.
     pub fn iter(&self) -> impl Iterator<Item = (Bytes, MemValue)> + '_ {
-        self.map
-            .iter()
-            .map(|e| (e.key().clone(), e.value().clone()))
+        self.map.iter().map(|e| (e.key().clone(), e.value().clone()))
     }
 
     /// Like `scan_prefix_max`, but begins emitting at the first user_key
@@ -326,10 +322,7 @@ impl MemTable {
             // Deduplicate: only take the first (latest) visible version per
             // user key. Versions of a key are adjacent and newest first, so
             // the last emitted key is the only one an entry can repeat.
-            if results
-                .last()
-                .is_some_and(|(prev, _)| prev.as_ref() == user_key)
-            {
+            if results.last().is_some_and(|(prev, _)| prev.as_ref() == user_key) {
                 continue;
             }
 

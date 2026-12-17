@@ -44,8 +44,7 @@ fn build(path: &std::path::Path, n: u64, compression: SstCompression) {
     let mut rng = 0x1234_5678u64;
     for id in 0..n {
         let key = InternalKey::new(&KeyBuilder::object(1, id), 1);
-        w.add(key.as_bytes(), &Some(make_value(id, &mut rng)))
-            .unwrap();
+        w.add(key.as_bytes(), &Some(make_value(id, &mut rng))).unwrap();
     }
     w.finish().unwrap();
 }

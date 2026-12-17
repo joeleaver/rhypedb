@@ -29,12 +29,7 @@ impl LsmCore {
     /// `WriteConflict`, while later transactions still conflict with it. The
     /// value committed last wins. See
     /// [`Transaction::record_put_unchecked`] for when this is sound.
-    pub fn put_unchecked(
-        &self,
-        txn: &mut Transaction,
-        user_key: &[u8],
-        value: Bytes,
-    ) -> Result<()> {
+    pub fn put_unchecked(&self, txn: &mut Transaction, user_key: &[u8], value: Bytes) -> Result<()> {
         txn.record_put_unchecked(Bytes::copy_from_slice(user_key), value);
         Ok(())
     }

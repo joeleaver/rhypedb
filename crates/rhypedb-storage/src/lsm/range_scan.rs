@@ -15,9 +15,9 @@ use bytes::Bytes;
 use crate::memtable::MemTable;
 use crate::mvcc::Transaction;
 use crate::mvcc::range::StatementWrites;
+use crate::range::{KeyRange, guard};
 use crate::range::visible::{VisibleCursor, VisibleEntry};
 use crate::range::window::WindowCursor;
-use crate::range::{KeyRange, guard};
 use crate::snapshot::ReadSnapshot;
 use crate::sst::SstRangeCursor;
 use crate::{Error, Result};
@@ -146,15 +146,10 @@ impl LsmCore {
                 let entries = SstRangeCursor::new(Arc::clone(sst));
                 Source::Sst(VisibleCursor::new(entries, snapshot, opts.direction))
             }));
-            sources.extend(
-                view.immutables
-                    .iter()
-                    .chain([&view.active])
-                    .map(|memtable| {
-                        let entries = WindowCursor::new(Arc::clone(memtable));
-                        Source::MemTable(VisibleCursor::new(entries, snapshot, opts.direction))
-                    }),
-            );
+            sources.extend(view.immutables.iter().chain([&view.active]).map(|memtable| {
+                let entries = WindowCursor::new(Arc::clone(memtable));
+                Source::MemTable(VisibleCursor::new(entries, snapshot, opts.direction))
+            }));
             sources.extend(txn.statement_writes().map(|writes| Source::Statements {
                 writes: WindowCursor::new(writes),
                 started: false,
@@ -202,11 +197,7 @@ impl Source {
         };
         Ok(next
             .filter(|(key, _)| !range.is_below(key) && !range.is_above(key))
-            .map(|(key, value)| VisibleEntry {
-                key,
-                version: UNCOMMITTED,
-                value,
-            }))
+            .map(|(key, value)| VisibleEntry { key, version: UNCOMMITTED, value }))
     }
 }
 
@@ -309,11 +300,7 @@ impl RangeScan {
     /// is settled, with the deciding entry's version at hand ([`UNCOMMITTED`]
     /// for the transaction's own statement writes).
     fn resolve(&self, entry: VisibleEntry) -> Option<(Bytes, Bytes)> {
-        let VisibleEntry {
-            key,
-            version: _,
-            value,
-        } = entry;
+        let VisibleEntry { key, version: _, value } = entry;
         let value = value?;
         Some(if self.opts.keys_only {
             (Bytes::copy_from_slice(&key), Bytes::new())

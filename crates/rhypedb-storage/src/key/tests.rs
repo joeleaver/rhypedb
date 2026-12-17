@@ -43,10 +43,7 @@ fn fulltext_marker_key_round_trips() {
     let marker = KeyBuilder::catalog_fulltext_marker(7, 3);
     assert!(marker.starts_with(&KeyBuilder::catalog_fulltext_marker_prefix()));
     assert!(marker.starts_with(&KeyBuilder::catalog_prefix_all()));
-    assert_eq!(
-        KeyBuilder::catalog_fulltext_marker_ids(&marker),
-        Some((7, 3))
-    );
+    assert_eq!(KeyBuilder::catalog_fulltext_marker_ids(&marker), Some((7, 3)));
     assert_eq!(KeyBuilder::catalog_fulltext_marker_ids(&marker[..10]), None);
 }
 

@@ -226,10 +226,7 @@ impl ZoneMap {
         }
         let num_blocks = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
         let num_fields = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-        let header = num_fields
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(8))
-            .ok_or_else(truncated)?;
+        let header = num_fields.checked_mul(4).and_then(|n| n.checked_add(8)).ok_or_else(truncated)?;
         if data.len() < header {
             return Err(truncated());
         }
@@ -358,13 +355,7 @@ mod tests {
         let mut b = ZoneBuilder::new();
         b.record(0, &[(YEAR_ID, 100u64.to_be_bytes())]);
         b.record(0, &[(YEAR_ID, 50u64.to_be_bytes())]);
-        b.record(
-            1,
-            &[
-                (AGE_ID, 30u64.to_be_bytes()),
-                (YEAR_ID, 200u64.to_be_bytes()),
-            ],
-        );
+        b.record(1, &[(AGE_ID, 30u64.to_be_bytes()), (YEAR_ID, 200u64.to_be_bytes())]);
 
         assert_eq!(b.num_blocks, 2);
         assert_eq!(b.field_ids.len(), 2);
@@ -436,20 +427,12 @@ mod tests {
                 rng ^= rng << 17;
                 rng % n
             };
-            let mut dense = Dense {
-                ids: Vec::new(),
-                idx: HashMap::new(),
-                bounds: Vec::new(),
-            };
+            let mut dense = Dense { ids: Vec::new(), idx: HashMap::new(), bounds: Vec::new() };
             let mut sparse = ZoneBuilder::new();
             let mut block = 0usize;
             for _ in 0..next(300) {
                 block += next(40) as usize; // gaps, often long
-                let b = if next(10) == 0 {
-                    block.saturating_sub(next(50) as usize)
-                } else {
-                    block
-                };
+                let b = if next(10) == 0 { block.saturating_sub(next(50) as usize) } else { block };
                 let fields: Vec<(u32, [u8; 8])> = (0..next(3))
                     .map(|_| (next(5) as u32 + 1, next(1000).to_be_bytes()))
                     .collect();
@@ -483,13 +466,7 @@ mod tests {
     #[test]
     fn from_bytes_reads_bounds_in_place_and_rejects_truncation() {
         let mut b = ZoneBuilder::new();
-        b.record(
-            0,
-            &[
-                (YEAR_ID, 1900u64.to_be_bytes()),
-                (AGE_ID, 30u64.to_be_bytes()),
-            ],
-        );
+        b.record(0, &[(YEAR_ID, 1900u64.to_be_bytes()), (AGE_ID, 30u64.to_be_bytes())]);
         b.record(2, &[(YEAR_ID, 2020u64.to_be_bytes())]);
         let mut buf = Vec::new();
         b.write_to(&mut buf).unwrap();

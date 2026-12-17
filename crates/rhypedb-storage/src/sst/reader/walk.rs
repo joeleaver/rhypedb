@@ -55,11 +55,7 @@ impl Iterator for SstEntryCursor<'_> {
                     )));
                 }
                 let key = blk.slice(key_start..key_end);
-                let value = if is_tomb {
-                    None
-                } else {
-                    Some(blk.slice(key_end..val_end))
-                };
+                let value = if is_tomb { None } else { Some(blk.slice(key_end..val_end)) };
                 self.pos = val_end;
                 return Some(Ok((key, value)));
             }
@@ -67,8 +63,7 @@ impl Iterator for SstEntryCursor<'_> {
                 // Release the last block's buffer as soon as the walk ends.
                 self.blk = Bytes::new();
                 if self.release_behind {
-                    self.reader
-                        .release_pages(self.released_to, self.reader.data_end);
+                    self.reader.release_pages(self.released_to, self.reader.data_end);
                     self.released_to = self.reader.data_end;
                 }
                 return None;
@@ -139,10 +134,7 @@ impl SstReader {
     /// them again (a concurrent query, or a slice this walk handed out) just
     /// faults them back in. Results are identical to `entry_cursor`.
     pub fn entry_cursor_releasing(&self) -> SstEntryCursor<'_> {
-        SstEntryCursor {
-            release_behind: true,
-            ..self.entry_cursor()
-        }
+        SstEntryCursor { release_behind: true, ..self.entry_cursor() }
     }
 
     /// Find the maximum version stored in this SST file.
@@ -276,11 +268,7 @@ impl<'a> Iterator for SstIterator<'a> {
         let key = self.block.slice(key_start..key_end);
 
         let is_tombstone = value_len_raw == TOMBSTONE_MARKER;
-        let value_len = if is_tombstone {
-            0
-        } else {
-            value_len_raw as usize
-        };
+        let value_len = if is_tombstone { 0 } else { value_len_raw as usize };
         let val_end = key_end + value_len;
         if val_end > self.block.len() {
             self.done = true;

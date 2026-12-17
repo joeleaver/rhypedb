@@ -90,11 +90,7 @@ fn snapshot_is_warm_equivalent_across_workloads() {
         // then data equivalence.
         assert_snapshot_files_present(snap_dir.path(), &manifest, seed);
         verify_snapshot_equivalent(snap_dir.path(), &shadow, seed);
-        assert_eq!(
-            read_keyspace(&db),
-            shadow,
-            "snapshot must not mutate the source (seed={seed})"
-        );
+        assert_eq!(read_keyspace(&db), shadow, "snapshot must not mutate the source (seed={seed})");
 
         // Point-in-time independence: mutate + compact the SOURCE (the compaction
         // unlinks the SSTs the snapshot hard-linked), then re-verify the snapshot
@@ -156,11 +152,7 @@ fn fuzz_snapshot_crash_preserves_source() {
                 let _ = db.snapshot_to(snap_dir.path());
                 unreachable!("snapshot_to must have crashed at the armed site");
             }));
-            assert_eq!(
-                outcome,
-                Caught::Crashed(site),
-                "expected a crash at {site:?} (seed={seed})"
-            );
+            assert_eq!(outcome, Caught::Crashed(site), "expected a crash at {site:?} (seed={seed})");
             crash_inject::disarm();
             // The crash interrupted snapshot_to before its FINAL step (the wal.log
             // copy), so the destination is detectably incomplete — a backup that

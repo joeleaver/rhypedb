@@ -58,19 +58,14 @@ fn meta_block_records_versions_and_legacy_files_still_walk() {
         ];
         for (k, v) in &entries {
             let ik = InternalKey::new(k, *v);
-            w.add(ik.as_bytes(), &Some(Bytes::from_static(b"x")))
-                .unwrap();
+            w.add(ik.as_bytes(), &Some(Bytes::from_static(b"x"))).unwrap();
         }
         w.finish().unwrap();
 
         let r = SstReader::open(&path).unwrap();
         assert_eq!(
             r.file_meta(),
-            Some(SstFileMeta {
-                min_version: 2,
-                max_version: 900,
-                entry_count: 4
-            }),
+            Some(SstFileMeta { min_version: 2, max_version: 900, entry_count: 4 }),
             "{compression:?}"
         );
         assert_eq!(r.max_version().unwrap(), 900);
@@ -81,12 +76,7 @@ fn meta_block_records_versions_and_legacy_files_still_walk() {
         // into it when `strip_meta_to_legacy` runs.
         let all: Vec<_> = r
             .iter()
-            .map(|(k, v)| {
-                (
-                    Bytes::copy_from_slice(&k),
-                    v.map(|b| Bytes::copy_from_slice(&b)),
-                )
-            })
+            .map(|(k, v)| (Bytes::copy_from_slice(&k), v.map(|b| Bytes::copy_from_slice(&b))))
             .collect();
         drop(r);
 
@@ -95,11 +85,7 @@ fn meta_block_records_versions_and_legacy_files_still_walk() {
         assert!(legacy.version == SST_VERSION_V5 || legacy.version == SST_VERSION_V6_LZ4);
         assert_eq!(legacy.file_meta(), None);
         assert_eq!(legacy.max_version().unwrap(), 900, "legacy walk");
-        assert_eq!(
-            legacy.iter().collect::<Vec<_>>(),
-            all,
-            "legacy data identical"
-        );
+        assert_eq!(legacy.iter().collect::<Vec<_>>(), all, "legacy data identical");
         assert_eq!(
             legacy.get_versioned(b"b", u64::MAX).unwrap(),
             Some(Some(Bytes::from_static(b"x")))
@@ -115,11 +101,7 @@ fn empty_sst_meta_is_zero() {
     let r = SstReader::open(&path).unwrap();
     assert_eq!(
         r.file_meta(),
-        Some(SstFileMeta {
-            min_version: 0,
-            max_version: 0,
-            entry_count: 0
-        })
+        Some(SstFileMeta { min_version: 0, max_version: 0, entry_count: 0 })
     );
 }
 
@@ -167,9 +149,7 @@ fn missing_key_returns_none() {
 
     let mut writer = SstWriter::new(&sst_path).unwrap();
     let key = InternalKey::new(b"exists", 1);
-    writer
-        .add(key.as_bytes(), &Some(Bytes::from("yes")))
-        .unwrap();
+    writer.add(key.as_bytes(), &Some(Bytes::from("yes"))).unwrap();
     writer.finish().unwrap();
 
     let reader = SstReader::open(&sst_path).unwrap();
@@ -193,8 +173,12 @@ fn versioned_get() {
     writer
         .add(k10.as_bytes(), &Some(Bytes::from("v10")))
         .unwrap();
-    writer.add(k5.as_bytes(), &Some(Bytes::from("v5"))).unwrap();
-    writer.add(k1.as_bytes(), &Some(Bytes::from("v1"))).unwrap();
+    writer
+        .add(k5.as_bytes(), &Some(Bytes::from("v5")))
+        .unwrap();
+    writer
+        .add(k1.as_bytes(), &Some(Bytes::from("v1")))
+        .unwrap();
     writer.finish().unwrap();
 
     let reader = SstReader::open(&sst_path).unwrap();

@@ -477,10 +477,7 @@ mod tests {
             let mut wal = Wal::open(&wal_path).unwrap();
             for i in 0..10u64 {
                 wal.append_txn(
-                    &[(
-                        Bytes::from(format!("key{i}")),
-                        Some(Bytes::from(format!("val{i}"))),
-                    )],
+                    &[(Bytes::from(format!("key{i}")), Some(Bytes::from(format!("val{i}"))))],
                     i + 1,
                 )
                 .unwrap();
@@ -544,11 +541,8 @@ mod tests {
             assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), good);
             wal.append_txn(&put("next"), 4).unwrap();
             wal.sync().unwrap();
-            let keys: Vec<_> = Wal::replay(&wal_path)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.key)
-                .collect();
+            let keys: Vec<_> =
+                Wal::replay(&wal_path).unwrap().into_iter().map(|r| r.key).collect();
             assert_eq!(keys, ["good", "next"]);
         }
     }
@@ -565,10 +559,8 @@ mod tests {
         wal.append_txn(&put("good"), 1).unwrap();
         let good = wal.end();
         let faults = inject(&wal_path, |step| {
-            (step == Step::Append).then_some(Fault {
-                kind: std::io::ErrorKind::StorageFull,
-                written: 7,
-            })
+            (step == Step::Append)
+                .then_some(Fault { kind: std::io::ErrorKind::StorageFull, written: 7 })
         });
         wal.append_txn(&put("failed"), 2).unwrap_err();
         drop(faults);
@@ -580,11 +572,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), torn);
         assert_eq!(wal.cut_back(good), FailedBytes::Gone);
         wal.append_txn(&put("next"), 4).unwrap();
-        let keys: Vec<_> = Wal::replay(&wal_path)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.key)
-            .collect();
+        let keys: Vec<_> = Wal::replay(&wal_path).unwrap().into_iter().map(|r| r.key).collect();
         assert_eq!(keys, ["good", "next"]);
     }
 
@@ -598,11 +586,8 @@ mod tests {
         let wal_path = dir.path().join("test.wal");
         {
             let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(
-                &[(Bytes::from_static(b"k1"), Some(Bytes::from_static(b"v1")))],
-                1,
-            )
-            .unwrap();
+            wal.append_txn(&[(Bytes::from_static(b"k1"), Some(Bytes::from_static(b"v1")))], 1)
+                .unwrap();
             wal.append_txn(
                 &[
                     (Bytes::from_static(b"k2"), Some(Bytes::from_static(b"v2"))),
@@ -692,14 +677,8 @@ mod tests {
 
         {
             let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(
-                &[(
-                    Bytes::from_static(b"good"),
-                    Some(Bytes::from_static(b"record")),
-                )],
-                1,
-            )
-            .unwrap();
+            wal.append_txn(&[(Bytes::from_static(b"good"), Some(Bytes::from_static(b"record")))], 1)
+                .unwrap();
             wal.sync().unwrap();
         }
 

@@ -11,12 +11,7 @@ const ROWS: u64 = 20_000;
 fn big_tree(dir: &Path, compression: SstCompression) -> Arc<LsmTree> {
     let tree = LsmTree::open(config(dir, compression)).unwrap();
     for part in 0..5 {
-        write(
-            &tree,
-            (0..ROWS)
-                .filter(|id| id % 5 == part)
-                .map(|id| (id_key(id), Some("value"))),
-        );
+        write(&tree, (0..ROWS).filter(|id| id % 5 == part).map(|id| (id_key(id), Some("value"))));
         match part {
             0..3 => tree.flush().unwrap(),
             3 => tree.publish_levels(|levels| levels.rotated()),
@@ -27,13 +22,7 @@ fn big_tree(dir: &Path, compression: SstCompression) -> Arc<LsmTree> {
     tree
 }
 
-fn take(
-    tree: &LsmTree,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-    opts: RangeScanOptions,
-    n: usize,
-) -> (Vec<u64>, ReadCount) {
+fn take(tree: &LsmTree, lower: Bound<&[u8]>, upper: Bound<&[u8]>, opts: RangeScanOptions, n: usize) -> (Vec<u64>, ReadCount) {
     let txn = tree.begin_txn();
     count_reads(|| {
         tree.scan_range(&txn, lower, upper, opts)
@@ -66,10 +55,7 @@ fn one_row_of_a_huge_range_reads_a_few_blocks() {
 
             let (ids, read) = take(&tree, lower, upper, opts, 50);
             assert_eq!(ids.len(), 50);
-            assert!(
-                read.blocks <= 3 * (per_sst + 1) && read.entries <= 2 * 60,
-                "{read:?}"
-            );
+            assert!(read.blocks <= 3 * (per_sst + 1) && read.entries <= 2 * 60, "{read:?}");
         }
     }
 }
@@ -104,8 +90,7 @@ fn a_key_with_more_versions_than_fit_in_many_blocks() {
         let mut snapshots = Vec::new();
         for i in 0..200 {
             let mut txn = tree.begin_txn();
-            tree.put(&mut txn, b"hot", Bytes::from(format!("{i}")))
-                .unwrap();
+            tree.put(&mut txn, b"hot", Bytes::from(format!("{i}"))).unwrap();
             tree.commit(&mut txn).unwrap();
             snapshots.push(tree.begin_txn());
             if i == 120 {
@@ -129,11 +114,7 @@ fn a_key_with_more_versions_than_fit_in_many_blocks() {
                         rows.reverse();
                     }
                     let values: Vec<_> = rows.iter().map(|(_, v)| v.as_ref()).collect();
-                    assert_eq!(
-                        values,
-                        [b"a", format!("{i}").as_bytes(), b"z"],
-                        "stage {stage}"
-                    );
+                    assert_eq!(values, [b"a", format!("{i}").as_bytes(), b"z"], "stage {stage}");
                 }
             }
         }
@@ -153,13 +134,5 @@ fn a_long_run_of_tombstones_is_passed_over() {
     assert_eq!(forward, [id_key(0), id_key(9_999)]);
     let reverse = keys(&tree, Unbounded, Unbounded, REVERSE);
     assert_eq!(reverse, [id_key(9_999), id_key(0)]);
-    assert!(
-        keys(
-            &tree,
-            Included(&id_key(1)),
-            Excluded(&id_key(9_999)),
-            REVERSE
-        )
-        .is_empty()
-    );
+    assert!(keys(&tree, Included(&id_key(1)), Excluded(&id_key(9_999)), REVERSE).is_empty());
 }

@@ -15,16 +15,10 @@ use crate::wal::faults::{Fault, Step, inject};
 
 /// Fail with a full disk, after `written` bytes if the step is a write.
 pub(super) fn full_after(written: usize) -> Option<Fault> {
-    Some(Fault {
-        kind: ErrorKind::StorageFull,
-        written,
-    })
+    Some(Fault { kind: ErrorKind::StorageFull, written })
 }
 
-pub(super) const FULL: Option<Fault> = Some(Fault {
-    kind: ErrorKind::StorageFull,
-    written: 0,
-});
+pub(super) const FULL: Option<Fault> = Some(Fault { kind: ErrorKind::StorageFull, written: 0 });
 
 /// A hook that fails the steps in `failing` while `armed` is set.
 fn failing(
@@ -36,9 +30,7 @@ fn failing(
 }
 
 pub(super) fn says_unknown(error: &Error) -> bool {
-    error
-        .to_string()
-        .contains("outcome of this commit is unknown")
+    error.to_string().contains("outcome of this commit is unknown")
 }
 
 fn wal_path(dir: &Path) -> PathBuf {
@@ -54,12 +46,8 @@ fn reopened(dir: &Path) -> Vec<(Bytes, Bytes)> {
 /// closed at once or after further commits.
 #[test]
 fn a_failed_commit_is_gone_and_later_ones_survive() {
-    let steps: [(Step, usize); 4] = [
-        (Step::Append, 0),
-        (Step::Append, 30),
-        (Step::Append, usize::MAX),
-        (Step::Sync, 0),
-    ];
+    let steps: [(Step, usize); 4] =
+        [(Step::Append, 0), (Step::Append, 30), (Step::Append, usize::MAX), (Step::Sync, 0)];
     for (failing, written) in steps {
         for commits_after in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -86,11 +74,7 @@ fn a_failed_commit_is_gone_and_later_ones_survive() {
                 let replaced = usize::from(failing == Step::Sync && commits_after);
                 assert_eq!(tree.sst_count(), replaced);
             }
-            assert_eq!(
-                reopened(dir.path()),
-                rows(&acked),
-                "{failing:?} {written} {commits_after}"
-            );
+            assert_eq!(reopened(dir.path()), rows(&acked), "{failing:?} {written} {commits_after}");
         }
     }
 }
@@ -104,10 +88,7 @@ fn a_full_disk_refuses_writes_without_filling_up_and_recovers() {
     put_kv(&tree, b"ka", b"a1");
     let armed = Arc::new(AtomicBool::new(true));
     let steps = Arc::new(AtomicUsize::new(0));
-    let full = failing(
-        &armed,
-        &[Step::Append, Step::Sync, Step::Cut, Step::FreshWrite],
-    );
+    let full = failing(&armed, &[Step::Append, Step::Sync, Step::Cut, Step::FreshWrite]);
     let counted = Arc::clone(&steps);
     let _faults = inject(&wal_path(dir.path()), move |step| {
         counted.fetch_add(1, Ordering::SeqCst);
@@ -147,14 +128,8 @@ fn a_bad_wal_is_replaced_though_the_memtable_is_empty() {
             &wal_path(dir.path()),
             failing(&armed, &[Step::Sync, Step::Cut, Step::FreshWrite]),
         );
-        assert!(says_unknown(
-            &try_put(&tree, "kfailed", b"never").unwrap_err()
-        ));
-        assert_eq!(
-            Wal::replay(wal_path(dir.path())).unwrap().len(),
-            1,
-            "it is in there"
-        );
+        assert!(says_unknown(&try_put(&tree, "kfailed", b"never").unwrap_err()));
+        assert_eq!(Wal::replay(wal_path(dir.path())).unwrap().len(), 1, "it is in there");
         let mut acked = vec![];
         let left = if snapshot {
             assert!(tree.snapshot_to(&dst.path().join("early")).is_err());
@@ -186,10 +161,7 @@ fn a_replacement_settles_the_outcome_when_the_cut_fails() {
         });
         let error = try_put(&tree, "kfailed", b"never").unwrap_err();
         assert!(is_disk_full(&error) && !says_unknown(&error), "{error}");
-        assert!(
-            Wal::replay(wal_path(dir.path())).unwrap().is_empty(),
-            "a new WAL"
-        );
+        assert!(Wal::replay(wal_path(dir.path())).unwrap().is_empty(), "a new WAL");
         drop(faults);
         drop(tree);
         assert_eq!(reopened(dir.path()), rows(&[("ka", "a1")]));
@@ -210,20 +182,13 @@ fn rows_the_kernel_dropped_after_a_failed_fsync_are_saved_from_memory() {
         put_kv(&tree, b"ka", b"a1");
         put_kv(&tree, b"kb", b"b1");
         let path = wal_path(dir.path());
-        let durable = if sync_on_commit {
-            std::fs::metadata(&path).unwrap().len()
-        } else {
-            8
-        };
+        let durable = if sync_on_commit { std::fs::metadata(&path).unwrap().len() } else { 8 };
         let dropped = path.clone();
         let faults = inject(&path, move |step| match step {
             Step::Append if !sync_on_commit => full_after(30),
             Step::Sync | Step::CutSync => {
                 use std::io::{Seek, SeekFrom, Write};
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&dropped)
-                    .unwrap();
+                let mut file = std::fs::OpenOptions::new().write(true).open(&dropped).unwrap();
                 let len = file.metadata().unwrap().len();
                 file.seek(SeekFrom::Start(durable)).unwrap();
                 file.write_all(&vec![0; (len - durable) as usize]).unwrap();
@@ -231,9 +196,7 @@ fn rows_the_kernel_dropped_after_a_failed_fsync_are_saved_from_memory() {
             }
             _ => None,
         });
-        assert!(!says_unknown(
-            &try_put(&tree, "kfailed", b"never").unwrap_err()
-        ));
+        assert!(!says_unknown(&try_put(&tree, "kfailed", b"never").unwrap_err()));
         drop(faults);
         // A crash here already has both rows.
         let image = tempfile::tempdir().unwrap();
@@ -241,10 +204,7 @@ fn rows_the_kernel_dropped_after_a_failed_fsync_are_saved_from_memory() {
         assert_eq!(reopened(image.path()), rows(&[("ka", "a1"), ("kb", "b1")]));
         put_kv(&tree, b"kc", b"c1");
         drop(tree);
-        assert_eq!(
-            reopened(dir.path()),
-            rows(&[("ka", "a1"), ("kb", "b1"), ("kc", "c1")])
-        );
+        assert_eq!(reopened(dir.path()), rows(&[("ka", "a1"), ("kb", "b1"), ("kc", "c1")]));
     }
 }
 
@@ -293,10 +253,7 @@ fn a_commit_queued_behind_the_failing_one_does_not_use_the_bad_wal() {
         queued.join().unwrap().unwrap();
     });
     drop(faults);
-    assert!(
-        tree.sst_count() >= 1,
-        "the WAL was replaced before `kb` was logged"
-    );
+    assert!(tree.sst_count() >= 1, "the WAL was replaced before `kb` was logged");
     let all = rows(&[("ka", "a1"), ("kb", "b1")]);
     assert_eq!(scan(&tree), all);
     drop(tree);
@@ -309,11 +266,8 @@ fn a_failed_transaction_can_be_committed_again() {
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(config(dir.path())).unwrap();
     let mut txn = tree.begin_txn();
-    tree.put(&mut txn, b"ka", Bytes::from_static(b"a1"))
-        .unwrap();
-    let faults = inject(&wal_path(dir.path()), |step| {
-        (step == Step::Sync).then_some(FULL?)
-    });
+    tree.put(&mut txn, b"ka", Bytes::from_static(b"a1")).unwrap();
+    let faults = inject(&wal_path(dir.path()), |step| (step == Step::Sync).then_some(FULL?));
     assert!(tree.commit(&mut txn).is_err());
     drop(faults);
     assert_eq!(get(&tree, b"ka"), None);
@@ -337,9 +291,7 @@ fn commits_after_a_reopen_survive_the_loss_of_a_batch_that_was_never_synced() {
         let faults = inject(&path, |step| {
             matches!(step, Step::Sync | Step::Cut | Step::FreshWrite).then_some(FULL?)
         });
-        assert!(says_unknown(
-            &try_put(&tree, "kfailed", b"maybe").unwrap_err()
-        ));
+        assert!(says_unknown(&try_put(&tree, "kfailed", b"maybe").unwrap_err()));
         drop(faults);
         let end = std::fs::metadata(&path).unwrap().len();
         // The file whose pages were dropped, whatever it is called later.
@@ -355,9 +307,7 @@ fn commits_after_a_reopen_survive_the_loss_of_a_batch_that_was_never_synced() {
 
         // The power goes: the pages are gone from that file.
         never_written.seek(SeekFrom::Start(start)).unwrap();
-        never_written
-            .write_all(&vec![0; (end - start) as usize])
-            .unwrap();
+        never_written.write_all(&vec![0; (end - start) as usize]).unwrap();
         assert_eq!(reopened(dir.path()), found);
     }
 }
@@ -367,12 +317,8 @@ fn commits_after_a_reopen_survive_the_loss_of_a_batch_that_was_never_synced() {
 /// write that can replaces it. A crash at any step loses nothing.
 #[test]
 fn open_replaces_the_recovered_wal_at_every_failure_and_crash() {
-    const STEPS: [Step; 4] = [
-        Step::SettleWrite,
-        Step::SettleSync,
-        Step::SettleRename,
-        Step::SettleSyncDir,
-    ];
+    const STEPS: [Step; 4] =
+        [Step::SettleWrite, Step::SettleSync, Step::SettleRename, Step::SettleSyncDir];
     let reached: Arc<parking_lot::Mutex<Vec<Step>>> = Arc::default();
     let is_settle = |step: &Step| STEPS.contains(step);
     for failing in [None, Some(0), Some(1), Some(2), Some(3)].map(|i| i.map(|i: usize| STEPS[i])) {
@@ -414,9 +360,7 @@ fn open_replaces_the_recovered_wal_at_every_failure_and_crash() {
 
         if failing.is_some() {
             tree.set_fail_hook(Some(Arc::new(|_| Err(disk_full()))));
-            assert!(is_disk_full(
-                &try_put(&tree, "krefused", b"never").unwrap_err()
-            ));
+            assert!(is_disk_full(&try_put(&tree, "krefused", b"never").unwrap_err()));
             assert_eq!(std::fs::read(&path).unwrap(), before, "nothing appended");
             tree.set_fail_hook(None);
         }
@@ -432,11 +376,7 @@ fn open_replaces_the_recovered_wal_at_every_failure_and_crash() {
 /// the store was created) holds nothing, and must not be appended to as it is.
 #[test]
 fn a_torn_wal_header_is_replaced_at_open() {
-    for header in [
-        &b"RHY"[..],
-        &[0; 8],
-        b"garbage that is longer than a header",
-    ] {
+    for header in [&b"RHY"[..], &[0; 8], b"garbage that is longer than a header"] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(wal_path(dir.path()), header).unwrap();
         let tree = LsmTree::open(config(dir.path())).unwrap();
@@ -460,12 +400,8 @@ fn a_replacement_that_is_not_durable_yet_is_not_used() {
     });
     fail_at(&tree, FailPoint::SyncWalDir);
     // A power failure could still bring the old WAL back.
-    assert!(says_unknown(
-        &try_put(&tree, "kfailed", b"never").unwrap_err()
-    ));
-    assert!(is_disk_full(
-        &try_put(&tree, "krefused", b"never").unwrap_err()
-    ));
+    assert!(says_unknown(&try_put(&tree, "kfailed", b"never").unwrap_err()));
+    assert!(is_disk_full(&try_put(&tree, "krefused", b"never").unwrap_err()));
     assert!(Wal::replay(wal_path(dir.path())).unwrap().is_empty());
     drop(faults);
     tree.set_fail_hook(None);

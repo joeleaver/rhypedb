@@ -122,11 +122,7 @@ mod hook {
 
     pub(super) fn at(path: &Path, step: Step) -> Option<Fault> {
         // Cloned out, so a hook that blocks holds no lock.
-        let hook = HOOKS
-            .lock()
-            .iter()
-            .find(|(p, _)| p == path)
-            .map(|(_, h)| Arc::clone(h));
+        let hook = HOOKS.lock().iter().find(|(p, _)| p == path).map(|(_, h)| Arc::clone(h));
         hook.and_then(|hook| hook(step))
     }
 }

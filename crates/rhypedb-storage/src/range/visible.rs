@@ -22,11 +22,7 @@ pub(crate) struct VisibleEntry {
 impl VisibleEntry {
     fn from_raw((key, value): RawEntry) -> Result<Self> {
         let (key, version) = split_internal(&key)?;
-        Ok(Self {
-            key,
-            version,
-            value,
-        })
+        Ok(Self { key, version, value })
     }
 }
 
@@ -110,18 +106,12 @@ impl<C: InternalCursor + Clone> VisibleCursor<C> {
             let (user_key, _) = split_internal(&key)?;
             let in_range = !range.is_above(&user_key);
             // Version 0, the oldest, has the greatest internal key.
-            let end = if in_range {
-                InternalKey::new(&user_key, 0).into_bytes()
-            } else {
-                key
-            };
+            let end = if in_range { InternalKey::new(&user_key, 0).into_bytes() } else { key };
             if cfg!(debug_assertions) {
                 guard::assert_none_behind(self.entries.clone(), self.snapshot, &end, range);
             }
             if in_range {
-                return self
-                    .entries
-                    .seek(Bound::Included(&end), ScanDirection::Reverse);
+                return self.entries.seek(Bound::Included(&end), ScanDirection::Reverse);
             }
         }
         self.entries

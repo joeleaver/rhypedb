@@ -47,16 +47,11 @@ fn in_memory() -> Arc<LsmTree> {
 }
 
 /// Commit `rows` in one transaction (`None` deletes).
-fn write<K: AsRef<[u8]>>(
-    tree: &LsmTree,
-    rows: impl IntoIterator<Item = (K, Option<&'static str>)>,
-) {
+fn write<K: AsRef<[u8]>>(tree: &LsmTree, rows: impl IntoIterator<Item = (K, Option<&'static str>)>) {
     let mut txn = tree.begin_txn();
     for (key, value) in rows {
         match value {
-            Some(v) => tree
-                .put(&mut txn, key.as_ref(), Bytes::from_static(v.as_bytes()))
-                .unwrap(),
+            Some(v) => tree.put(&mut txn, key.as_ref(), Bytes::from_static(v.as_bytes())).unwrap(),
             None => tree.delete(&mut txn, key.as_ref()).unwrap(),
         }
     }
@@ -64,12 +59,7 @@ fn write<K: AsRef<[u8]>>(
 }
 
 /// The keys of a full scan in a fresh transaction.
-fn keys(
-    tree: &LsmTree,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-    opts: RangeScanOptions,
-) -> Vec<Vec<u8>> {
+fn keys(tree: &LsmTree, lower: Bound<&[u8]>, upper: Bound<&[u8]>, opts: RangeScanOptions) -> Vec<Vec<u8>> {
     let txn = tree.begin_txn();
     tree.scan_range(&txn, lower, upper, opts)
         .unwrap()

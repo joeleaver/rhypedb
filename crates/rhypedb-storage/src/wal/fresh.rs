@@ -36,12 +36,8 @@ impl FreshWal {
     /// Write a durable, empty framed WAL beside the one at `path`. A file
     /// left at the temporary path by an earlier failure or crash is replaced.
     pub fn prepare(path: &Path) -> Result<Self> {
-        Self::write(
-            path,
-            &WAL_MAGIC[..],
-            WAL_MAGIC.len() as u64,
-            [Step::FreshWrite, Step::FreshSync],
-        )
+        let len = WAL_MAGIC.len() as u64;
+        Self::write(path, &WAL_MAGIC[..], len, [Step::FreshWrite, Step::FreshSync])
     }
 
     /// Write the first `len` bytes of `contents`, a whole WAL, to a durable
@@ -128,11 +124,7 @@ impl FreshWal {
         #[cfg(unix)]
         if let Some(dir) = wal_path.parent() {
             // A bare file name is in the current directory.
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            };
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
             File::open(dir)?.sync_all()?;
         }
         #[cfg(not(unix))]

@@ -6,8 +6,7 @@ use std::ops::Bound::Unbounded;
 fn assert_owned<T: Send + 'static>(_: &T) {}
 
 fn drain(scan: &mut RangeScan) -> Vec<(u64, Bytes)> {
-    scan.map(|row| row.map(|(k, v)| (id_of(&k), v)).unwrap())
-        .collect()
+    scan.map(|row| row.map(|(k, v)| (id_of(&k), v)).unwrap()).collect()
 }
 
 /// Started on rows in every layer; then everything under it is overwritten,
@@ -19,12 +18,7 @@ fn an_open_scan_survives_its_transaction_and_compaction() {
             let dir = tempfile::tempdir().unwrap();
             let tree = LsmTree::open(config(dir.path(), compression)).unwrap();
             for part in 0..4u64 {
-                write(
-                    &tree,
-                    (0..400)
-                        .filter(|id| id % 4 == part)
-                        .map(|id| (id_key(id), Some("old"))),
-                );
+                write(&tree, (0..400).filter(|id| id % 4 == part).map(|id| (id_key(id), Some("old"))));
                 if part < 3 {
                     tree.flush().unwrap();
                 }
@@ -32,18 +26,11 @@ fn an_open_scan_survives_its_transaction_and_compaction() {
             let mut txn = tree.begin_txn();
             let mut scan = tree.scan_range(&txn, Unbounded, Unbounded, opts).unwrap();
             assert_owned(&scan);
-            let first: Vec<_> = scan
-                .by_ref()
-                .take(10)
-                .map(|row| id_of(&row.unwrap().0))
-                .collect();
+            let first: Vec<_> = scan.by_ref().take(10).map(|row| id_of(&row.unwrap().0)).collect();
             tree.commit(&mut txn).unwrap();
             drop(txn);
 
-            write(
-                &tree,
-                (0..400).map(|id| (id_key(id), (id % 2 == 0).then_some("new"))),
-            );
+            write(&tree, (0..400).map(|id| (id_key(id), (id % 2 == 0).then_some("new"))));
             tree.flush().unwrap();
             tree.compact().unwrap();
             assert_eq!(tree.sst_count(), 1);
@@ -54,10 +41,7 @@ fn an_open_scan_survives_its_transaction_and_compaction() {
             // ...and the old one still sees its own, from another thread.
             let rest = std::thread::spawn(move || drain(&mut scan)).join().unwrap();
             assert!(rest.iter().all(|(_, v)| v.as_ref() == b"old"));
-            let mut ids: Vec<u64> = first
-                .into_iter()
-                .chain(rest.into_iter().map(|(id, _)| id))
-                .collect();
+            let mut ids: Vec<u64> = first.into_iter().chain(rest.into_iter().map(|(id, _)| id)).collect();
             if opts.direction == ScanDirection::Reverse {
                 ids.reverse();
             }
@@ -73,11 +57,7 @@ fn the_scan_holds_the_snapshot_until_it_ends() {
     let held = |tree: &LsmTree| tree.txn_manager().active_snapshot_stats().1;
 
     // Dropped early, read to the end, and over an empty range.
-    for (rows, upper) in [
-        (1, Unbounded),
-        (3, Unbounded),
-        (1, Bound::Excluded(&b""[..])),
-    ] {
+    for (rows, upper) in [(1, Unbounded), (3, Unbounded), (1, Bound::Excluded(&b""[..]))] {
         let mut txn = tree.begin_txn();
         let snapshot = txn.snapshot_version();
         let mut scan = tree.scan_range(&txn, Unbounded, upper, FORWARD).unwrap();
@@ -101,17 +81,13 @@ fn compaction_keeps_the_held_versions() {
     tree.flush().unwrap();
     let txn = tree.begin_txn();
     let snapshot = txn.snapshot_version();
-    let scan = tree
-        .scan_range(&txn, Unbounded, Unbounded, FORWARD)
-        .unwrap();
+    let scan = tree.scan_range(&txn, Unbounded, Unbounded, FORWARD).unwrap();
     drop(txn);
     write(&tree, [("a", Some("new"))]);
     tree.flush().unwrap();
     tree.compact().unwrap();
     let view = tree.levels();
-    let [sst] = &view.ssts[..] else {
-        panic!("compacted into one file")
-    };
+    let [sst] = &view.ssts[..] else { panic!("compacted into one file") };
     let kept = sst.get_versioned(b"a", snapshot).unwrap();
     assert_eq!(kept, Some(Some(Bytes::from_static(b"old"))));
     drop(scan);
@@ -134,10 +110,7 @@ fn a_finished_transaction_cannot_start_a_scan() {
 #[test]
 fn statement_writes_show_as_they_were_when_the_scan_started() {
     let tree = in_memory();
-    write(
-        &tree,
-        [("a", Some("1")), ("b", Some("1")), ("c", Some("1"))],
-    );
+    write(&tree, [("a", Some("1")), ("b", Some("1")), ("c", Some("1"))]);
     tree.flush().unwrap();
     let mut txn = tree.begin_txn();
     tree.put(&mut txn, b"b", Bytes::from_static(b"2")).unwrap();
@@ -156,18 +129,9 @@ fn statement_writes_show_as_they_were_when_the_scan_started() {
     let last = open(&txn, FORWARD);
 
     let b = Bytes::from_static;
-    assert_eq!(
-        rows(before),
-        [(b(b"a"), b(b"1")), (b(b"b"), b(b"1")), (b(b"c"), b(b"1"))]
-    );
-    assert_eq!(
-        rows(after),
-        [(b(b"d"), b(b"2")), (b(b"b"), b(b"2")), (b(b"a"), b(b"1"))]
-    );
-    assert_eq!(
-        rows(unfinished),
-        [(b(b"a"), b(b"1")), (b(b"b"), b(b"2")), (b(b"d"), b(b"2"))]
-    );
+    assert_eq!(rows(before), [(b(b"a"), b(b"1")), (b(b"b"), b(b"1")), (b(b"c"), b(b"1"))]);
+    assert_eq!(rows(after), [(b(b"d"), b(b"2")), (b(b"b"), b(b"2")), (b(b"a"), b(b"1"))]);
+    assert_eq!(rows(unfinished), [(b(b"a"), b(b"1")), (b(b"b"), b(b"2")), (b(b"d"), b(b"2"))]);
     assert_eq!(rows(last), [(b(b"a"), b(b"3")), (b(b"b"), b(b"2"))]);
 }
 
@@ -184,12 +148,7 @@ fn concurrent_scans_see_one_state() {
     let commit = |round: u64| {
         let mut txn = tree.begin_txn();
         for id in 0..100 {
-            tree.put(
-                &mut txn,
-                &id_key(id),
-                Bytes::copy_from_slice(&id_key(round)),
-            )
-            .unwrap();
+            tree.put(&mut txn, &id_key(id), Bytes::copy_from_slice(&id_key(round))).unwrap();
         }
         tree.commit(&mut txn).unwrap();
     };
@@ -224,26 +183,15 @@ fn the_newest_version_wins_whichever_source_holds_it() {
     for _ in 0..30 {
         write(&tree, [("z", Some("z"))]);
     }
-    tree.levels()
-        .active
-        .put(b"a", 20, Bytes::from_static(b"newer"));
+    tree.levels().active.put(b"a", 20, Bytes::from_static(b"newer"));
     tree.levels().active.delete(b"b", 20);
     tree.publish_levels(|levels| levels.rotated());
-    tree.levels()
-        .active
-        .put(b"a", 10, Bytes::from_static(b"older"));
-    tree.levels()
-        .active
-        .put(b"b", 10, Bytes::from_static(b"older"));
+    tree.levels().active.put(b"a", 10, Bytes::from_static(b"older"));
+    tree.levels().active.put(b"b", 10, Bytes::from_static(b"older"));
     let txn = tree.begin_txn();
     for opts in [FORWARD, REVERSE] {
-        let scan = tree
-            .scan_range(&txn, Unbounded, Bound::Excluded(b"z"), opts)
-            .unwrap();
+        let scan = tree.scan_range(&txn, Unbounded, Bound::Excluded(b"z"), opts).unwrap();
         let rows: Vec<_> = scan.map(|row| row.unwrap()).collect();
-        assert_eq!(
-            rows,
-            [(Bytes::from_static(b"a"), Bytes::from_static(b"newer"))]
-        );
+        assert_eq!(rows, [(Bytes::from_static(b"a"), Bytes::from_static(b"newer"))]);
     }
 }

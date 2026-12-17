@@ -58,10 +58,7 @@ impl<S: WindowSource> WindowCursor<S> {
     fn fill(&mut self, from: Bound<&[u8]>) {
         self.source
             .read_window(from, self.direction, self.window_size, &mut self.window);
-        note_read(ReadCount {
-            entries: self.window.len(),
-            ..ReadCount::default()
-        });
+        note_read(ReadCount { entries: self.window.len(), ..ReadCount::default() });
         // A short window reached the end of the map.
         self.resume = if self.window.len() < self.window_size {
             None

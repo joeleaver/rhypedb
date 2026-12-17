@@ -276,9 +276,7 @@ impl LsmTree {
         // replaces). If it fails (a broken or full disk), the tree still opens
         // for reads, and the first write replaces the WAL.
         let settled = match wal_was_legacy {
-            true => std::fs::metadata(&wal_path)
-                .map_err(Into::into)
-                .map(|m| m.len()),
+            true => std::fs::metadata(&wal_path).map_err(Into::into).map(|m| m.len()),
             false => Ok(valid_wal_len),
         }
         .and_then(|len| Wal::settle(&wal_path, len));

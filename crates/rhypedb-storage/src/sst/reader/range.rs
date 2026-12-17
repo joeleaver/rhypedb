@@ -73,10 +73,7 @@ impl Block {
 impl SstReader {
     fn checked_block(&self, index: usize) -> Result<Block> {
         let corrupt = |what: &str| Error::SstCorrupted(format!("block {index}: {what}"));
-        note_read(ReadCount {
-            blocks: 1,
-            ..ReadCount::default()
-        });
+        note_read(ReadCount { blocks: 1, ..ReadCount::default() });
         let data = self.block(index)?;
         let end_of = |start: usize, len: u32| {
             start
@@ -95,17 +92,9 @@ impl SstReader {
                 len => Some(end_of(key_end, len)?),
             };
             pos = value_end.unwrap_or(key_end);
-            entries.push(EntrySpan {
-                key_start,
-                key_end,
-                value_end,
-            });
+            entries.push(EntrySpan { key_start, key_end, value_end });
         }
-        let block = Block {
-            index,
-            data,
-            entries,
-        };
+        let block = Block { index, data, entries };
         if block.entries.is_empty() {
             return Err(corrupt("holds no entry"));
         }

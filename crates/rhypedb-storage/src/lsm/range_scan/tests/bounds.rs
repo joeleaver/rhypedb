@@ -24,27 +24,14 @@ pub(super) fn in_every_layer(rows: &[&'static [u8]], check: impl Fn(&LsmTree)) {
 fn a_bound_that_extends_a_stored_key() {
     in_every_layer(&[b"a1", b"b1", b"c1"], |tree| {
         // `b1` is below `b1‖00`, though every stored version of it sorts after.
-        for bound in [
-            &b"b1\0"[..],
-            b"b1\0\0\0",
-            b"b1\xFF",
-            b"b1\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
-        ] {
+        for bound in [&b"b1\0"[..], b"b1\0\0\0", b"b1\xFF", b"b1\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"] {
             for lower in [Included(bound), Excluded(bound)] {
                 assert_eq!(keys(tree, lower, Unbounded, FORWARD), [b"c1"], "{lower:?}");
                 assert_eq!(keys(tree, lower, Unbounded, REVERSE), [b"c1"], "{lower:?}");
             }
             for upper in [Included(bound), Excluded(bound)] {
-                assert_eq!(
-                    keys(tree, Unbounded, upper, FORWARD),
-                    [b"a1", b"b1"],
-                    "{upper:?}"
-                );
-                assert_eq!(
-                    keys(tree, Unbounded, upper, REVERSE),
-                    [b"b1", b"a1"],
-                    "{upper:?}"
-                );
+                assert_eq!(keys(tree, Unbounded, upper, FORWARD), [b"a1", b"b1"], "{upper:?}");
+                assert_eq!(keys(tree, Unbounded, upper, REVERSE), [b"b1", b"a1"], "{upper:?}");
             }
             // Both bounds extend it, with nothing between them.
             let above = [bound, b"\xFF"].concat();
@@ -58,30 +45,12 @@ fn a_bound_that_extends_a_stored_key() {
 #[test]
 fn a_bound_that_is_a_stored_key_or_a_prefix_of_some() {
     in_every_layer(&[b"a1", b"b1", b"b2", b"c1"], |tree| {
-        assert_eq!(
-            keys(tree, Included(b"b1"), Included(b"b2"), FORWARD),
-            [b"b1", b"b2"]
-        );
-        assert_eq!(
-            keys(tree, Excluded(b"b1"), Included(b"b2"), REVERSE),
-            [b"b2"]
-        );
-        assert_eq!(
-            keys(tree, Included(b"b1"), Excluded(b"b2"), REVERSE),
-            [b"b1"]
-        );
-        assert_eq!(
-            keys(tree, Included(b"b1"), Included(b"b1"), REVERSE),
-            [b"b1"]
-        );
-        assert_eq!(
-            keys(tree, Included(b"b"), Excluded(b"c"), FORWARD),
-            [b"b1", b"b2"]
-        );
-        assert_eq!(
-            keys(tree, Excluded(b"b"), Included(b"c"), REVERSE),
-            [b"b2", b"b1"]
-        );
+        assert_eq!(keys(tree, Included(b"b1"), Included(b"b2"), FORWARD), [b"b1", b"b2"]);
+        assert_eq!(keys(tree, Excluded(b"b1"), Included(b"b2"), REVERSE), [b"b2"]);
+        assert_eq!(keys(tree, Included(b"b1"), Excluded(b"b2"), REVERSE), [b"b1"]);
+        assert_eq!(keys(tree, Included(b"b1"), Included(b"b1"), REVERSE), [b"b1"]);
+        assert_eq!(keys(tree, Included(b"b"), Excluded(b"c"), FORWARD), [b"b1", b"b2"]);
+        assert_eq!(keys(tree, Excluded(b"b"), Included(b"c"), REVERSE), [b"b2", b"b1"]);
         assert_eq!(keys(tree, Included(b""), Unbounded, FORWARD).len(), 4);
         assert!(keys(tree, Unbounded, Excluded(b""), REVERSE).is_empty());
     });
@@ -102,10 +71,7 @@ fn empty_and_inverted_ranges_yield_nothing() {
                 (Included(b"d"), Unbounded),
                 (Unbounded, Included(b"a")),
             ] {
-                assert!(
-                    keys(tree, lower, upper, opts).is_empty(),
-                    "{lower:?} {upper:?}"
-                );
+                assert!(keys(tree, lower, upper, opts).is_empty(), "{lower:?} {upper:?}");
             }
         }
     });

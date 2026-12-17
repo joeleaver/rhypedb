@@ -300,32 +300,20 @@ impl BloomFilter {
             None
         };
 
-        Ok(Self {
-            bits: Bits::Owned(bits),
-            num_bits,
-            k,
-            mask,
-            algo,
-        })
+        Ok(Self { bits: Bits::Owned(bits), num_bits, k, mask, algo })
     }
 
     /// Like [`read_from`](Self::read_from) over a payload held in `data`, but
     /// the bit array is a zero-copy slice of `data` rather than a copy.
     pub fn from_bytes(data: &bytes::Bytes, algo: HashAlgo) -> io::Result<Self> {
         if data.len() < 5 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "bloom header truncated",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bloom header truncated"));
         }
         let num_bits = u32::from_be_bytes(data[0..4].try_into().unwrap());
         let k = data[4];
         let num_bytes = (num_bits as usize).div_ceil(8);
         if data.len() < 5 + num_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "bloom bits truncated",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bloom bits truncated"));
         }
         let mask = if num_bits > 0 && num_bits.is_power_of_two() {
             Some(num_bits - 1)
@@ -333,13 +321,7 @@ impl BloomFilter {
             None
         };
         let bits = Bits::Mapped(data.slice(5..5 + num_bytes));
-        Ok(Self {
-            bits,
-            num_bits,
-            k,
-            mask,
-            algo,
-        })
+        Ok(Self { bits, num_bits, k, mask, algo })
     }
 }
 
@@ -392,11 +374,7 @@ mod tests {
                 exact.add_hashed(h1, h2);
             }
             big.fold_to_fit(keys.len(), DEFAULT_BITS_PER_ENTRY);
-            assert_eq!(
-                big.num_bits(),
-                exact.num_bits(),
-                "upper bound {upper_bound}"
-            );
+            assert_eq!(big.num_bits(), exact.num_bits(), "upper bound {upper_bound}");
             assert_eq!(big.bits, exact.bits, "upper bound {upper_bound}");
             for k in &keys {
                 assert!(big.contains(k));
@@ -423,9 +401,7 @@ mod tests {
             assert_eq!(mapped.contains(&k), copied.contains(&k), "key {i}");
         }
         assert!(BloomFilter::from_bytes(&shared.slice(..4), HashAlgo::Xxh3).is_err());
-        assert!(
-            BloomFilter::from_bytes(&shared.slice(..shared.len() - 1), HashAlgo::Xxh3).is_err()
-        );
+        assert!(BloomFilter::from_bytes(&shared.slice(..shared.len() - 1), HashAlgo::Xxh3).is_err());
     }
 
     #[test]
@@ -536,7 +512,7 @@ mod tests {
             bits: Bits::Owned(vec![0u8; num_bytes]),
             num_bits,
             k,
-            mask: None,            // forces modulo path
+            mask: None, // forces modulo path
             algo: HashAlgo::Fnv1a, // legacy v2 SSTs use FNV
         };
 
@@ -557,10 +533,7 @@ mod tests {
         legacy.write_to(&mut buf).unwrap();
         let restored = BloomFilter::read_from(&mut &buf[..], HashAlgo::Fnv1a).unwrap();
         assert_eq!(restored.num_bits, num_bits);
-        assert!(
-            restored.mask.is_none(),
-            "legacy filter must stay on modulo path"
-        );
+        assert!(restored.mask.is_none(), "legacy filter must stay on modulo path");
         for i in 0..200 {
             assert!(restored.contains(format!("k{i}").as_bytes()));
         }
@@ -603,10 +576,7 @@ mod tests {
         eprintln!("xxh3 bloom FPR: {fp_rate:.4} ({fp}/{trials})");
         // With ~16 bits/entry (pow-of-2 rounded from 10) and k=7, FPR should
         // be well under 1% — even tighter than the FNV path.
-        assert!(
-            fp_rate < 0.01,
-            "xxh3 FPR {fp_rate} too high (expected < 1%)"
-        );
+        assert!(fp_rate < 0.01, "xxh3 FPR {fp_rate} too high (expected < 1%)");
     }
 
     #[test]

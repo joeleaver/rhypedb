@@ -323,17 +323,14 @@ impl TransactionManager {
         while state.committed_log.len() > self.max_logged_txns
             || state.logged_keys > self.max_logged_keys
         {
-            let Some(popped) = state.committed_log.pop_front() else {
-                break;
-            };
+            let Some(popped) = state.committed_log.pop_front() else { break };
             state.logged_keys -= popped.write_set.len();
             state.trimmed_through = state.trimmed_through.max(popped.commit_version);
         }
 
         // PUBLISH last (Release): the data is now in the memtable, so making the
         // version visible can never expose a hole.
-        self.visible_version
-            .store(commit_version, Ordering::Release);
+        self.visible_version.store(commit_version, Ordering::Release);
         drop(state);
 
         // Only after the publish: the log trim above depends on this hold (see
@@ -579,10 +576,7 @@ impl Transaction {
         match &mut self.statements {
             None => {
                 let visible = Arc::new(self.writes.iter().cloned().collect());
-                self.statements = Some(Statements {
-                    visible,
-                    dirty: Vec::new(),
-                });
+                self.statements = Some(Statements { visible, dirty: Vec::new() });
             }
             Some(st) if st.dirty.is_empty() => {}
             Some(st) => {
@@ -600,11 +594,7 @@ impl Transaction {
     /// [`end_statement`](Self::end_statement)): `Some(Some(v))` written,
     /// `Some(None)` deleted, `None` not written (read the snapshot).
     pub fn statement_write(&self, key: &[u8]) -> Option<Option<&Bytes>> {
-        self.statements
-            .as_ref()?
-            .visible
-            .get(key)
-            .map(Option::as_ref)
+        self.statements.as_ref()?.visible.get(key).map(Option::as_ref)
     }
 
     /// This transaction's own writes from finished statements under `prefix`,
@@ -615,10 +605,7 @@ impl Transaction {
             return Vec::new();
         };
         st.visible
-            .range::<[u8], _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            ))
+            .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()

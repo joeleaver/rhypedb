@@ -86,8 +86,7 @@ impl FulltextLayout {
     /// `None` if the key is not one.
     pub fn generation(self, key: &[u8]) -> Option<u32> {
         let (posting, doc) = self.families();
-        if key.len() < 2 || (key[0] != posting as u8 && key[0] != doc as u8) || key[1] != SEPARATOR
-        {
+        if key.len() < 2 || (key[0] != posting as u8 && key[0] != doc as u8) || key[1] != SEPARATOR {
             return None;
         }
         match self {
@@ -178,11 +177,7 @@ pub fn get_ord_u64(bytes: &[u8]) -> Option<(u64, usize)> {
     let mut be = [0u8; 8];
     be[8 - n..].copy_from_slice(body);
     let v = u64::from_be_bytes(be);
-    let canonical = if n == 1 {
-        v >= ORD_INLINE_LIMIT
-    } else {
-        body[0] != 0
-    };
+    let canonical = if n == 1 { v >= ORD_INLINE_LIMIT } else { body[0] != 0 };
     canonical.then_some((v, 1 + n))
 }
 
@@ -255,12 +250,7 @@ impl FulltextKeys {
     }
 
     /// Arena form of [`Self::posting`]: appends the key, returns its range.
-    pub fn posting_into(
-        &self,
-        buf: &mut Vec<u8>,
-        encoded_term: &[u8],
-        object_id: u64,
-    ) -> (u32, u32) {
+    pub fn posting_into(&self, buf: &mut Vec<u8>, encoded_term: &[u8], object_id: u64) -> (u32, u32) {
         let start = buf.len() as u32;
         buf.extend_from_slice(&self.posting_head);
         buf.extend_from_slice(encoded_term);

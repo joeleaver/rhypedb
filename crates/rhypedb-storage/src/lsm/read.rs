@@ -130,11 +130,7 @@ impl LsmCore {
     ///
     /// Returns a `Vec<Option<Bytes>>` in the same order as `user_keys`. `None`
     /// entries are misses (or tombstones — same observable result to callers).
-    pub fn multi_get_at(
-        &self,
-        snapshot: &ReadSnapshot,
-        user_keys: &[&[u8]],
-    ) -> Result<Vec<Option<Bytes>>> {
+    pub fn multi_get_at(&self, snapshot: &ReadSnapshot, user_keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
         let version = snapshot.version();
         let n = user_keys.len();
         let mut out: Vec<Option<Bytes>> = vec![None; n];
@@ -340,14 +336,8 @@ impl LsmCore {
 
     /// Scan for all keys with the given prefix, visible at `snapshot`,
     /// without requiring a `Transaction`.
-    pub fn scan_prefix_at(
-        &self,
-        snapshot: &ReadSnapshot,
-        prefix: &[u8],
-    ) -> Result<Vec<(Bytes, Bytes)>> {
-        Ok(merge_layers_newest_wins(
-            self.scan_prefix_layers(snapshot.version(), prefix),
-        ))
+    pub fn scan_prefix_at(&self, snapshot: &ReadSnapshot, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(merge_layers_newest_wins(self.scan_prefix_layers(snapshot.version(), prefix)))
     }
 
     /// The runs a prefix scan at `version` merges: one sorted run per source,

@@ -24,8 +24,7 @@ fn in_memory_tree_flushes_compacts_and_reads() {
             if round == 2 && i % 5 == 0 {
                 tree.delete(&mut txn, &key(i)).unwrap();
             } else {
-                tree.put(&mut txn, &key(i), Bytes::from(format!("v{round}-{i}")))
-                    .unwrap();
+                tree.put(&mut txn, &key(i), Bytes::from(format!("v{round}-{i}"))).unwrap();
             }
             tree.commit(&mut txn).unwrap();
         }

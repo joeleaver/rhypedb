@@ -9,10 +9,7 @@ const ROWS: u64 = 160;
 /// One SST of 10 blocks whose bytes `damage` has changed, opened again.
 fn damaged(dir: &Path, compression: SstCompression, damage: impl Fn(&mut [u8])) -> Arc<LsmTree> {
     let tree = LsmTree::open(config(dir, compression)).unwrap();
-    write(
-        &tree,
-        (0..ROWS).map(|id| (id_key(id), Some("some value or other"))),
-    );
+    write(&tree, (0..ROWS).map(|id| (id_key(id), Some("some value or other"))));
     tree.flush().unwrap();
     drop(tree);
     let file = std::fs::read_dir(dir.join("sst"))
@@ -60,15 +57,9 @@ fn assert_stops_at_block_5(tree: &LsmTree) {
     // Ranges that don't need the block still work. (One up to 79 does: only the
     // block can confirm that nothing more is in range.)
     let (a, b) = (id_key(0), id_key(78));
-    assert_eq!(
-        keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(),
-        79
-    );
+    assert_eq!(keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(), 79);
     let (a, b) = (id_key(97), id_key(ROWS));
-    assert_eq!(
-        keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(),
-        63
-    );
+    assert_eq!(keys(tree, Bound::Included(&a), Bound::Included(&b), FORWARD).len(), 63);
 }
 
 #[test]
@@ -145,10 +136,7 @@ fn a_damaged_index_key() {
             let dir = tempfile::tempdir().unwrap();
             let tree = damaged(dir.path(), compression, |bytes| {
                 let footer_start = bytes.len() - 100;
-                let at = bytes[..footer_start]
-                    .windows(8)
-                    .rposition(|w| w == id_key(80))
-                    .unwrap();
+                let at = bytes[..footer_start].windows(8).rposition(|w| w == id_key(80)).unwrap();
                 damage(&mut bytes[at..at + 16]);
             });
             assert_stops_at_block_5(&tree);

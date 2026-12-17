@@ -41,21 +41,14 @@ fn run_compaction_case(seed: u64, site: Site, after_hits: u64) {
         }
         db.flush().unwrap();
     }
-    assert!(
-        db.sst_count() >= 2,
-        "need >= 2 SSTs to compact (seed={seed})"
-    );
+    assert!(db.sst_count() >= 2, "need >= 2 SSTs to compact (seed={seed})");
 
     crash_inject::arm(site, after_hits, Mode::Crash);
     let outcome = crash_inject::catch_crash(AssertUnwindSafe(|| {
         let _ = db.compact();
         unreachable!("compaction must have crashed at the armed site");
     }));
-    assert_eq!(
-        outcome,
-        Caught::Crashed(site),
-        "expected a crash at {site:?} (seed={seed})"
-    );
+    assert_eq!(outcome, Caught::Crashed(site), "expected a crash at {site:?} (seed={seed})");
     crash_inject::disarm();
     db.discard_for_crash_recovery();
     drop(db);
@@ -127,14 +120,6 @@ fn partial_sst_write_does_not_block_reopen() {
 
     // Reopen MUST succeed (recovering from the WAL) and clean the temp file.
     let recovered = LsmTree::open(harness_config(dir.path())).unwrap();
-    assert_eq!(
-        read_keyspace(&recovered),
-        shadow,
-        "committed data must recover from the WAL"
-    );
-    assert_eq!(
-        count_sst_files(dir.path(), "tmp"),
-        0,
-        "partial temp SST must be cleaned"
-    );
+    assert_eq!(read_keyspace(&recovered), shadow, "committed data must recover from the WAL");
+    assert_eq!(count_sst_files(dir.path(), "tmp"), 0, "partial temp SST must be cleaned");
 }

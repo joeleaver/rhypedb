@@ -86,9 +86,7 @@ struct IndexSpill {
 
 impl IndexSpill {
     fn new(dir: &Path) -> Result<Self> {
-        Ok(Self::with_sink(Sink::File(BufWriter::new(
-            tempfile::tempfile_in(dir)?,
-        ))))
+        Ok(Self::with_sink(Sink::File(BufWriter::new(tempfile::tempfile_in(dir)?))))
     }
 
     /// An in-memory writer's index: the entries wait in a buffer (there is no
@@ -98,12 +96,7 @@ impl IndexSpill {
     }
 
     fn with_sink(out: Sink) -> Self {
-        Self {
-            out,
-            count: 0,
-            first_key: None,
-            last_key: Vec::new(),
-        }
+        Self { out, count: 0, first_key: None, last_key: Vec::new() }
     }
 
     fn push(&mut self, key: &[u8], offset: u64) -> Result<()> {
@@ -265,14 +258,7 @@ impl SstWriter {
         let tmp_path = tmp_path_for(&path);
         let file = File::create(&tmp_path)?;
         let index = IndexSpill::new(path.parent().unwrap_or(Path::new(".")))?;
-        Self::with_sink(
-            Sink::File(BufWriter::new(file)),
-            index,
-            path,
-            tmp_path,
-            zone_extractor,
-            compression,
-        )
+        Self::with_sink(Sink::File(BufWriter::new(file)), index, path, tmp_path, zone_extractor, compression)
     }
 
     /// A writer whose SST is built in memory and touches no file: finish it
@@ -307,6 +293,7 @@ impl SstWriter {
         zone_extractor: Option<ZoneFieldExtractor>,
         compression: SstCompression,
     ) -> Result<Self> {
+
         // Write file header. The version records the data-region format so the
         // reader knows whether to decompress.
         let version = match compression {
@@ -373,8 +360,9 @@ impl SstWriter {
         // shorter key and split them; that key is then added twice, which a
         // bloom filter absorbs — it only nudges the size estimate up.)
         if internal_key.len() >= 8 {
-            let version =
-                !u64::from_be_bytes(internal_key[internal_key.len() - 8..].try_into().unwrap());
+            let version = !u64::from_be_bytes(
+                internal_key[internal_key.len() - 8..].try_into().unwrap(),
+            );
             self.min_version = self.min_version.min(version);
             self.max_version = self.max_version.max(version);
             let user_key = &internal_key[..internal_key.len() - 8];
@@ -479,8 +467,7 @@ impl SstWriter {
     /// open it for reads.
     pub fn finish_in_memory(mut self) -> Result<(SstMeta, SstReader)> {
         let (entry_count, first_key, last_key) = self.write_tail()?;
-        let Sink::Memory(buf) = std::mem::replace(&mut self.writer, Sink::Memory(Vec::new()))
-        else {
+        let Sink::Memory(buf) = std::mem::replace(&mut self.writer, Sink::Memory(Vec::new())) else {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "an SST file is finished with finish",
@@ -520,10 +507,7 @@ impl SstWriter {
         // Streamed straight into the file (counting its size) — the dense form
         // can be tens of MB, so it is never assembled in memory.
         let zonemap_offset = index_offset + bytes_written;
-        let mut counted = CountingWriter {
-            inner: &mut self.writer,
-            written: 0,
-        };
+        let mut counted = CountingWriter { inner: &mut self.writer, written: 0 };
         self.zone_builder.write_to(&mut counted)?;
         let zonemap_size = counted.written as u32;
 
@@ -546,10 +530,7 @@ impl SstWriter {
         // Bloom block (v3 layout: [algo_byte][bloom.write_to payload]).
         let bloom_offset = zonemap_offset + zonemap_size as u64;
         // Written directly (not via a second, full-size copy of the bits).
-        let mut counted = CountingWriter {
-            inner: &mut self.writer,
-            written: 0,
-        };
+        let mut counted = CountingWriter { inner: &mut self.writer, written: 0 };
         counted.write_all(&[bloom.algo().to_byte()])?;
         bloom.write_to(&mut counted)?;
         let bloom_size = counted.written as u32;
@@ -560,11 +541,7 @@ impl SstWriter {
         let ids = self.object_ids.encode();
         let meta_size = META_BLOCK_MIN_SIZE + 1 + 4 + ids.len();
         let mut meta = BytesMut::with_capacity(meta_size + META_PTR_SIZE);
-        meta.put_u64(if self.entry_count == 0 {
-            0
-        } else {
-            self.min_version
-        });
+        meta.put_u64(if self.entry_count == 0 { 0 } else { self.min_version });
         meta.put_u64(self.max_version);
         meta.put_u64(self.entry_count as u64);
         meta.put_u8(META_TAG_OBJECT_IDS);

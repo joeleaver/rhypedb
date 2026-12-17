@@ -60,12 +60,7 @@ fn a_pair_that_spoils_an_end_of_the_range_panics() {
     ];
     for (rows, lower, upper, opts) in [
         // `a` is met first and is below the range.
-        (
-            stored[0],
-            Included(&b"a1"[..]),
-            Excluded(&b"a3"[..]),
-            REVERSE,
-        ),
+        (stored[0], Included(&b"a1"[..]), Excluded(&b"a3"[..]), REVERSE),
         // `a1` is met first and is above the range.
         (stored[0], Included(b"a"), Included(b"a"), FORWARD),
         (stored[0], Included(b"a"), Included(b"a"), REVERSE),
@@ -74,12 +69,7 @@ fn a_pair_that_spoils_an_end_of_the_range_panics() {
         (stored[0], Included(b"a"), Included(b"a1"), REVERSE),
         (stored[0], Unbounded, Included(b"a1"), REVERSE),
         // An extension with `FF` sorts behind the shorter key, not before it.
-        (
-            stored[1],
-            Included(b"a\xFF\0"),
-            Included(b"\xFF\xFF\xFF"),
-            REVERSE,
-        ),
+        (stored[1], Included(b"a\xFF\0"), Included(b"\xFF\xFF\xFF"), REVERSE),
         // Two keys below the range lie between its start and `a\xFF1`.
         (stored[2], Included(b"a\xFF1"), Unbounded, REVERSE),
     ] {
@@ -98,10 +88,7 @@ fn a_pair_that_spoils_an_end_of_the_range_panics() {
 #[test]
 fn a_key_above_the_range_met_in_reverse_panics() {
     let tree = in_memory();
-    write(
-        &tree,
-        [&b"a"[..], b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFE"].map(|key| (key, Some("v"))),
-    );
+    write(&tree, [&b"a"[..], b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFE"].map(|key| (key, Some("v"))));
     let upper = Included(&b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01"[..]);
     for _ in 0..2 {
         let message = guarded(|| keys(&tree, Unbounded, upper, REVERSE)).expect_err("wrong rows");
@@ -121,10 +108,7 @@ fn a_pair_that_makes_a_key_come_twice_panics() {
     let txn = tree.begin_txn();
     assert_eq!(txn.snapshot_version(), 3);
     // Sorts between versions 2 and 1 of `a`.
-    write(
-        &tree,
-        [(b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFD", Some("later"))],
-    );
+    write(&tree, [(b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFD", Some("later"))]);
     for _ in 0..2 {
         let values = |opts| {
             let scan = tree.scan_range(&txn, Unbounded, Unbounded, opts).unwrap();
@@ -171,22 +155,12 @@ fn random_bound(rng: &mut StdRng, stored: &[Vec<u8>]) -> Bound<Vec<u8>> {
         2..6 => stored[rng.random_range(0..stored.len())].clone(),
         _ => random_key(rng),
     };
-    if rng.random_bool(0.5) {
-        Included(key)
-    } else {
-        Excluded(key)
-    }
+    if rng.random_bool(0.5) { Included(key) } else { Excluded(key) }
 }
 
 /// Puts and deletes of the keys in `stored`, buffered in `txn` and applied to
 /// `model`.
-fn stage(
-    rng: &mut StdRng,
-    tree: &LsmTree,
-    stored: &[Vec<u8>],
-    txn: &mut Transaction,
-    model: &mut Model,
-) {
+fn stage(rng: &mut StdRng, tree: &LsmTree, stored: &[Vec<u8>], txn: &mut Transaction, model: &mut Model) {
     for _ in 0..rng.random_range(1..4) {
         let key = &stored[rng.random_range(0..stored.len())];
         if rng.random_bool(0.3) {
@@ -259,10 +233,7 @@ fn random_keyspaces_give_the_right_rows_or_panic() {
                     opts,
                 )
                 .unwrap()
-                .map(|row| {
-                    row.map(|(key, value)| (key.to_vec(), value.to_vec()))
-                        .unwrap()
-                })
+                .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())).unwrap())
                 .collect()
             });
             let context = format!("seed {seed}, {stored:x?}, {lower:x?}..{upper:x?} {opts:?}");
@@ -271,8 +242,7 @@ fn random_keyspaces_give_the_right_rows_or_panic() {
                     assert_eq!(rows, expected(sees, &lower, &upper, opts), "{context}");
                     // Even in the right order, the pair itself is reported.
                     assert!(
-                        rows.iter()
-                            .all(|(a, _)| rows.iter().all(|(b, _)| a == b || !b.starts_with(a))),
+                        rows.iter().all(|(a, _)| rows.iter().all(|(b, _)| a == b || !b.starts_with(a))),
                         "a pair went unnoticed: {context}"
                     );
                     right += usize::from(!rows.is_empty());
@@ -284,8 +254,5 @@ fn random_keyspaces_give_the_right_rows_or_panic() {
             }
         }
     }
-    assert!(
-        right > 1_000 && panicked > 1_000,
-        "{right} right, {panicked} panicked"
-    );
+    assert!(right > 1_000 && panicked > 1_000, "{right} right, {panicked} panicked");
 }
