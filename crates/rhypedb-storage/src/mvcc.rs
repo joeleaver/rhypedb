@@ -160,9 +160,24 @@ impl TransactionManager {
     }
 
     /// Start a new transaction, returning its snapshot version.
+    ///
+    /// The snapshot is read and registered under one hold of the active-set
+    /// lock. Were it read first, commits finishing before it was registered
+    /// would not know of it: they could trim the conflict-log entries it needs
+    /// (its commit would then miss a conflict, a lost update), and compaction
+    /// could drop the versions it reads. Read under the lock, a snapshot that
+    /// some `min` over the active set missed is at least the version visible
+    /// when that `min` was taken, so every version it reads is kept. The log
+    /// trim runs before its commit is published, so it relies on one more
+    /// thing: the committer holds its own snapshot until after the publish,
+    /// which keeps the trim from dropping that commit's own entry.
     pub fn begin(&self) -> Transaction {
-        let snapshot = self.visible_version.load(Ordering::Acquire);
-        *self.active_snapshots.write().entry(snapshot).or_insert(0) += 1;
+        let snapshot = {
+            let mut active = self.active_snapshots.write();
+            let snapshot = self.visible_version.load(Ordering::Acquire);
+            *active.entry(snapshot).or_insert(0) += 1;
+            snapshot
+        };
         Transaction {
             snapshot,
             writes: Vec::new(),
@@ -319,6 +334,8 @@ impl TransactionManager {
         self.visible_version.store(commit_version, Ordering::Release);
         drop(state);
 
+        // Only after the publish: the log trim above depends on this hold (see
+        // `begin`).
         txn.release();
         Ok(commit_version)
     }
