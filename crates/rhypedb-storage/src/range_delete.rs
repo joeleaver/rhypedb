@@ -75,8 +75,11 @@
 //!
 //! With tombstones present, a [`ReadCover`] collects the sets once per call.
 //! - **Point reads** (`get`, `get_at`, `multi_get_at`) compare the version of
-//!   the entry found with the cover. A source whose highest version is below the
-//!   cover is not searched at all: whatever it holds for the key is hidden.
+//!   the entry found with the cover. A source whose highest ENTRY version is
+//!   below the cover is not searched at all: whatever it holds for the key is
+//!   hidden. (An SST records that version apart from the highest version it
+//!   holds, which counts its tombstones: a file holding rows and the delete that
+//!   hides them could otherwise never be skipped.)
 //! - **Scans** check each key's newest visible entry as the source yields it,
 //!   through a cursor that remembers the cover between two neighbouring bounds,
 //!   so a row costs a comparison or two. A hidden entry leaves its source as a
@@ -85,15 +88,18 @@
 //!   key has a lower version and is hidden by the same tombstone in its own
 //!   source.
 //! - **Whole sources are skipped** when one tombstone above the source's highest
-//!   version holds every key that can start with the scanned prefix.
+//!   entry version holds every key that can start with the scanned prefix (never
+//!   for an empty or all-`FF` prefix, which no exclusive bound can enclose).
 //! - **Bounded scans** (`scan_chunk_raw` and what is built on it) also seek past
-//!   a covered run: in a source whose highest version is below the cover, the
-//!   walk jumps to the tombstone's `to`. Hidden entries it walks over instead
-//!   (in a source holding both the rows and something newer than the delete) are
-//!   returned as deleted keys, so they count in `visited` and in the window and
-//!   a chunk's work stays bounded. Skipped ones are never counted: they are not
-//!   live at this snapshot, so `high_water` need not name them, and `!more`
-//!   still proves that nothing live follows.
+//!   a covered run: in a source whose highest entry version is below the cover,
+//!   the walk returns the covered key it met as a deleted key, then jumps to the
+//!   tombstone's `to`. Hidden entries it walks over instead (in a source holding
+//!   something newer than the delete) are returned as deleted keys too. So every
+//!   jump and every hidden entry met takes a place in the window and counts in
+//!   `visited`, and a chunk's work stays bounded however many small ranges were
+//!   deleted. What a jump passes over is not live at this snapshot, so
+//!   `high_water` need not name it, and `!more` still proves that nothing live
+//!   follows.
 //! - **`live_object_ids`** merges per-source id summaries, which carry no
 //!   versions. A source that some range tombstone in the view could affect (it
 //!   reaches both the object keyspace and the source's own keys) is summarised
@@ -110,6 +116,8 @@
 //! A keyspace with no stored key a prefix of another has none, and the bounded
 //! scans already require that. The unbounded prefix scans allow such keys, so
 //! they never jump; they skip whole sources only, which is decided on user keys.
+//! (A stored prefix of `to` can come after the jump although it is below `to`,
+//! so the cursor checks both of its bounds at every key.)
 //!
 //! # Conflicts: first committer wins
 //!
@@ -122,23 +130,30 @@
 //!    exempt, as they are from every check of their own transaction: the put
 //!    commits at a higher version and is visible.
 //!
-//! Conflict tokens are names, not stored keys. Ranges neither match them nor are
-//! matched by them.
+//! Conflict tokens (`record_conflict_token`) are names, not stored keys. Ranges
+//! neither match them nor are matched by them. (A token passed to
+//! `record_read_guard` is an ordinary guarded key here: a range holding its bytes
+//! conflicts, which is at worst a needless retry.)
 //!
 //! Cases 2 and 3 need the ranges of recent commits. They are kept in the commit
-//! log beside the key fingerprints, count toward its capacity, and are trimmed
-//! with them.
+//! log beside the key fingerprints, count toward its capacity by the size of
+//! their bounds, and are trimmed with them.
 //!
 //! Case 1 needs the KEYS of recent commits, and the log holds 64-bit
 //! fingerprints. So there is a second log, of key bytes ([`KeyLog`]):
 //! - It is off until the store uses range deletes: from open in a store that has
 //!   used them, otherwise from the first `delete_range` in the process. A store
 //!   that never does pays one atomic load per commit.
-//! - When it starts it knows nothing about earlier commits, so a range delete
-//!   whose snapshot is older than its start is refused with `WriteConflict`,
-//!   unless nothing committed in between. A retry has a newer snapshot.
-//! - Each commit's keys are copied into one buffer, outside the commit lock.
-//!   Copying keeps the count exact and pins no caller's allocation.
+//! - It starts under the commit lock, at the version last committed. It knows
+//!   nothing about earlier commits, so a range delete with an older snapshot is
+//!   refused with `WriteConflict`. A retry has a newer snapshot.
+//! - Each commit's keys are copied into one buffer, before the commit lock is
+//!   taken when the log is seen to be on. A commit that saw it off looks again
+//!   under the lock and copies them there if it has started meanwhile: no commit
+//!   can fall between the log's start and its first entry. A commit that finds
+//!   the log off and has ranges of its own (recorded on the transaction without
+//!   `delete_range`) starts it there. Copying keeps the count exact and pins no
+//!   caller's allocation.
 //! - Entries go as soon as no open transaction predates them, as in the main
 //!   log. At most [`MAX_KEY_LOG_BYTES`] are kept; beyond that the oldest are
 //!   dropped and its own `trimmed_through` moves, which refuses only RANGE
@@ -161,13 +176,18 @@
 //! **SST.** Versions 9 (plain) and 10 (LZ4) are 7 and 8 plus a required meta
 //! section holding the file's range tombstones and a CRC of them. The meta
 //! block's highest version includes them, so version recovery and the order by
-//! highest version do too. A new VERSION, not just a section: readers skip
+//! highest version do too; the section also holds the highest ENTRY version, for
+//! skipping. A new VERSION, not just a section: readers skip
 //! sections they don't know, so an older release would bring the rows back.
 //! The writer is given its tombstones at creation, because the version is in
 //! the header.
 //!
 //! **Flush.** A memtable holding only range tombstones is not empty: it rotates,
 //! and becomes an SST with no entries. Tombstones count toward the flush size.
+//! The WAL is fsynced before the first SST of a flush is published, even when
+//! commits are not (`sync_on_commit: false`). Otherwise a power failure could
+//! leave an SST holding a delete beside a WAL that kept only an older put of the
+//! same key, which replays into a newer source.
 //!
 //! **Compaction** of a run of SSTs, with `m` the oldest snapshot any reader may
 //! hold, read ONCE, after the inputs are captured, and used for every decision:
@@ -175,15 +195,24 @@
 //!   hides it: every reader, now and later, sees `r`;
 //! - tombstones above `m` are kept as they are. Of those at or below `m`, only
 //!   the newest matters at each key, so they are rewritten as disjoint pieces;
-//! - when the run starts at the oldest SST, tombstones at or below `m` are
-//!   dropped: the entries they hide among the inputs have just been dropped, and
-//!   no older source exists. Newer sources cannot hold an entry below `r` unless
-//!   they hold `r` as well: they are made from WAL records, a WAL is replaced
-//!   whole, and what replay recovers is a run of commits with no gap, ending at
-//!   or after everything flushed.
+//! - when the run starts at the oldest SST, a tombstone `r <= m` is dropped if no
+//!   source outside the run holds an entry below `r`. The ones it hides among
+//!   the inputs have just been dropped, and no older source exists. Newer
+//!   sources normally hold only newer entries, but a WAL replayed over SSTs that
+//!   already hold its rows, or a damaged one, can break that, and dropping `r`
+//!   would then bring back the whole range. So it is checked, not assumed: every
+//!   source knows its lowest version. One committed to later is above `r`;
+//! - the output's highest version is the inputs', even if the entry or tombstone
+//!   that had it is dropped, so a reopen never issues a version twice.
 //!
 //! A merge is discarded as empty only if it has neither entries nor tombstones,
 //! and then only if it need not keep the mark described next.
+//!
+//! Merges are chosen by size, and a tombstone is tiny beside the rows it hides,
+//! so on size alone a delete of gigabytes would wait as long as a few small rows
+//! for its space to come back. A file holding tombstones is therefore weighed as
+//! its own size plus that of the older data they cover (from the block indexes),
+//! which puts it level with the files it would shrink.
 //!
 //! # Older releases must refuse the store
 //!
@@ -195,9 +224,12 @@
 //! *Invariant.* From before the first `RangeDelete` record is written to the
 //! WAL, at least one live SST has version 9 or 10.
 //!
-//! The first commit with a range delete establishes it: under the flush lock it
-//! writes an SST of the new version with no entries and no tombstones, fsyncs
-//! it, and publishes it in the manifest, and only then writes its WAL record.
+//! The first commit with a range delete establishes it. It checks for conflicts
+//! first, so that a transaction that only fails leaves no mark. Then, holding the
+//! flush lock for writing (a commit holds it for reading, so it lets go, marks
+//! the store and starts over), it confirms it still owns the directory, writes an
+//! SST of the new version with no entries and no tombstones, fsyncs it, and
+//! publishes it in the manifest. Only then does it write its WAL record.
 //! Compaction preserves it: the output of a merge with a version 9 or 10 input
 //! is version 9 or 10, and is kept even when it is empty. A snapshot links every
 //! live SST, so it carries the mark too.
@@ -209,5 +241,6 @@
 //! store that never used one is written exactly as before.
 //!
 //! The same trap is closed for the future: a WAL record whose CRC is right but
-//! whose type is unknown, and a WAL header of an unknown version, now fail
+//! whose type is unknown (checked in that order: garbage in a torn tail must stay
+//! a torn tail), and a WAL header of an unknown version, now fail
 //! `open` with `UnsupportedWal` and leave the file alone.
