@@ -134,7 +134,7 @@ fn workload(db: &Database) {
     tx.commit().unwrap();
 }
 
-/// SIGKILL-faithful teardown: forget un-flushed WAL bytes and drop both
+/// SIGKILL-faithful teardown: forget deletions still owed and drop both
 /// handles. A killed process writes no HNSW snapshot, so delete the one the
 /// vectorizer's drop wrote: the reopen must rebuild from the durable `v:` keys.
 fn tear_down(dir: &Path, db: Arc<Database>, vz: Arc<Vectorizer>) {
@@ -235,7 +235,7 @@ fn run_crash_case(site: Site, after_hits: u64) {
 /// made after the commit passes the unit tests but not these.
 #[test]
 fn a_crash_in_any_write_commit_leaves_every_object_embeddable() {
-    for site in [Site::WalAfterWriteBeforeFlush, Site::WalAfterFlushBeforeFsync, Site::WalAfterFsync] {
+    for site in [Site::WalBeforeWrite, Site::WalAfterFlushBeforeFsync, Site::WalAfterFsync] {
         for after_hits in 1..=COMMITS {
             run_crash_case(site, after_hits);
         }

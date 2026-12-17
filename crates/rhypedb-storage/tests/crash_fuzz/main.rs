@@ -26,9 +26,8 @@
 //! - **WAL-site crash:** the in-flight transaction is ATOMIC — the recovered
 //!   keyspace equals the shadow (txn reverted) OR the shadow with the in-flight
 //!   writes applied (txn survived). Any other result is a torn/partial write and
-//!   fails. We accept either outcome rather than predict which, because that is
-//!   exactly the crash-atomicity property (and survival is payload-dependent —
-//!   see `Site::WalAfterWriteBeforeFlush`).
+//!   fails. Which of the two is
+//!   exact per site: see `oracle::run_case`.
 //!
 //! Transactions write keys, delete keys and delete ranges of keys; a range delete
 //! is a write like any other to the oracle. `range_mark` covers the first one a

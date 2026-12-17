@@ -170,8 +170,9 @@ impl TransactionManager {
     ///   published last, after `apply` returns;
     /// * same-key writers serialize, so apply order is well defined.
     ///
-    /// On `apply` error the reserved version is NOT consumed and NOT published
-    /// (the next commit reuses it), and the caller aborts.
+    /// On `apply` error the reserved version is consumed but NOT published, and
+    /// nothing is logged for conflicts. The transaction is left as it was: the
+    /// caller aborts it, or commits it again at a new version.
     ///
     /// The empty-write fast path consumes NO version (a read-only/no-op txn must
     /// not advance the visible version past a version no apply ever published).
@@ -201,12 +202,11 @@ impl TransactionManager {
         state.check(&claims)?;
 
         // Reserve AND consume the version up front (do NOT publish it yet). A
-        // failed apply burns this version rather than reusing it: `append_txn`
-        // may have already written its data+footer to the page cache before a
-        // later `sync()` errored, so reusing the version for the next txn could
-        // alias that abandoned-but-page-resident batch on replay. Burning it
-        // (a harmless gap in committed versions) keeps every persisted batch at a
-        // unique version.
+        // failed apply burns this version rather than reusing it: its batch may
+        // be in the WAL, and if it can be neither cut off nor the WAL replaced,
+        // a reopen may replay it. Reusing the version could then alias that
+        // batch. Burning it (a harmless gap in committed versions) keeps every
+        // persisted batch at a unique version.
         let commit_version = state.next_version;
         state.next_version = commit_version + 1;
 

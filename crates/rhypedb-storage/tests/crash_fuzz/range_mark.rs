@@ -47,7 +47,7 @@ fn fuzz_first_range_delete_recovers_and_is_never_unmarked_in_the_wal() {
     const SITES: [(Site, Expect, bool); 5] = [
         (Site::RangeMarkAfterSstFinish, Expect::Reverted, false),
         (Site::RangeMarkAfterPublish, Expect::Reverted, true),
-        (Site::WalAfterWriteBeforeFlush, Expect::Reverted, true),
+        (Site::WalBeforeWrite, Expect::Reverted, true),
         (Site::WalAfterFlushBeforeFsync, Expect::Survived, true),
         (Site::WalAfterFsync, Expect::Survived, true),
     ];

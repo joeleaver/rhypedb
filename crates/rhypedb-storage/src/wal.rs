@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -7,9 +7,13 @@ use bytes::Bytes;
 use crate::crash_inject::{self, Site};
 use crate::{Error, Result};
 
+pub(crate) mod faults;
 mod fresh;
+mod repair;
 
+use faults::Step;
 pub use fresh::{FreshWal, fresh_tmp_path};
+pub(crate) use repair::FailedBytes;
 
 /// Record type tags for the WAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,9 +173,24 @@ fn check_format(head: &[u8]) -> Result<()> {
 }
 
 /// Append-only write-ahead log.
+///
+/// Batches are written straight to the file, never held back in a user-space
+/// buffer: one left there by a failed write would reach the file with the next
+/// batch, or when the WAL is dropped.
 pub struct Wal {
     path: PathBuf,
-    writer: BufWriter<File>,
+    /// Writable at any offset, not append-only: Windows cannot truncate
+    /// through an append-only handle. Its cursor is at `end`.
+    file: File,
+    /// The end of the last batch written whole, where the next one goes.
+    end: u64,
+    /// A write or fsync failed and the WAL has been neither repaired nor
+    /// replaced since: nothing may be appended (see [`repair`]).
+    bad: bool,
+    /// An fsync of this file failed, so it has to be replaced.
+    fsync_failed: bool,
+    /// The offset a cut that has not succeeded yet was to cut back to.
+    uncut: Option<u64>,
 }
 
 impl Wal {
@@ -182,16 +201,32 @@ impl Wal {
     /// converts after recovery).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(&path)?;
-        let mut writer = BufWriter::new(file);
-        if std::fs::metadata(&path)?.len() == 0 {
-            writer.write_all(WAL_MAGIC)?;
-            writer.flush()?;
+        let mut end = file.seek(SeekFrom::End(0))?;
+        if end == 0 {
+            // Durable before the first commit relies on it, name and all.
+            file.write_all(WAL_MAGIC)?;
+            file.sync_all()?;
+            FreshWal::sync_dir(&path)?;
+            end = WAL_MAGIC.len() as u64;
         }
-        Ok(Self { path, writer })
+        Ok(Self::at(path, file, end))
+    }
+
+    /// A good WAL over `file`, whose cursor is at its end, `end`.
+    fn at(path: PathBuf, file: File, end: u64) -> Self {
+        Self {
+            path,
+            file,
+            end,
+            bad: false,
+            fsync_failed: false,
+            uncut: None,
+        }
     }
 
     /// True if `path` is a pre-framing (legacy) WAL: it exists, is non-empty,
@@ -220,13 +255,16 @@ impl Wal {
     /// Append a whole transaction's writes as ONE framed batch: the data
     /// records (`Put` for `Some`, `Delete` for `None`), all stamped with
     /// `commit_version`, followed by a `Commit` FOOTER record. One
-    /// `write_all` + flush for the entire transaction.
+    /// `write_all` for the entire transaction.
     ///
     /// Replay applies the batch all-or-nothing (see [`Wal::replay`]): the footer
     /// is written LAST, so a crash mid-`write_all` necessarily loses (or tears)
     /// the footer, and replay then discards the whole unterminated batch instead
     /// of resurrecting a partial transaction (primary row without its
     /// secondary-index/cover rows, etc.).
+    ///
+    /// On an error any part of the batch may be in the file. The WAL is then
+    /// bad, and refuses appends, until it is repaired (see [`repair`]).
     pub fn append_txn(
         &mut self,
         writes: &[(Bytes, Option<Bytes>)],
@@ -244,6 +282,7 @@ impl Wal {
         ranges: &[(Bytes, Bytes)],
         commit_version: u64,
     ) -> Result<()> {
+        self.refuse_if_bad()?;
         if writes.is_empty() && ranges.is_empty() {
             return Ok(());
         }
@@ -270,23 +309,37 @@ impl Wal {
         let count = ((writes.len() + ranges.len()) as u64).to_be_bytes();
         encode_record_into(&mut buf, RecordType::Commit, commit_version, &[], &count);
 
-        self.writer.write_all(&buf)?;
-        // CRASH BOUNDARY: a batch < the BufWriter capacity sits in the
-        // user-space buffer (lost on crash); a batch >= the capacity is written
-        // straight through to the OS page cache (footer may already be durable,
-        // so it can survive). Both are faithful to a real kill here — the oracle
-        // predicts the outcome from the on-disk WAL framing, not the payload.
-        crash_inject::hit(Site::WalAfterWriteBeforeFlush);
-        self.writer.flush()?;
+        // CRASH BOUNDARY: nothing of the batch has left this process, so a
+        // crash here loses the whole transaction.
+        crash_inject::hit(Site::WalBeforeWrite);
+        if let Err(e) = faults::write_all(&mut self.file, &self.path, Step::Append, &buf) {
+            // The tree always calls `cut_back` next, which marks the WAL bad
+            // too; this keeps any other caller, and one that skips the cut
+            // (it may not own the directory any more), from appending behind
+            // the failed bytes.
+            self.bad = true;
+            return Err(e.into());
+        }
+        self.end += buf.len() as u64;
         Ok(())
     }
 
+    /// Make every batch appended so far durable.
+    ///
+    /// If this fails, do not call it again hoping for better: the kernel may
+    /// have dropped what it could not write, and the next fsync would succeed
+    /// without it. The WAL is bad from then on, and further calls are refused,
+    /// until the tree has replaced it (see [`repair`]).
     pub fn sync(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        // CRASH BOUNDARY: bytes flushed to the OS page cache but not fsync'd —
+        self.refuse_if_bad()?;
+        // CRASH BOUNDARY: bytes in the OS page cache but not fsync'd —
         // survive an in-process kill, lost only on a real power loss.
         crash_inject::hit(Site::WalAfterFlushBeforeFsync);
-        self.writer.get_ref().sync_all()?;
+        if let Err(e) = faults::sync(&self.file, &self.path, Step::Sync) {
+            self.bad = true;
+            self.fsync_failed = true;
+            return Err(e.into());
+        }
         // CRASH BOUNDARY: the txn's WAL records are fully durable on the platter.
         crash_inject::hit(Site::WalAfterFsync);
         Ok(())
@@ -297,30 +350,20 @@ impl Wal {
     /// could otherwise keep such an SST but only an older part of the WAL,
     /// whose rows would replay into a source newer than the SST. (No crash
     /// points of its own: to a crash of the process this changes nothing.)
-    pub(crate) fn sync_before_flush(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_all()?;
-        Ok(())
-    }
-
-    /// Crash-fuzz teardown ONLY: drop the `BufWriter`'s un-flushed user-space
-    /// buffer WITHOUT flushing it, modelling a process that died with dirty
-    /// buffers. The file is reopened (append) so a subsequent normal `Drop`
-    /// closes a clean, empty-buffer writer; the old fd is closed without a flush
-    /// via `BufWriter::into_parts` (which, unlike `into_inner`, never flushes).
-    /// Bytes already `write`n by a completed `append_txn` remain in the OS page
-    /// cache, as they would across a SIGKILL.
-    #[cfg(feature = "crash-fuzz")]
-    pub fn forget_unflushed_buffer(&mut self) {
-        let fresh = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .expect("crash-fuzz: reopen WAL during simulated-crash teardown");
-        let old = std::mem::replace(&mut self.writer, BufWriter::new(fresh));
-        // `into_parts` returns the inner File + the buffered bytes WITHOUT
-        // flushing; both drop here, closing the old fd and discarding the buffer.
-        let _ = old.into_parts();
+    ///
+    /// A bad WAL, or one whose fsync fails here, cannot be made durable by any
+    /// later call (see [`sync`](Self::sync)): the flush goes on regardless,
+    /// since replacing the WAL is the only repair, and the failure is kept in
+    /// the WAL's state, not returned.
+    pub(crate) fn sync_before_flush(&mut self) {
+        if self.bad {
+            return;
+        }
+        if let Err(e) = faults::sync(&self.file, &self.path, Step::Sync) {
+            self.bad = true;
+            self.fsync_failed = true;
+            eprintln!("rhypedb: a WAL fsync before a flush failed, so the flush replaces the WAL: {e}");
+        }
     }
 
     /// Replay all committed records from the WAL file. Used for crash recovery.
@@ -439,15 +482,13 @@ impl Wal {
     /// fails part-way.
     pub fn create_fresh(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&path)?;
-        let mut writer = BufWriter::new(file);
-        writer.write_all(WAL_MAGIC)?;
-        writer.flush()?;
-        Ok(Self { path, writer })
+        file.write_all(WAL_MAGIC)?;
+        Ok(Self::at(path, file, WAL_MAGIC.len() as u64))
     }
 
     pub fn path(&self) -> &Path {
@@ -456,203 +497,4 @@ impl Wal {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn record_roundtrip() {
-        let record = WalRecord {
-            record_type: RecordType::Put,
-            key: Bytes::from_static(b"hello"),
-            value: Bytes::from_static(b"world"),
-            version: 42,
-        };
-        let encoded = record.encode();
-        let (decoded, size) = WalRecord::decode(&encoded).unwrap();
-        assert_eq!(size, encoded.len());
-        assert_eq!(decoded.record_type, RecordType::Put);
-        assert_eq!(decoded.key, record.key);
-        assert_eq!(decoded.value, record.value);
-        assert_eq!(decoded.version, 42);
-    }
-
-    #[test]
-    fn corrupted_crc_detected() {
-        let record = WalRecord {
-            record_type: RecordType::Put,
-            key: Bytes::from_static(b"key"),
-            value: Bytes::from_static(b"val"),
-            version: 1,
-        };
-        let mut encoded = record.encode().to_vec();
-        encoded[5] ^= 0xFF; // corrupt a byte
-        assert!(WalRecord::decode(&encoded).is_err());
-    }
-
-    #[test]
-    fn wal_write_and_replay() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = dir.path().join("test.wal");
-
-        {
-            let mut wal = Wal::open(&wal_path).unwrap();
-            for i in 0..10u64 {
-                wal.append_txn(
-                    &[(Bytes::from(format!("key{i}")), Some(Bytes::from(format!("val{i}"))))],
-                    i + 1,
-                )
-                .unwrap();
-            }
-            wal.sync().unwrap();
-        }
-
-        let records = Wal::replay(&wal_path).unwrap();
-        assert_eq!(records.len(), 10);
-        assert_eq!(records[0].key, Bytes::from("key0"));
-        assert_eq!(records[9].version, 10);
-    }
-
-    #[test]
-    fn framed_txn_replay_applies_all_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = dir.path().join("test.wal");
-        {
-            let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(
-                &[
-                    (Bytes::from_static(b"a"), Some(Bytes::from_static(b"1"))),
-                    (Bytes::from_static(b"b"), None), // tombstone
-                    (Bytes::from_static(b"c"), Some(Bytes::from_static(b"3"))),
-                ],
-                7,
-            )
-            .unwrap();
-            wal.sync().unwrap();
-        }
-        let records = Wal::replay(&wal_path).unwrap();
-        // Footer is resolved internally; only the 3 data records come back.
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].key, Bytes::from_static(b"a"));
-        assert_eq!(records[0].record_type, RecordType::Put);
-        assert_eq!(records[1].record_type, RecordType::Delete);
-        assert_eq!(records[2].version, 7);
-    }
-
-    // Commit framing: a crash that tears off (or never wrote) the footer of the
-    // trailing transaction must drop that WHOLE transaction on replay, not apply
-    // it as a partial prefix. Here two framed txns are written, then the last
-    // footer is truncated away — replay keeps txn 1 and discards txn 2 entirely.
-    #[test]
-    fn torn_batch_replay_drops_whole_unterminated_txn() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = dir.path().join("test.wal");
-        {
-            let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(&[(Bytes::from_static(b"k1"), Some(Bytes::from_static(b"v1")))], 1)
-                .unwrap();
-            wal.append_txn(
-                &[
-                    (Bytes::from_static(b"k2"), Some(Bytes::from_static(b"v2"))),
-                    (Bytes::from_static(b"k3"), Some(Bytes::from_static(b"v3"))),
-                ],
-                2,
-            )
-            .unwrap();
-            wal.sync().unwrap();
-        }
-        // Truncate off the second txn's footer (Commit record: 21B header + 0 key
-        // + 8B count = 29 bytes), leaving its data records present but unterminated.
-        let len = std::fs::metadata(&wal_path).unwrap().len();
-        let f = OpenOptions::new().write(true).open(&wal_path).unwrap();
-        f.set_len(len - 29).unwrap();
-        drop(f);
-
-        let records = Wal::replay(&wal_path).unwrap();
-        // Only txn 1 survives; txn 2 (k2, k3) is dropped wholesale.
-        assert_eq!(records.len(), 1, "partial txn must not be applied");
-        assert_eq!(records[0].key, Bytes::from_static(b"k1"));
-    }
-
-    // BLOCKER regression: a torn footer on the FIRST (and only) txn in a framed
-    // file must still drop the whole txn — the framing magic, not "have I seen a
-    // footer", drives the decision. (flush() re-creates the WAL after every
-    // flush, so "first txn in the file" recurs constantly.)
-    #[test]
-    fn torn_first_txn_in_framed_file_drops_whole_txn() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = dir.path().join("test.wal");
-        {
-            let mut wal = Wal::open(&wal_path).unwrap(); // writes the magic header
-            wal.append_txn(
-                &[
-                    (Bytes::from_static(b"k1"), Some(Bytes::from_static(b"v1"))),
-                    (Bytes::from_static(b"k2"), Some(Bytes::from_static(b"v2"))),
-                ],
-                1,
-            )
-            .unwrap();
-            wal.sync().unwrap();
-        }
-        // Truncate off the only footer (29 bytes), leaving magic + 2 data records.
-        let len = std::fs::metadata(&wal_path).unwrap().len();
-        let f = OpenOptions::new().write(true).open(&wal_path).unwrap();
-        f.set_len(len - 29).unwrap();
-        drop(f);
-
-        let records = Wal::replay(&wal_path).unwrap();
-        assert!(
-            records.is_empty(),
-            "torn first/only txn must be dropped wholesale, got {records:?}"
-        );
-    }
-
-    // A pre-framing (legacy, un-magic'd) WAL replays with old per-record
-    // semantics: the valid prefix is applied even past a torn tail.
-    #[test]
-    fn legacy_no_magic_applies_valid_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = dir.path().join("test.wal");
-        // Write raw un-framed records (NO magic header) directly, then a torn tail.
-        let mut raw = Vec::new();
-        for i in 0..3u64 {
-            WalRecord {
-                record_type: RecordType::Put,
-                key: Bytes::from(format!("k{i}")),
-                value: Bytes::from_static(b"v"),
-                version: i + 1,
-            }
-            .encode_into(&mut raw);
-        }
-        raw.extend_from_slice(b"torn garbage tail");
-        std::fs::write(&wal_path, &raw).unwrap();
-
-        assert!(Wal::file_is_legacy(&wal_path).unwrap());
-        let records = Wal::replay(&wal_path).unwrap();
-        assert_eq!(records.len(), 3, "legacy prefix must be applied");
-        assert_eq!(records[2].key, Bytes::from_static(b"k2"));
-    }
-
-    #[test]
-    fn wal_handles_truncated_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = dir.path().join("test.wal");
-
-        {
-            let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(&[(Bytes::from_static(b"good"), Some(Bytes::from_static(b"record")))], 1)
-                .unwrap();
-            wal.sync().unwrap();
-        }
-
-        // Append garbage to simulate a crash mid-write of the NEXT txn.
-        {
-            let mut file = OpenOptions::new().append(true).open(&wal_path).unwrap();
-            file.write_all(b"truncated garbage").unwrap();
-        }
-
-        let records = Wal::replay(&wal_path).unwrap();
-        // The first (footered) txn survives; the torn trailing garbage is dropped.
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].key, Bytes::from_static(b"good"));
-    }
-}
+mod tests;

@@ -5,6 +5,7 @@ mod durability;
 mod model;
 mod reads;
 mod transactions;
+mod wal_failure;
 
 use super::*;
 use crate::mvcc::Transaction;
