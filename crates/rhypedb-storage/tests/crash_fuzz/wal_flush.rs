@@ -85,7 +85,10 @@ fn torn_tail_power_loss_discards_unfsynced_in_flight_txn() {
         len_after >= len_before + FOOTER_BYTES,
         "in-flight txn should have appended at least a footer ({len_before}..{len_after})"
     );
-    let f = std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap();
     f.set_len(len_after - FOOTER_BYTES).unwrap(); // tear off the footer, stay within the in-flight batch
     drop(f);
 
@@ -134,17 +137,23 @@ fn probe_commit_after_torn_recovery_survives_second_crash() {
     drop(db);
     let len_after = std::fs::metadata(&wal_path).unwrap().len();
     assert!(len_after >= len_before + FOOTER_BYTES);
-    let f = std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap();
     f.set_len(len_after - FOOTER_BYTES).unwrap(); // tear off footer -> torn trailing batch on disk
     drop(f);
 
     // Recover from the torn WAL, then commit a NEW txn.
     let db2 = LsmTree::open(harness_config(dir.path())).unwrap();
     let mut t = db2.begin_txn();
-    db2.put(&mut t, b"k0007", Bytes::from_static(b"AFTER_RECOVERY")).unwrap();
+    db2.put(&mut t, b"k0007", Bytes::from_static(b"AFTER_RECOVERY"))
+        .unwrap();
     db2.commit(&mut t).unwrap();
     assert_eq!(
-        db2.get_at(&db2.read_snapshot(), b"k0007").unwrap().as_deref(),
+        db2.get_at(&db2.read_snapshot(), b"k0007")
+            .unwrap()
+            .as_deref(),
         Some(&b"AFTER_RECOVERY"[..]),
         "present before reopen"
     );
@@ -193,7 +202,10 @@ fn smoke_crash_in_wal_append_loses_only_the_in_flight_txn() {
     // nothing was written, is gone.
     let recovered = LsmTree::open(harness_config(dir.path())).unwrap();
     let snap = recovered.read_snapshot();
-    assert_eq!(recovered.get_at(&snap, b"a").unwrap().as_deref(), Some(&b"1"[..]));
+    assert_eq!(
+        recovered.get_at(&snap, b"a").unwrap().as_deref(),
+        Some(&b"1"[..])
+    );
     assert_eq!(
         recovered.get_at(&snap, b"b").unwrap(),
         None,

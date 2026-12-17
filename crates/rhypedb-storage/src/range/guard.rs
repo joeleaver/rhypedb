@@ -78,7 +78,9 @@ pub(super) fn assert_none_behind(
             while let Ok(Some((entry, _))) = next
                 && entry <= oldest
             {
-                let Ok((found, _)) = split_internal(&entry) else { return };
+                let Ok((found, _)) = split_internal(&entry) else {
+                    return;
+                };
                 assert!(
                     found != key,
                     "range scan over a keyspace that is not prefix-free: {key:?} is in the \
@@ -110,7 +112,9 @@ pub(super) fn assert_none_in_front(
         while let Ok(Some((entry, _))) = entries.step()
             && entry >= lower
         {
-            let Ok((found, _)) = split_internal(&entry) else { return };
+            let Ok((found, _)) = split_internal(&entry) else {
+                return;
+            };
             assert!(
                 found == below,
                 "range scan over a keyspace that is not prefix-free: one of the stored keys \

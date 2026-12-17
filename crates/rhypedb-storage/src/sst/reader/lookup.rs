@@ -111,7 +111,11 @@ impl SstReader {
             let key = &blk[key_start..key_end];
 
             let is_tombstone = value_len_raw == TOMBSTONE_MARKER;
-            let value_len = if is_tombstone { 0 } else { value_len_raw as usize };
+            let value_len = if is_tombstone {
+                0
+            } else {
+                value_len_raw as usize
+            };
             let value_start = key_end;
             let value_end = value_start + value_len;
             if value_end > blk.len() {
@@ -261,10 +265,8 @@ impl SstReader {
             }
 
             // Decode entry at pos.
-            let key_len =
-                u32::from_be_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
-            let value_len_raw =
-                u32::from_be_bytes(self.data[pos + 4..pos + 8].try_into().unwrap());
+            let key_len = u32::from_be_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
+            let value_len_raw = u32::from_be_bytes(self.data[pos + 4..pos + 8].try_into().unwrap());
             let key_start = pos + 8;
             let key_end = key_start + key_len;
             let is_tomb = value_len_raw == TOMBSTONE_MARKER;
@@ -291,9 +293,8 @@ impl SstReader {
                 }
             } else if entry_user.starts_with(prefix) {
                 // In range — match per scan_prefix's rules.
-                let entry_ver = !u64::from_be_bytes(
-                    self.data[key_end - 8..key_end].try_into().unwrap(),
-                );
+                let entry_ver =
+                    !u64::from_be_bytes(self.data[key_end - 8..key_end].try_into().unwrap());
                 if entry_ver <= version {
                     let same_key = last_user_key
                         .as_ref()
@@ -390,15 +391,18 @@ impl SstReader {
             let mut pos = 0usize;
             while pos + 8 <= blk.len() {
                 let key_len = u32::from_be_bytes(blk[pos..pos + 4].try_into().unwrap()) as usize;
-                let value_len_raw =
-                    u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
+                let value_len_raw = u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
                 let key_start = pos + 8;
                 let key_end = key_start + key_len;
                 if key_end > blk.len() {
                     break;
                 }
                 let is_tombstone = value_len_raw == TOMBSTONE_MARKER;
-                let value_len = if is_tombstone { 0 } else { value_len_raw as usize };
+                let value_len = if is_tombstone {
+                    0
+                } else {
+                    value_len_raw as usize
+                };
                 let value_start = key_end;
                 let value_end = value_start + value_len;
                 if value_end > blk.len() {

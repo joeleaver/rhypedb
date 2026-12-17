@@ -128,8 +128,9 @@ fn v6_parity_multi_block() {
     // 100 entries across multiple types -> many 16-entry blocks.
     let mut entries = gen_objects(1, 100, 1);
     entries.extend(gen_objects(2, 100, 1));
-    let mut probes: Vec<Vec<u8>> =
-        (0..100).map(|i| KeyBuilder::object(1, i).to_vec()).collect();
+    let mut probes: Vec<Vec<u8>> = (0..100)
+        .map(|i| KeyBuilder::object(1, i).to_vec())
+        .collect();
     probes.extend((0..100).map(|i| KeyBuilder::object(2, i).to_vec()));
     // A miss past the end.
     probes.push(KeyBuilder::object(2, 999).to_vec());
@@ -323,8 +324,16 @@ fn v6_corrupt_block_fails_fallible_walks() {
         r.try_for_each_entry(|_, _| {}),
         Err(Error::SstCorrupted(_))
     ));
-    let true_max = entries.iter().map(|(k, _)| InternalKey_version(k)).max().unwrap();
-    assert_eq!(r.max_version().unwrap(), true_max, "meta block: exact, never undercounted");
+    let true_max = entries
+        .iter()
+        .map(|(k, _)| InternalKey_version(k))
+        .max()
+        .unwrap();
+    assert_eq!(
+        r.max_version().unwrap(),
+        true_max,
+        "meta block: exact, never undercounted"
+    );
     drop(r);
 
     // The same corrupt file as a legacy v6 (no meta) must still error.

@@ -74,6 +74,8 @@ impl Wal {
             return FailedBytes::Unknown;
         }
         self.end = to;
+        // No test can tell whether this fsync ran: a missing one shows only
+        // after a power cut, which the tests do not simulate here.
         if faults::sync(&self.file, &self.path, Step::CutSync).is_err() {
             self.fsync_failed = true;
             return FailedBytes::Unknown;
@@ -92,29 +94,27 @@ impl Wal {
         }
     }
 
-    /// Make the WAL a tree is about to recover from durable, before anything
-    /// is read from it or appended to it.
+    /// Make the WAL a tree has just recovered from durable, before anything
+    /// is appended to it, keeping its first `len` bytes: those replay used.
     ///
     /// The process that wrote it may have died between a write and its fsync,
     /// or after the fsync failed. What it wrote then reads back from the page
     /// cache, is replayed, and looks no different from the rest; but the kernel
     /// may never write it out, and an fsync now would not say so. A power
     /// failure would leave a hole there, in front of every commit acknowledged
-    /// since. So the WAL is copied to a new file, which is synced and renamed
-    /// over it. At any point before the rename the old WAL is whole and in
-    /// place. A header-only WAL, as a flush leaves it, has nothing to lose.
+    /// since. So the WAL is copied, a buffer at a time, to a new file, which is
+    /// synced and renamed over it. At any point before the rename the old WAL
+    /// is whole and in place. A header-only WAL, as a flush leaves it, has
+    /// nothing to lose.
     ///
     /// If this fails, the WAL that has the name still holds everything, but
     /// must be replaced before anything is appended to it.
-    pub(crate) fn settle(path: &Path) -> Result<()> {
-        let contents = match std::fs::read(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            contents => contents?,
-        };
-        if contents.len() <= WAL_MAGIC.len() {
+    pub(crate) fn settle(path: &Path, len: u64) -> Result<()> {
+        if len <= WAL_MAGIC.len() as u64 {
             return Ok(());
         }
-        FreshWal::write(path, &contents, [Step::SettleWrite, Step::SettleSync])?.install_with(
+        let contents = std::fs::File::open(path)?;
+        FreshWal::write(path, contents, len, [Step::SettleWrite, Step::SettleSync])?.install_with(
             |from, to| {
                 faults::check(path, Step::SettleRename)?;
                 Ok(std::fs::rename(from, to)?)

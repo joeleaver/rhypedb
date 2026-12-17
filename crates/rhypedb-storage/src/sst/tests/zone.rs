@@ -76,7 +76,11 @@ fn scan_prefix_filtered_skips_blocks_that_cant_match() {
     // Caller re-evaluates predicate; for now we just check the candidate
     // set was correctly narrowed to entries in blocks 2 & 3 = 32 entries
     // (the filter doesn't apply the predicate itself).
-    assert_eq!(results.len(), 32, "should include entries from blocks 2+3 only");
+    assert_eq!(
+        results.len(),
+        32,
+        "should include entries from blocks 2+3 only"
+    );
 }
 
 /// Build the movie SST (one int field "year" + a zone extractor) with a
@@ -88,22 +92,23 @@ fn build_movie_sst_with(
     compression: SstCompression,
 ) -> SstReader {
     use crate::zone::ZoneFieldExtractor;
-    let extractor: ZoneFieldExtractor = std::sync::Arc::new(
-        move |_k: &[u8], value: &[u8]| -> Vec<(u32, [u8; 8])> {
+    let extractor: ZoneFieldExtractor =
+        std::sync::Arc::new(move |_k: &[u8], value: &[u8]| -> Vec<(u32, [u8; 8])> {
             if value.len() != 4 {
                 return Vec::new();
             }
             let year = u32::from_be_bytes(value.try_into().unwrap()) as u64;
             vec![(YEAR_FIELD_ID, year.to_be_bytes())]
-        },
-    );
-    let mut writer =
-        SstWriter::new_with_options(path, Some(extractor), compression).unwrap();
+        });
+    let mut writer = SstWriter::new_with_options(path, Some(extractor), compression).unwrap();
     for &(id, year) in entries {
         let user_key = KeyBuilder::object(1, id);
         let internal_key = InternalKey::new(&user_key, 1);
         writer
-            .add(internal_key.as_bytes(), &Some(Bytes::copy_from_slice(&year.to_be_bytes())))
+            .add(
+                internal_key.as_bytes(),
+                &Some(Bytes::copy_from_slice(&year.to_be_bytes())),
+            )
             .unwrap();
     }
     writer.finish().unwrap();
@@ -132,7 +137,11 @@ fn v6_scan_prefix_filtered_matches_v5() {
         (CompareOp::Eq, 1950),
         (CompareOp::Ne, 1900),
     ] {
-        let pred = FieldPredicate { field_id: YEAR_FIELD_ID, op, target };
+        let pred = FieldPredicate {
+            field_id: YEAR_FIELD_ID,
+            op,
+            target,
+        };
         assert_eq!(
             r5.scan_prefix_filtered(&prefix, u64::MAX, &pred),
             r6.scan_prefix_filtered(&prefix, u64::MAX, &pred),

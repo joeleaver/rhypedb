@@ -44,7 +44,11 @@ pub(crate) fn drop_object_id_section(path: &Path) {
 pub(crate) fn rewrite_uncompressed_as(path: &Path, version: u32) {
     strip_meta_to_legacy(path);
     let mut bytes = std::fs::read(path).unwrap();
-    assert_eq!(bytes[4..8], SST_VERSION_V5.to_be_bytes(), "only for uncompressed files");
+    assert_eq!(
+        bytes[4..8],
+        SST_VERSION_V5.to_be_bytes(),
+        "only for uncompressed files"
+    );
     // v4 footer: [zonemap u64 u32][bloom u64 u32][index u64 u32][magic].
     let dropped = match version {
         4 | 5 => 0,

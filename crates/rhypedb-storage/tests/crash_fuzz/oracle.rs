@@ -73,18 +73,23 @@ pub(crate) fn verify_recovered(
     let sentinel: &[u8] = b"__after__";
     {
         let mut t = db2.begin_txn();
-        db2.put(&mut t, sentinel, Bytes::from_static(b"durable")).unwrap();
+        db2.put(&mut t, sentinel, Bytes::from_static(b"durable"))
+            .unwrap();
         db2.commit(&mut t).unwrap();
     }
     assert_eq!(
-        db2.get_at(&db2.read_snapshot(), sentinel).unwrap().as_deref(),
+        db2.get_at(&db2.read_snapshot(), sentinel)
+            .unwrap()
+            .as_deref(),
         Some(&b"durable"[..])
     );
     drop(db2);
 
     let db3 = LsmTree::open(harness_config(dir)).unwrap();
     assert_eq!(
-        db3.get_at(&db3.read_snapshot(), sentinel).unwrap().as_deref(),
+        db3.get_at(&db3.read_snapshot(), sentinel)
+            .unwrap()
+            .as_deref(),
         Some(&b"durable"[..]),
         "post-recovery commit lost on reopen — torn WAL tail not cleaned (seed={seed} site={site:?})"
     );
@@ -134,7 +139,11 @@ pub(crate) fn run_case(seed: u64, site: Site, torn: bool) {
             let _ = db.flush();
             unreachable!("flush must have crashed at the armed site");
         }));
-        assert_eq!(outcome, Caught::Crashed(site), "expected a crash at {site:?} (seed={seed})");
+        assert_eq!(
+            outcome,
+            Caught::Crashed(site),
+            "expected a crash at {site:?} (seed={seed})"
+        );
         crash_inject::disarm();
         db.discard_for_crash_recovery();
         drop(db);
@@ -148,7 +157,11 @@ pub(crate) fn run_case(seed: u64, site: Site, torn: bool) {
             apply_writes(&db, &writes);
             unreachable!("commit must have crashed at the armed site");
         }));
-        assert_eq!(outcome, Caught::Crashed(site), "expected a crash at {site:?} (seed={seed})");
+        assert_eq!(
+            outcome,
+            Caught::Crashed(site),
+            "expected a crash at {site:?} (seed={seed})"
+        );
         crash_inject::disarm();
         // Faithful teardown, then drop (releases the lock + fds).
         db.discard_for_crash_recovery();
@@ -163,7 +176,10 @@ pub(crate) fn run_case(seed: u64, site: Site, torn: bool) {
                 len_after >= len_before + FOOTER_BYTES,
                 "in-flight batch too small to tear a footer (seed={seed})"
             );
-            let f = std::fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_path)
+                .unwrap();
             f.set_len(len_after - FOOTER_BYTES).unwrap();
             drop(f);
             Expect::Reverted

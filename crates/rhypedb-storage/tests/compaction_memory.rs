@@ -73,8 +73,12 @@ fn build(dir: &std::path::Path, compression: SstCompression) -> std::sync::Arc<L
                 // Interleave the SSTs' key ranges so the merge really merges.
                 let i = (chunk * 10_000 + j) * SSTS + s;
                 let key = format!("o:{i:010}");
-                tree.put(&mut txn, key.as_bytes(), Bytes::from(format!("value-{i:012}")))
-                    .unwrap();
+                tree.put(
+                    &mut txn,
+                    key.as_bytes(),
+                    Bytes::from(format!("value-{i:012}")),
+                )
+                .unwrap();
             }
             tree.commit(&mut txn).unwrap();
         }
@@ -119,7 +123,9 @@ fn check(compression: SstCompression) {
     let snap = tree.read_snapshot();
     for i in [0u32, 1, 2, 3, 12_345, 399_999] {
         assert_eq!(
-            tree.get_at(&snap, format!("o:{i:010}").as_bytes()).unwrap().as_deref(),
+            tree.get_at(&snap, format!("o:{i:010}").as_bytes())
+                .unwrap()
+                .as_deref(),
             Some(format!("value-{i:012}").as_bytes())
         );
     }

@@ -69,10 +69,8 @@ impl SstReader {
 
             // Decode entry. If we cross a block boundary mid-scan, advance
             // block_idx so the next iteration sees up-to-date zone bounds.
-            let key_len =
-                u32::from_be_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
-            let value_len_raw =
-                u32::from_be_bytes(self.data[pos + 4..pos + 8].try_into().unwrap());
+            let key_len = u32::from_be_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
+            let value_len_raw = u32::from_be_bytes(self.data[pos + 4..pos + 8].try_into().unwrap());
             let key_start = pos + 8;
             let key_end = key_start + key_len;
             let is_tomb = value_len_raw == TOMBSTONE_MARKER;
@@ -155,12 +153,7 @@ impl SstReader {
         'blocks: while bi < self.index.len() {
             // Per-block zone check. A pruned block is skipped without a
             // decompress; matching v5, the dedup key resets across a skip.
-            if !zone_map.block_could_match(
-                bi,
-                predicate.field_id,
-                predicate.op,
-                predicate.target,
-            ) {
+            if !zone_map.block_could_match(bi, predicate.field_id, predicate.op, predicate.target) {
                 bi += 1;
                 last_user_key = None;
                 continue;
@@ -173,8 +166,7 @@ impl SstReader {
             let mut pos = 0usize;
             while pos + 8 <= blk.len() {
                 let key_len = u32::from_be_bytes(blk[pos..pos + 4].try_into().unwrap()) as usize;
-                let value_len_raw =
-                    u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
+                let value_len_raw = u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
                 let key_start = pos + 8;
                 let key_end = key_start + key_len;
                 if key_end > blk.len() {
@@ -311,10 +303,7 @@ impl SstReader {
         let mut search_key = Vec::with_capacity(start_user_key.len() + 8);
         search_key.extend_from_slice(start_user_key);
         search_key.extend_from_slice(&[0u8; 8]);
-        let block_idx = match self
-            .index
-            .binary_search_from(0, &search_key)
-        {
+        let block_idx = match self.index.binary_search_from(0, &search_key) {
             Ok(i) => i,
             Err(0) => 0,
             Err(i) => i - 1,
@@ -408,10 +397,7 @@ impl SstReader {
         search_key.extend_from_slice(prefix);
         search_key.extend_from_slice(&[0u8; 8]);
 
-        let block_idx = match self
-            .index
-            .binary_search_from(0, &search_key)
-        {
+        let block_idx = match self.index.binary_search_from(0, &search_key) {
             Ok(i) => i,
             Err(0) => 0,
             Err(i) => i - 1,

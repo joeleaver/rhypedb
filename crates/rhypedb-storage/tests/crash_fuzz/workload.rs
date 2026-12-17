@@ -1,7 +1,7 @@
 use bytes::Bytes;
+use rhypedb_storage::SstCompression;
 use rhypedb_storage::crash_inject::Site;
 use rhypedb_storage::lsm::{LsmConfig, LsmTree};
-use rhypedb_storage::SstCompression;
 use std::path::Path;
 
 /// Keys are `k0000`..`k0031` — a small bounded keyspace so the oracle can read
@@ -100,7 +100,9 @@ pub(crate) fn commit_random_txn(db: &LsmTree, rng: &mut Rng, shadow: &mut [Optio
 
 pub(crate) fn read_keyspace(db: &LsmTree) -> Vec<Option<Bytes>> {
     let snap = db.read_snapshot();
-    (0..KEYSPACE).map(|i| db.get_at(&snap, &key(i)).unwrap()).collect()
+    (0..KEYSPACE)
+        .map(|i| db.get_at(&snap, &key(i)).unwrap())
+        .collect()
 }
 
 pub(crate) fn is_flush_site(s: Site) -> bool {

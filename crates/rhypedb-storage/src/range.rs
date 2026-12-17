@@ -125,7 +125,9 @@ pub(crate) fn split_internal(key: &Bytes) -> Result<(Bytes, u64)> {
 pub(crate) fn internal_user_key(key: &[u8]) -> Result<&[u8]> {
     match key.len().checked_sub(8) {
         Some(len) => Ok(&key[..len]),
-        None => Err(Error::SstCorrupted("entry key shorter than its version suffix".into())),
+        None => Err(Error::SstCorrupted(
+            "entry key shorter than its version suffix".into(),
+        )),
     }
 }
 

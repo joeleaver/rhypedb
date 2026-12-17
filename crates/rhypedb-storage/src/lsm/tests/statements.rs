@@ -24,7 +24,10 @@ fn without_end_statement_a_transaction_never_reads_its_own_writes() {
     tree.put(&mut txn, b"p:b", b("new")).unwrap();
     assert_eq!(tree.get(&txn, b"p:a").unwrap(), Some(b("old")));
     assert_eq!(tree.get(&txn, b"p:b").unwrap(), None);
-    assert_eq!(keys(&tree.scan_prefix(&txn, b"p:").unwrap()), vec![b"p:a" as &[u8]]);
+    assert_eq!(
+        keys(&tree.scan_prefix(&txn, b"p:").unwrap()),
+        vec![b"p:a" as &[u8]]
+    );
 }
 
 #[test]
@@ -59,14 +62,20 @@ fn finished_statements_are_visible_and_the_current_one_is_not() {
     tree.delete(&mut txn, b"p:d").unwrap();
     assert_eq!(tree.get(&txn, b"p:a").unwrap(), Some(b("s1-a")));
     assert_eq!(tree.get(&txn, b"p:c").unwrap(), None);
-    assert_eq!(keys(&tree.scan_prefix(&txn, b"p:").unwrap()), vec![b"p:a" as &[u8], b"p:b", b"p:d"]);
+    assert_eq!(
+        keys(&tree.scan_prefix(&txn, b"p:").unwrap()),
+        vec![b"p:a" as &[u8], b"p:b", b"p:d"]
+    );
 
     // ...until it ends.
     txn.end_statement();
     assert_eq!(tree.get(&txn, b"p:a").unwrap(), Some(b("s2-a")));
     assert_eq!(tree.get(&txn, b"p:c").unwrap(), Some(b("s2-c")));
     assert_eq!(tree.get(&txn, b"p:d").unwrap(), None);
-    assert_eq!(keys(&tree.scan_prefix(&txn, b"p:").unwrap()), vec![b"p:a" as &[u8], b"p:b", b"p:c"]);
+    assert_eq!(
+        keys(&tree.scan_prefix(&txn, b"p:").unwrap()),
+        vec![b"p:a" as &[u8], b"p:b", b"p:c"]
+    );
     // Prefix bounds hold: a key outside the prefix never leaks in.
     tree.put(&mut txn, b"q:x", b("other")).unwrap();
     txn.end_statement();

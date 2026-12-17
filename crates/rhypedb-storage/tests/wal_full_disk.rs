@@ -15,7 +15,10 @@ fn limit_file_size(bytes: Option<u64>) {
     unsafe {
         // A write past the limit also raises a signal, which would kill us.
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
         limit.rlim_cur = bytes.unwrap_or(limit.rlim_max);
         assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
@@ -46,7 +49,12 @@ fn a_full_disk_costs_no_acknowledged_commit() {
 /// reads, and refuses writes until there is some.
 fn a_store_opens_for_reads_when_its_wal_cannot_be_copied() {
     let dir = tempfile::tempdir().unwrap();
-    put(&LsmTree::open(LsmConfig::new(dir.path())).unwrap(), "before", 100_000).unwrap();
+    put(
+        &LsmTree::open(LsmConfig::new(dir.path())).unwrap(),
+        "before",
+        100_000,
+    )
+    .unwrap();
     limit_file_size(Some(10_000));
     let opened = LsmTree::open(LsmConfig::new(dir.path()));
     let refused = opened.as_ref().map(|tree| put(tree, "failed", 10));
@@ -81,7 +89,10 @@ fn a_commit_cut_short_harms_no_other() {
                 let failed = put(&tree, "failed", failed_len);
                 limit_file_size(None);
                 assert!(failed.is_err());
-                for key in ["after0", "after1", "after2"].into_iter().take(commits_after) {
+                for key in ["after0", "after1", "after2"]
+                    .into_iter()
+                    .take(commits_after)
+                {
                     put(&tree, key, 10).unwrap();
                     acknowledged.push(key);
                 }

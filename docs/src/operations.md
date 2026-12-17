@@ -282,7 +282,11 @@ full or broken, the write returns the I/O error and:
 
 - Its bytes are cut off the end of `wal.log` before the error is returned, so the
   write never takes effect, not even after a restart. Writes acknowledged before
-  and after it are safe, and reads keep working.
+  and after it are safe, and reads keep working. One exception, with
+  `--no-sync`: those writes were acknowledged without a sync, and after a failed
+  sync the kernel may have dropped them from `wal.log`. They are then only in
+  memory until the next successful flush, and a crash of the process before then
+  loses them. No code can prevent that; it is the price of `--no-sync`.
 - After a failed *sync*, `wal.log` can't be trusted any more, since the kernel may
   have dropped data it could not write. The next write first replaces the file by
   flushing the memtable, and fails if that fails, as described above. Writes

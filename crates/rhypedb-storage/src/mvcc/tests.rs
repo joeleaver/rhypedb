@@ -360,7 +360,10 @@ fn unchecked_put_never_fails_its_own_commit() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(applied, [(Bytes::from("marker"), Some(Bytes::from("owed")))]);
+    assert_eq!(
+        applied,
+        [(Bytes::from("marker"), Some(Bytes::from("owed")))]
+    );
 }
 
 #[test]
@@ -374,7 +377,10 @@ fn an_older_writer_conflicts_with_a_committed_unchecked_put() {
     // The worker decided on a snapshot that did not see the re-asserted
     // marker: its write to that key must fail so it can notice.
     worker.record_put(Bytes::from("marker"), Bytes::from("done"));
-    assert!(matches!(tm.commit(&mut worker, noop_apply), Err(Error::WriteConflict)));
+    assert!(matches!(
+        tm.commit(&mut worker, noop_apply),
+        Err(Error::WriteConflict)
+    ));
 }
 
 #[test]
@@ -387,7 +393,10 @@ fn an_unchecked_put_leaves_the_other_keys_checked() {
 
     fg.record_put(Bytes::from("row"), Bytes::from("mine"));
     fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
-    assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
+    assert!(matches!(
+        tm.commit(&mut fg, noop_apply),
+        Err(Error::WriteConflict)
+    ));
 }
 
 #[test]
@@ -404,7 +413,10 @@ fn a_later_checked_write_of_the_key_is_checked_again() {
 
         fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
         checked_last(&mut fg);
-        assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
+        assert!(matches!(
+            tm.commit(&mut fg, noop_apply),
+            Err(Error::WriteConflict)
+        ));
     }
 }
 

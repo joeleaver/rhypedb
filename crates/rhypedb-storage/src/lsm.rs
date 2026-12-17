@@ -268,11 +268,20 @@ impl LsmTree {
         // mixed into an un-magic'd file (which replay can't disambiguate from a
         // torn framed batch).
         let wal_was_legacy = Wal::file_is_legacy(&wal_path)?;
-        // Commits are about to be acknowledged behind whatever this recovers,
-        // so it must be durable first, whoever wrote it. If it can't be made
-        // so (a broken disk), the tree still opens for reads, and the first
-        // write replaces the WAL.
-        let settled = Wal::settle(&wal_path);
+        let memtable = Arc::new(MemTable::new());
+        let (records, valid_wal_len) = Wal::replay_with_valid_len(&wal_path)?;
+        // Commits are about to be acknowledged behind what was just recovered,
+        // so it must be durable first, whoever wrote it. The copy keeps only
+        // what replay used (all of a legacy file, which the flush below
+        // replaces). If it fails (a broken or full disk), the tree still opens
+        // for reads, and the first write replaces the WAL.
+        let settled = match wal_was_legacy {
+            true => std::fs::metadata(&wal_path)
+                .map_err(Into::into)
+                .map(|m| m.len()),
+            false => Ok(valid_wal_len),
+        }
+        .and_then(|len| Wal::settle(&wal_path, len));
         if let Err(e) = &settled {
             eprintln!(
                 "rhypedb: the WAL in {} could not be made durable at open ({e}); the next \
@@ -280,8 +289,6 @@ impl LsmTree {
                 config.data_dir.display()
             );
         }
-        let memtable = Arc::new(MemTable::new());
-        let (records, valid_wal_len) = Wal::replay_with_valid_len(&wal_path)?;
         for record in &records {
             max_version = max_version.max(record.version);
             match record.record_type {

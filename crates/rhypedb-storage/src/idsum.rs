@@ -143,7 +143,10 @@ impl LiveIdMerge {
 
     /// The live ids per type (types with none left out).
     pub fn finish(self) -> BTreeMap<u64, RoaringTreemap> {
-        self.live.into_iter().filter(|(_, m)| !m.is_empty()).collect()
+        self.live
+            .into_iter()
+            .filter(|(_, m)| !m.is_empty())
+            .collect()
     }
 }
 

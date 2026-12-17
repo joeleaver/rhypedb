@@ -8,7 +8,9 @@ fn bloom_filter_persists_in_sst() {
     let mut writer = SstWriter::new(&sst_path).unwrap();
     let user_key = KeyBuilder::object(1, 42);
     let key = InternalKey::new(&user_key, 1);
-    writer.add(key.as_bytes(), &Some(Bytes::from("hi"))).unwrap();
+    writer
+        .add(key.as_bytes(), &Some(Bytes::from("hi")))
+        .unwrap();
     writer.finish().unwrap();
 
     let reader = SstReader::open(&sst_path).unwrap();
@@ -201,8 +203,10 @@ fn prefix_range_overlaps_sorted_skips_above_and_below() {
     let reader = SstReader::open(&sst_path).unwrap();
 
     // All prefixes target src > 19 — entirely above.
-    let above: Vec<Bytes> =
-        vec![KeyBuilder::edge_prefix(50, 7), KeyBuilder::edge_prefix(100, 7)];
+    let above: Vec<Bytes> = vec![
+        KeyBuilder::edge_prefix(50, 7),
+        KeyBuilder::edge_prefix(100, 7),
+    ];
     let refs: Vec<&[u8]> = above.iter().map(|p| p.as_ref()).collect();
     assert!(
         !reader.prefix_range_overlaps_sorted(&refs),
@@ -210,8 +214,7 @@ fn prefix_range_overlaps_sorted_skips_above_and_below() {
     );
 
     // All prefixes target src < 10 — entirely below.
-    let below: Vec<Bytes> =
-        vec![KeyBuilder::edge_prefix(1, 7), KeyBuilder::edge_prefix(5, 7)];
+    let below: Vec<Bytes> = vec![KeyBuilder::edge_prefix(1, 7), KeyBuilder::edge_prefix(5, 7)];
     let refs: Vec<&[u8]> = below.iter().map(|p| p.as_ref()).collect();
     assert!(
         !reader.prefix_range_overlaps_sorted(&refs),

@@ -1,19 +1,19 @@
 pub mod bloom;
 pub mod crash_inject;
+pub mod error;
 pub mod idsum;
 pub mod key;
 pub mod lock;
-pub mod wal;
-pub mod memtable;
-pub mod sst;
 pub mod lsm;
 pub mod mem;
-pub mod error;
+pub mod memtable;
 pub mod mvcc;
 mod range;
 pub mod snapshot;
-pub mod zone;
+pub mod sst;
 pub mod time;
+pub mod wal;
+pub mod zone;
 
 pub use error::{Error, Result};
 pub use snapshot::ReadSnapshot;

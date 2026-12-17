@@ -69,7 +69,10 @@ impl Run {
                 self.acked.insert(key.to_owned(), value.to_owned());
             }
             Err(e) if says_unknown(e) => {
-                assert!(self.unknown.replace(key).is_none(), "only one can be in doubt");
+                assert!(
+                    self.unknown.replace(key).is_none(),
+                    "only one can be in doubt"
+                );
             }
             Err(_) => {}
         }
@@ -91,7 +94,10 @@ impl Run {
 
 fn contents(tree: &LsmTree) -> Model {
     let text = |b: Bytes| String::from_utf8(b.to_vec()).unwrap();
-    scan(tree).into_iter().map(|(k, v)| (text(k), text(v))).collect()
+    scan(tree)
+        .into_iter()
+        .map(|(k, v)| (text(k), text(v)))
+        .collect()
 }
 
 /// Open the store in `dir`: it holds exactly `acked`, plus perhaps the commit
@@ -128,7 +134,13 @@ fn run(case: Case) {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("wal.log");
     let tree = LsmTree::open(Run::config(case, dir.path())).unwrap();
-    let mut run = Run { case, dir, tree, acked: Model::new(), unknown: None };
+    let mut run = Run {
+        case,
+        dir,
+        tree,
+        acked: Model::new(),
+        unknown: None,
+    };
     if case.rows_before {
         // Some of it in an SST, some in the WAL, one key in both.
         run.put("ka", "old").unwrap();
@@ -165,7 +177,11 @@ fn run(case: Case) {
                 (Step::Sync, First::Sync, ..) => FULL,
                 (_, _, Cut::Fails(at), _) if at == step => FULL,
                 (_, _, Cut::FailsOnce(at), _) if at == step => {
-                    if cut_failed.swap(true, Ordering::SeqCst) { None } else { FULL }
+                    if cut_failed.swap(true, Ordering::SeqCst) {
+                        None
+                    } else {
+                        FULL
+                    }
                 }
                 (_, _, _, Replace::Wal(at)) if at == step => FULL,
                 _ => None,
@@ -175,7 +191,11 @@ fn run(case: Case) {
     if let Replace::Flush(point) = case.replace {
         let broken = Arc::clone(&broken);
         run.tree.set_fail_hook(Some(Arc::new(move |at| {
-            if at == point && broken.load(Ordering::SeqCst) { Err(disk_full()) } else { Ok(()) }
+            if at == point && broken.load(Ordering::SeqCst) {
+                Err(disk_full())
+            } else {
+                Ok(())
+            }
         })));
     }
 
@@ -207,16 +227,18 @@ fn run(case: Case) {
     run.tree.flush().unwrap();
     run.put("kfailed", "at last").unwrap();
 
-    let Run { dir, tree, acked, .. } = run;
+    let Run {
+        dir, tree, acked, ..
+    } = run;
     drop(tree);
     check_reopened(case, dir.path(), &acked, None, "at the end");
 }
 
 fn run_all(sync_on_commit: bool, rows_before: bool) {
     // (A write that fails with nothing written is in `wal_failure`.)
-    let mut firsts = vec![
-        First::Append { written: usize::MAX },
-    ];
+    let mut firsts = vec![First::Append {
+        written: usize::MAX,
+    }];
     if rows_before {
         firsts.push(First::Append { written: 25 });
     }
@@ -245,11 +267,21 @@ fn run_all(sync_on_commit: bool, rows_before: bool) {
                 // A write that is cut off at once leaves nothing to replace.
                 if matches!(
                     (first, cut, replace),
-                    (First::Append { .. }, Cut::Works, Replace::Wal(_) | Replace::Flush(_))
+                    (
+                        First::Append { .. },
+                        Cut::Works,
+                        Replace::Wal(_) | Replace::Flush(_)
+                    )
                 ) {
                     continue;
                 }
-                run(Case { first, cut, replace, sync_on_commit, rows_before });
+                run(Case {
+                    first,
+                    cut,
+                    replace,
+                    sync_on_commit,
+                    rows_before,
+                });
             }
         }
     }

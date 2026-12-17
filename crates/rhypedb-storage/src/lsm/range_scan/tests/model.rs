@@ -57,10 +57,19 @@ fn random_bound(rng: &mut StdRng) -> Bound<Vec<u8>> {
         5 => key.extend([0xFF, 0xFF, 0x00]),
         _ => {}
     }
-    if rng.random_bool(0.5) { Bound::Included(key) } else { Bound::Excluded(key) }
+    if rng.random_bool(0.5) {
+        Bound::Included(key)
+    } else {
+        Bound::Excluded(key)
+    }
 }
 
-pub(super) fn expected(model: &Model, lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>, opts: RangeScanOptions) -> Vec<Row> {
+pub(super) fn expected(
+    model: &Model,
+    lower: &Bound<Vec<u8>>,
+    upper: &Bound<Vec<u8>>,
+    opts: RangeScanOptions,
+) -> Vec<Row> {
     let in_range = |key: &Vec<u8>| {
         (match lower {
             Bound::Included(b) => key >= b,
@@ -75,7 +84,16 @@ pub(super) fn expected(model: &Model, lower: &Bound<Vec<u8>>, upper: &Bound<Vec<
     let mut rows: Vec<Row> = model
         .iter()
         .filter(|(key, _)| in_range(key))
-        .map(|(key, value)| (key.clone(), if opts.keys_only { Vec::new() } else { value.clone() }))
+        .map(|(key, value)| {
+            (
+                key.clone(),
+                if opts.keys_only {
+                    Vec::new()
+                } else {
+                    value.clone()
+                },
+            )
+        })
         .collect();
     if opts.direction == ScanDirection::Reverse {
         rows.reverse();
@@ -141,14 +159,14 @@ impl Run {
 
     fn open(&mut self) {
         self.tree = Some(match self.store {
-            Store::Memory(c) => {
-                LsmTree::open_in_memory(config(Path::new(""), c)).unwrap()
-            }
+            Store::Memory(c) => LsmTree::open_in_memory(config(Path::new(""), c)).unwrap(),
             Store::Disk(c) => LsmTree::open(config(self.dir.path(), c)).unwrap(),
             Store::Legacy(_) => {
                 LsmTree::open(config(self.dir.path(), SstCompression::None)).unwrap()
             }
-            Store::LegacyLz4 => LsmTree::open(config(self.dir.path(), SstCompression::Lz4)).unwrap(),
+            Store::LegacyLz4 => {
+                LsmTree::open(config(self.dir.path(), SstCompression::Lz4)).unwrap()
+            }
         });
     }
 
@@ -235,7 +253,10 @@ impl Run {
             )
             .unwrap();
         self.rows_checked += owes.len();
-        let mut open = OpenScan { scan, owes: owes.into() };
+        let mut open = OpenScan {
+            scan,
+            owes: owes.into(),
+        };
         let total = open.owes.len();
         if self.rng.random_bool(0.1) {
             let rows = self.rng.random_range(0..=total);
@@ -254,7 +275,10 @@ impl Run {
             41..43 => self.reopen(),
             43..48 => {
                 let txn = self.tree().begin_txn();
-                self.readers.push(Reader { txn, sees: self.committed.clone() });
+                self.readers.push(Reader {
+                    txn,
+                    sees: self.committed.clone(),
+                });
             }
             48..52 if !self.readers.is_empty() => {
                 let i = self.rng.random_range(0..self.readers.len());
@@ -325,7 +349,10 @@ fn run(store: Store) {
         }
         rows += run.finish();
     }
-    assert!(rows > 1000, "the ranges hardly matched anything: {rows} rows");
+    assert!(
+        rows > 1000,
+        "the ranges hardly matched anything: {rows} rows"
+    );
 }
 
 #[test]

@@ -93,15 +93,21 @@ fn multi_get_versioned_tombstone_returned_as_some_none() {
     // Sorted order: ids 1..3, with id=2 having a tombstone at version 2 and a put at version 1.
     // InternalKey ordering: higher version first per user key, so tombstone (v2) comes before put (v1).
     let k1 = InternalKey::new(&KeyBuilder::object(1, 1), 1);
-    writer.add(k1.as_bytes(), &Some(Bytes::from("alive"))).unwrap();
+    writer
+        .add(k1.as_bytes(), &Some(Bytes::from("alive")))
+        .unwrap();
 
     let k2_tomb = InternalKey::new(&KeyBuilder::object(1, 2), 2);
     writer.add(k2_tomb.as_bytes(), &None).unwrap();
     let k2_put = InternalKey::new(&KeyBuilder::object(1, 2), 1);
-    writer.add(k2_put.as_bytes(), &Some(Bytes::from("dead"))).unwrap();
+    writer
+        .add(k2_put.as_bytes(), &Some(Bytes::from("dead")))
+        .unwrap();
 
     let k3 = InternalKey::new(&KeyBuilder::object(1, 3), 1);
-    writer.add(k3.as_bytes(), &Some(Bytes::from("third"))).unwrap();
+    writer
+        .add(k3.as_bytes(), &Some(Bytes::from("third")))
+        .unwrap();
 
     writer.finish().unwrap();
     let reader = SstReader::open(&sst_path).unwrap();
@@ -111,7 +117,11 @@ fn multi_get_versioned_tombstone_returned_as_some_none() {
     let results = reader.multi_get_versioned(&refs, u64::MAX).unwrap();
 
     assert_eq!(results[0], ok_value("alive"));
-    assert_eq!(results[1], Some(None), "tombstone must surface as Some(None)");
+    assert_eq!(
+        results[1],
+        Some(None),
+        "tombstone must surface as Some(None)"
+    );
     assert_eq!(results[2], ok_value("third"));
 }
 
@@ -267,7 +277,9 @@ fn multi_scan_prefix_versioned_tombstone_preserved_as_some_none() {
 
     // src 1 has two edges: (1,7,10) live; (1,7,20) tombstoned at v2, put at v1.
     let k_a = InternalKey::new(&KeyBuilder::edge(1, 7, 10), 1);
-    writer.add(k_a.as_bytes(), &Some(Bytes::from("live"))).unwrap();
+    writer
+        .add(k_a.as_bytes(), &Some(Bytes::from("live")))
+        .unwrap();
 
     let k_b_tomb = InternalKey::new(&KeyBuilder::edge(1, 7, 20), 2);
     writer.add(k_b_tomb.as_bytes(), &None).unwrap();
@@ -361,7 +373,10 @@ fn multi_get_versioned_matches_get_versioned_at_scale() {
     let dir = tempfile::tempdir().unwrap();
     let reader = build_dense_object_sst(&dir.path().join("diff.sst"), 1024);
 
-    let ids: Vec<u64> = (0u64..1024).step_by(7).chain([5, 11, 17, 999, 1023, 1500]).collect();
+    let ids: Vec<u64> = (0u64..1024)
+        .step_by(7)
+        .chain([5, 11, 17, 999, 1023, 1500])
+        .collect();
     let mut sorted = ids.clone();
     sorted.sort_unstable();
     sorted.dedup();

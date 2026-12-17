@@ -63,14 +63,21 @@ fn both_layouts_build_and_parse_the_same_index() {
     let longer = b"invoices\x00\x00";
     let escaped = b"a\x00\x01b\x00\x00";
     for layout in FulltextLayout::ALL {
-        for (type_id, field_id, generation, object_id) in
-            [(7, 3, 2, 99), (300, 70_000, 0xF8, 1 << 40), (0, 0, 0, 0), (u64::MAX, u64::MAX, u32::MAX, u64::MAX)]
-        {
+        for (type_id, field_id, generation, object_id) in [
+            (7, 3, 2, 99),
+            (300, 70_000, 0xF8, 1 << 40),
+            (0, 0, 0, 0),
+            (u64::MAX, u64::MAX, u32::MAX, u64::MAX),
+        ] {
             let keys = FulltextKeys::new(layout, type_id, field_id, generation);
             assert_eq!(keys.layout(), layout);
             let posting = keys.posting(term, object_id);
             assert!(posting.starts_with(keys.postings_prefix()));
-            assert_eq!(keys.posting_object_id(&posting), Some(object_id), "{layout:?}");
+            assert_eq!(
+                keys.posting_object_id(&posting),
+                Some(object_id),
+                "{layout:?}"
+            );
             assert_eq!(keys.posting_term(&posting), Some(&term[..]));
             assert_eq!(layout.generation(&posting), Some(generation));
 
@@ -100,8 +107,12 @@ fn both_layouts_build_and_parse_the_same_index() {
 
             let [all_postings, all_docs] = layout.all_generations_prefixes(type_id, field_id);
             assert!(posting.starts_with(&all_postings) && doc.starts_with(&all_docs));
-            let [gen_postings, gen_docs] = layout.generation_prefixes(type_id, field_id, generation);
-            assert_eq!((&gen_postings, &gen_docs), (keys.postings_prefix(), keys.docs_prefix()));
+            let [gen_postings, gen_docs] =
+                layout.generation_prefixes(type_id, field_id, generation);
+            assert_eq!(
+                (&gen_postings, &gen_docs),
+                (keys.postings_prefix(), keys.docs_prefix())
+            );
 
             // Arena builders produce byte-identical keys.
             let mut buf = b"junk".to_vec();
@@ -121,9 +132,11 @@ fn both_layouts_build_and_parse_the_same_index() {
             assert!(!other.doc(1).starts_with(keys.docs_prefix()));
             assert_eq!(keys.posting_object_id(&other.posting(term, 1)), None);
         }
-        assert!(!FulltextKeys::new(layout, 7, 4, 0)
-            .posting(term, 1)
-            .starts_with(&layout.all_generations_prefixes(7, 3)[0]));
+        assert!(
+            !FulltextKeys::new(layout, 7, 4, 0)
+                .posting(term, 1)
+                .starts_with(&layout.all_generations_prefixes(7, 3)[0])
+        );
         assert_eq!(layout.generation(b"short"), None);
     }
 }
@@ -132,7 +145,10 @@ fn both_layouts_build_and_parse_the_same_index() {
 fn the_layouts_never_share_a_key_or_a_prefix() {
     let fixed = FulltextKeys::new(FulltextLayout::Fixed, 7, 3, 2);
     let compact = FulltextKeys::new(FulltextLayout::Compact, 7, 3, 2);
-    let (fp, cp) = (fixed.posting(b"t\x00\x00", 9), compact.posting(b"t\x00\x00", 9));
+    let (fp, cp) = (
+        fixed.posting(b"t\x00\x00", 9),
+        compact.posting(b"t\x00\x00", 9),
+    );
     let (fd, cd) = (fixed.doc(9), compact.doc(9));
     for (key, family) in [(&fp, b'f'), (&fd, b'l'), (&cp, b'w'), (&cd, b'd')] {
         assert_eq!(&key[..2], &[family, b':']);
@@ -152,7 +168,12 @@ fn the_layouts_never_share_a_key_or_a_prefix() {
 fn compact_keys_sort_like_fixed_keys_and_are_about_half_the_size() {
     // Postings of one generation sort by term, then object id, in both
     // layouts; the compact generation prefix sorts after every lower one.
-    let terms: [&[u8]; 4] = [b"a\x00\x00", b"a\x00\x01\x00\x00", b"ab\x00\x00", b"b\x00\x00"];
+    let terms: [&[u8]; 4] = [
+        b"a\x00\x00",
+        b"a\x00\x01\x00\x00",
+        b"ab\x00\x00",
+        b"b\x00\x00",
+    ];
     let ids = [0u64, 1, 0xF7, 0xF8, 300, 1 << 20, u64::MAX];
     for layout in FulltextLayout::ALL {
         let keys = FulltextKeys::new(layout, 7, 3, 2);
@@ -191,7 +212,12 @@ fn compact_keys_sort_like_fixed_keys_and_are_about_half_the_size() {
 /// before GH #98 wrote, so a store it built is read and swept as it is.
 #[test]
 fn the_fixed_layout_is_the_pre_98_format() {
-    let (t, f, g, obj) = (0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64, 0x2122_2324u32, 0x3132_3334_3536_3738u64);
+    let (t, f, g, obj) = (
+        0x0102_0304_0506_0708u64,
+        0x1112_1314_1516_1718u64,
+        0x2122_2324u32,
+        0x3132_3334_3536_3738u64,
+    );
     let head = |tag: u8| {
         let mut v = vec![tag, b':'];
         v.extend_from_slice(&t.to_be_bytes());
@@ -218,7 +244,10 @@ fn the_fixed_layout_is_the_pre_98_format() {
     assert_eq!(&keys.postings_prefix()[..], &with_gen(b'f')[..]);
     assert_eq!(&keys.docs_prefix()[..], &with_gen(b'l')[..]);
     let [all_postings, all_docs] = FulltextLayout::Fixed.all_generations_prefixes(t, f);
-    assert_eq!((&all_postings[..], &all_docs[..]), (&head(b'f')[..], &head(b'l')[..]));
+    assert_eq!(
+        (&all_postings[..], &all_docs[..]),
+        (&head(b'f')[..], &head(b'l')[..])
+    );
     assert_eq!(FulltextLayout::Fixed.generation(&posting), Some(g));
     assert_eq!(keys.posting_object_id(&posting), Some(obj));
     assert_eq!(keys.doc_object_id(&doc), Some(obj));

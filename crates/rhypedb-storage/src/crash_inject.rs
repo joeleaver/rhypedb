@@ -137,7 +137,7 @@ pub enum Site {
 pub const SITE_COUNT: usize = 20;
 
 #[cfg(feature = "crash-fuzz")]
-pub use imp::{arm, catch_crash, disarm, hit, Caught, Mode};
+pub use imp::{Caught, Mode, arm, catch_crash, disarm, hit};
 
 /// No-op when the feature is off: monomorphizes to nothing. Keeps every
 /// injection call site (`crash_inject::hit(Site::X)`) compiling and free in the
@@ -148,7 +148,7 @@ pub fn hit(_site: Site) {}
 
 #[cfg(feature = "crash-fuzz")]
 mod imp {
-    use super::{Site, SITE_COUNT};
+    use super::{SITE_COUNT, Site};
     use std::cell::RefCell;
     use std::sync::Once;
 
@@ -245,7 +245,7 @@ mod imp {
     /// the injector, or [`Caught::Completed`] if it finished. Any non-injected
     /// panic (a real bug) is re-raised unchanged.
     pub fn catch_crash<F: FnOnce()>(workload: F) -> Caught {
-        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
         // AssertUnwindSafe: on a caught crash the harness DISCARDS the storage
         // handle and cold-reopens from disk, so the logical unwind-safety of any
         // in-memory state captured by `workload` is irrelevant.
@@ -278,7 +278,7 @@ mod imp {
 
 #[cfg(all(test, not(feature = "crash-fuzz")))]
 mod inert_tests {
-    use super::{hit, Site};
+    use super::{Site, hit};
 
     #[test]
     fn hit_is_a_noop_when_feature_off() {

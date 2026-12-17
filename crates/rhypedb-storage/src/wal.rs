@@ -273,6 +273,10 @@ impl Wal {
         // crash here loses the whole transaction.
         crash_inject::hit(Site::WalBeforeWrite);
         if let Err(e) = faults::write_all(&mut self.file, &self.path, Step::Append, &buf) {
+            // The tree always calls `cut_back` next, which marks the WAL bad
+            // too; this keeps any other caller, and one that skips the cut
+            // (it may not own the directory any more), from appending behind
+            // the failed bytes.
             self.bad = true;
             return Err(e.into());
         }
@@ -473,7 +477,10 @@ mod tests {
             let mut wal = Wal::open(&wal_path).unwrap();
             for i in 0..10u64 {
                 wal.append_txn(
-                    &[(Bytes::from(format!("key{i}")), Some(Bytes::from(format!("val{i}"))))],
+                    &[(
+                        Bytes::from(format!("key{i}")),
+                        Some(Bytes::from(format!("val{i}"))),
+                    )],
                     i + 1,
                 )
                 .unwrap();
@@ -537,10 +544,48 @@ mod tests {
             assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), good);
             wal.append_txn(&put("next"), 4).unwrap();
             wal.sync().unwrap();
-            let keys: Vec<_> =
-                Wal::replay(&wal_path).unwrap().into_iter().map(|r| r.key).collect();
+            let keys: Vec<_> = Wal::replay(&wal_path)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
             assert_eq!(keys, ["good", "next"]);
         }
+    }
+
+    /// A failed append leaves the WAL refusing appends and fsyncs until it is
+    /// cut, whoever calls it.
+    #[test]
+    fn a_failed_append_is_refused_until_cut() {
+        use super::faults::{Fault, inject};
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test.wal");
+        let put = |k: &'static str| [(Bytes::from(k), Some(Bytes::from_static(b"v")))];
+        let mut wal = Wal::open(&wal_path).unwrap();
+        wal.append_txn(&put("good"), 1).unwrap();
+        let good = wal.end();
+        let faults = inject(&wal_path, |step| {
+            (step == Step::Append).then_some(Fault {
+                kind: std::io::ErrorKind::StorageFull,
+                written: 7,
+            })
+        });
+        wal.append_txn(&put("failed"), 2).unwrap_err();
+        drop(faults);
+        let torn = std::fs::metadata(&wal_path).unwrap().len();
+        assert_eq!(torn, good + 7);
+        assert!(wal.is_bad());
+        wal.append_txn(&put("behind"), 3).unwrap_err();
+        wal.sync().unwrap_err();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), torn);
+        assert_eq!(wal.cut_back(good), FailedBytes::Gone);
+        wal.append_txn(&put("next"), 4).unwrap();
+        let keys: Vec<_> = Wal::replay(&wal_path)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(keys, ["good", "next"]);
     }
 
     // Commit framing: a crash that tears off (or never wrote) the footer of the
@@ -553,8 +598,11 @@ mod tests {
         let wal_path = dir.path().join("test.wal");
         {
             let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(&[(Bytes::from_static(b"k1"), Some(Bytes::from_static(b"v1")))], 1)
-                .unwrap();
+            wal.append_txn(
+                &[(Bytes::from_static(b"k1"), Some(Bytes::from_static(b"v1")))],
+                1,
+            )
+            .unwrap();
             wal.append_txn(
                 &[
                     (Bytes::from_static(b"k2"), Some(Bytes::from_static(b"v2"))),
@@ -644,8 +692,14 @@ mod tests {
 
         {
             let mut wal = Wal::open(&wal_path).unwrap();
-            wal.append_txn(&[(Bytes::from_static(b"good"), Some(Bytes::from_static(b"record")))], 1)
-                .unwrap();
+            wal.append_txn(
+                &[(
+                    Bytes::from_static(b"good"),
+                    Some(Bytes::from_static(b"record")),
+                )],
+                1,
+            )
+            .unwrap();
             wal.sync().unwrap();
         }
 

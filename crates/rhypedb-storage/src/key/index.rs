@@ -57,11 +57,7 @@ impl KeyBuilder {
 
     /// Prefix for scanning every entry of one type's indexed field matching a
     /// specific value (equality lookup): `i:<type_id>:<field_id>:<encoded_value>:`.
-    pub fn field_index_value_prefix(
-        type_id: u64,
-        field_id: u64,
-        encoded_value: &[u8; 8],
-    ) -> Bytes {
+    pub fn field_index_value_prefix(type_id: u64, field_id: u64, encoded_value: &[u8; 8]) -> Bytes {
         let mut buf = BytesMut::with_capacity(1 + 1 + 8 + 1 + 8 + 1 + 8 + 1);
         buf.put_u8(KeyPrefix::FieldIndex as u8);
         buf.put_u8(SEPARATOR);

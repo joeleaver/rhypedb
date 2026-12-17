@@ -10,8 +10,7 @@ use crate::key::{InternalKey, KeyBuilder};
 use crate::memtable::MemValue;
 
 use super::format::{
-    SST_MAGIC, SST_VERSION_COMPRESSED, SST_VERSION_UNCOMPRESSED, SST_VERSION_V5,
-    SST_VERSION_V6_LZ4,
+    SST_MAGIC, SST_VERSION_COMPRESSED, SST_VERSION_UNCOMPRESSED, SST_VERSION_V5, SST_VERSION_V6_LZ4,
 };
 use super::legacy::strip_meta_to_legacy;
 use super::{SstCompression, SstFileMeta, SstReader, SstWriter};
@@ -25,11 +24,7 @@ mod zone;
 
 /// Build an SST where each type_id (1..type_count) has `per_type` objects.
 /// Returns the path. Keys are written in sorted order.
-fn build_multi_type_sst(
-    path: &Path,
-    type_count: u64,
-    per_type: u64,
-) -> usize {
+fn build_multi_type_sst(path: &Path, type_count: u64, per_type: u64) -> usize {
     let mut writer = SstWriter::new(path).unwrap();
     for type_id in 1..=type_count {
         for obj_id in 0..per_type {
