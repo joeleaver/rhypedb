@@ -10,6 +10,7 @@ pub mod lsm;
 pub mod mem;
 pub mod error;
 pub mod mvcc;
+mod range;
 pub mod zone;
 pub mod time;
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A committed transaction's written keys, for conflict detection: the SORTED,
 /// de-duplicated 64-bit fingerprints of the keys (8 bytes per key, binary
@@ -25,6 +25,10 @@ use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 
 use crate::{Error, Result};
+
+pub(crate) mod range;
+
+use range::StatementWrites;
 
 /// Refcounted active-snapshot registry: snapshot version → number of live
 /// transactions holding it. Shared (`Arc`) between the manager and every
@@ -508,13 +512,16 @@ impl Transaction {
     pub fn end_statement(&mut self) {
         match &mut self.statements {
             None => {
-                let visible = self.writes.iter().cloned().collect();
+                let visible = Arc::new(self.writes.iter().cloned().collect());
                 self.statements = Some(Statements { visible, dirty: Vec::new() });
             }
+            Some(st) if st.dirty.is_empty() => {}
             Some(st) => {
+                // Copied here only if an open range scan still reads it.
+                let visible = Arc::make_mut(&mut st.visible);
                 for i in st.dirty.drain(..) {
                     let (key, value) = &self.writes[i];
-                    st.visible.insert(key.clone(), value.clone());
+                    visible.insert(key.clone(), value.clone());
                 }
             }
         }
@@ -558,8 +565,9 @@ impl Transaction {
 struct Statements {
     /// Key → its last write by a finished statement (`None` = tombstone),
     /// sorted for prefix scans. Shares the buffered `Bytes`, so it costs one
-    /// tree node per key, not a copy of the data.
-    visible: BTreeMap<Bytes, Option<Bytes>>,
+    /// tree node per key, not a copy of the data. Behind an `Arc` so a range
+    /// scan can keep reading it as it was when the scan started.
+    visible: Arc<StatementWrites>,
     /// Indices into `writes` written since the last `end_statement`.
     dirty: Vec<usize>,
 }

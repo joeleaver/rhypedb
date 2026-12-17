@@ -36,3 +36,24 @@ pub(crate) fn drop_object_id_section(path: &Path) {
     bytes[ptr + 8..ptr + 12].copy_from_slice(&(META_BLOCK_MIN_SIZE as u32).to_be_bytes());
     std::fs::write(path, bytes).unwrap();
 }
+
+/// Rewrite an UNCOMPRESSED v7 file in place as a v5, v4, v3 or v1 file. Their
+/// data and index blocks are the same; what differs is the footer (v3 has no
+/// zone map, v1 no bloom filter either) and which of the blocks before it are
+/// used. (v2 is left out: its bloom filter hashes differently.)
+pub(crate) fn rewrite_uncompressed_as(path: &Path, version: u32) {
+    strip_meta_to_legacy(path);
+    let mut bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes[4..8], SST_VERSION_V5.to_be_bytes(), "only for uncompressed files");
+    // v4 footer: [zonemap u64 u32][bloom u64 u32][index u64 u32][magic].
+    let dropped = match version {
+        4 | 5 => 0,
+        3 => 12,
+        1 => 24,
+        v => panic!("unsupported legacy version {v}"),
+    };
+    let footer_start = bytes.len() - FOOTER_V4_SIZE;
+    bytes.drain(footer_start..footer_start + dropped);
+    bytes[4..8].copy_from_slice(&version.to_be_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
