@@ -155,17 +155,20 @@ impl Database {
                 // (about half of all object bytes in a text-heavy store) on
                 // every open. Only the schema's types are kept, as the scan
                 // did.
-                let live = storage.live_object_ids()?;
+                //
+                // The counter starts past the census's high-water, not past
+                // the highest LIVE id: the high-water also counts deleted ids
+                // (their tombstones, which compaction keeps for each type's
+                // highest id) and every type id's objects, the schema's or
+                // not (an import's reservation is type 0's). An id
+                // is a stable reference: one handed out before must never be
+                // handed out again, even after its object was deleted and the
+                // store reopened (GH #115).
+                let census = storage.object_id_census()?;
                 let known: std::collections::HashSet<u64> = type_ids.values().copied().collect();
-                let mut max_object_id = 0u64;
-                let mut born = HashMap::new();
-                for (type_id, ids) in live {
-                    if known.contains(&type_id) {
-                        max_object_id = max_object_id.max(ids.max().unwrap_or(0));
-                        born.insert(type_id, ids);
-                    }
-                }
-                (max_object_id, VersionCounters::from_born(born))
+                let born: HashMap<u64, _> =
+                    census.live.into_iter().filter(|(type_id, _)| known.contains(type_id)).collect();
+                (census.high_water.unwrap_or(0), VersionCounters::from_born(born))
             };
 
         // Precompute the reverse-relation index used by cascade delete.

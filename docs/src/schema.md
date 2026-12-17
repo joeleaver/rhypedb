@@ -32,7 +32,7 @@ Every object has an `id` — a database-assigned **unsigned 64-bit integer** tha
 
 - **Assigned on `create`.** ids come from a counter and increase monotonically. You can't set or override an object's id when creating it.
 - **Globally unique, not per-type.** The counter is shared across all types, so a `User` and a `Post` created in sequence get different ids (e.g. `1` and `2`) — ids are unique across the whole database, not `1..N` within each type.
-- **Never reused.** Deleting an object does not recycle its id; the counter only moves forward (it is re-seeded past the highest existing id when the database reopens).
+- **Never reused.** Deleting an object does not recycle its id, even if it was the newest object and the database is then reopened: the counter only moves forward. At open it is re-seeded past the highest id the database has ever stored, deleted objects included (a deleted object's tombstone remembers its id, and compaction keeps the tombstone of each type's highest id). A logical export carries the counter to the database it is imported into. So an id you stored elsewhere either names its object or names nothing, never a newer, unrelated object.
 
 You reference objects by id in queries. A relation field in a create takes the target's id as a plain integer:
 

@@ -108,6 +108,7 @@ pub fn run_import(
         // checks vector totals only in Raw mode, so it runs BEFORE the reembed
         // pass adds regenerated vectors.
         verify_counts(&report, &validated, opts)?;
+        reserve_source_ids(&db, &validated)?;
         // Reembed mode: regenerate every @vectorize field's vectors from source
         // text (the dump omitted them). Done before the swap so an unavailable
         // model fails the whole import with the target dir untouched.
@@ -164,10 +165,23 @@ pub fn run_online_import(
     // write vectors through the live index (when a vectorizer is present).
     let mut report = import_pass(src, db, &opts, true, vectorizer)?;
     verify_counts(&report, &validated, &opts)?;
+    reserve_source_ids(db, &validated)?;
     if vectors == VectorImportMode::Reembed {
         report.reembed_enqueued = enqueue_reembed(src, db, vectorizer)?;
     }
     Ok(report)
+}
+
+/// Carry the source's object-id high-water over: an id the source handed out
+/// to an object it then deleted is in no object line, yet something outside
+/// the dump may still hold it, so it must not name a new object here either.
+fn reserve_source_ids(db: &Database, validated: &validate::Validated) -> Result<(), String> {
+    match validated.next_object_id {
+        Some(next) => db
+            .reserve_object_ids(next)
+            .map_err(|e| format!("reserve source object ids: {e}")),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +300,58 @@ mod tests {
         nf.insert("name".into(), Value::String("New".into()));
         nf.insert("age".into(), Value::U32(1));
         assert!(db2.create("User", nf).unwrap().id > p2, "ids continue past the restored max");
+    }
+
+    /// The source's deleted newest object is in no object line, yet its id
+    /// must not name a new object in the imported store, even after reopening
+    /// it (GH #115). A header without the field imports as before.
+    #[test]
+    fn import_carries_the_id_high_water_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdl = r#"type T { n: u32 }"#;
+        let db = Database::open(parse_schema(sdl).unwrap(), dir.path()).unwrap();
+        let mut f = FieldMap::new();
+        f.insert("n".into(), Value::U32(1));
+        let kept = db.create("T", f.clone()).unwrap().id;
+        let deleted = db.create("T", f.clone()).unwrap().id;
+        db.delete("T", deleted).unwrap();
+        let full = export_to_string(&db);
+        let file = dir.path().join("dump.ndjson");
+        std::fs::write(&file, &full).unwrap();
+        let opts = ImportOptions { force: false, vectors: VectorImportMode::Raw };
+
+        let target = tempfile::tempdir().unwrap();
+        run_import(&file, target.path(), &opts).unwrap();
+        let db2 = Database::open(parse_schema(sdl).unwrap(), target.path()).unwrap();
+        assert!(db2.get("T", kept).is_ok());
+        let next = db2.create("T", f.clone()).unwrap().id;
+        assert!(next > deleted, "imported store reused the source's deleted id {deleted}");
+        drop(db2);
+
+        // Online import into a live store reserves the same way.
+        let live_dir = tempfile::tempdir().unwrap();
+        let live = Database::open(parse_schema(sdl).unwrap(), live_dir.path()).unwrap();
+        run_online_import(&file, &live, VectorImportMode::Raw, None).unwrap();
+        assert!(live.create("T", f.clone()).unwrap().id > deleted);
+
+        // An export from before the header carried `next_object_id`.
+        let old: String = full
+            .lines()
+            .map(|l| {
+                if l.contains("\"kind\":\"header\"") {
+                    let mut h: serde_json::Value = serde_json::from_str(l).unwrap();
+                    h.as_object_mut().unwrap().remove("next_object_id").unwrap();
+                    format!("{h}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&file, &old).unwrap();
+        let old_target = tempfile::tempdir().unwrap();
+        run_import(&file, old_target.path(), &opts).unwrap();
+        let db3 = Database::open(parse_schema(sdl).unwrap(), old_target.path()).unwrap();
+        assert!(db3.create("T", f).unwrap().id > kept);
     }
 
     #[test]

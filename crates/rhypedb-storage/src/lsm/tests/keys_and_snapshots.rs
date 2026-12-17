@@ -378,7 +378,9 @@ fn bounded_scan_over_prefix_related_keys_trips_the_debug_guard() {
 /// random histories of object puts/deletes (and non-object keys around
 /// them) with flushes, compactions and reopens — including reopens after
 /// rewriting some SSTs into the two older formats (no meta block; meta
-/// block without the id section), which must be walked instead.
+/// block without the id section), which must be walked instead. The census's
+/// high-water is checked against every object id ever written, deleted ones
+/// included.
 #[test]
 fn live_object_ids_matches_a_full_object_scan() {
     use crate::key::KeyBuilder;
@@ -420,6 +422,10 @@ fn live_object_ids_matches_a_full_object_scan() {
         };
         let mut tree = LsmTree::open(config()).unwrap();
         let mut model: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        // The highest object id ever written, put or delete: what the
+        // census's high-water must report however compaction, reopens and
+        // older SST formats have reshaped the files (GH #115).
+        let mut high_water: Option<u64> = None;
         let mut reopens = 0;
         let mut step = 0u32;
         for _ in 0..400 {
@@ -432,6 +438,7 @@ fn live_object_ids_matches_a_full_object_scan() {
                     for _ in 0..1 + next(4) {
                         let (t, id) = (1 + next(3), next(40));
                         let key = KeyBuilder::object(t, id);
+                        high_water = high_water.max(Some(id));
                         if next(3) == 0 {
                             tree.delete(&mut txn, &key).unwrap();
                             model.entry(t).or_default().remove(&id);
@@ -501,6 +508,11 @@ fn live_object_ids_matches_a_full_object_scan() {
             if structural || step.is_multiple_of(20) {
                 assert_eq!(scan_live(&tree), model, "seed {seed}: scan vs model");
                 assert_eq!(summarized(&tree), model, "seed {seed}: summaries vs model");
+                assert_eq!(
+                    tree.object_id_census().unwrap().high_water,
+                    high_water,
+                    "seed {seed}: high-water vs every id written"
+                );
             }
         }
         assert!(reopens > 0, "seed {seed} never reopened");

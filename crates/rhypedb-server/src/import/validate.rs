@@ -13,6 +13,10 @@ pub(super) struct Validated {
     pub(super) sdl: String,
     /// Total [objects, edges, vectors] across all types, from the trailer.
     totals: [u64; 3],
+    /// The source's id high-water, from the header: every object id it
+    /// handed out is below it. `None` for an export made before the header
+    /// carried it.
+    pub(super) next_object_id: Option<u64>,
 }
 
 pub(super) fn verify_counts(
@@ -62,6 +66,10 @@ pub(super) fn validate_file(path: &Path) -> Result<Validated, String> {
     if header.get("format").and_then(Json::as_str) != Some(FORMAT_TAG) {
         return Err(format!("unknown/incompatible format (expected {FORMAT_TAG})"));
     }
+    let next_object_id = match header.get("next_object_id") {
+        None => None,
+        Some(v) => Some(v.as_u64().ok_or("header next_object_id is not an unsigned integer")?),
+    };
 
     let mut sdl: Option<String> = None;
     let mut tally: BTreeMap<String, [u64; 3]> = BTreeMap::new();
@@ -132,5 +140,9 @@ pub(super) fn validate_file(path: &Path) -> Result<Validated, String> {
         return Err(format!("type {t} has data lines but is absent from the trailer counts"));
     }
 
-    Ok(Validated { sdl, totals })
+    Ok(Validated {
+        sdl,
+        totals,
+        next_object_id,
+    })
 }

@@ -118,7 +118,8 @@ It:
 
 - validates the file (header, trailer, counts) and parses the embedded schema **before** touching anything,
 - builds the entire import in a fresh staging directory and **atomically swaps** it into place only on full success — a failed import never wipes or corrupts the target,
-- preserves object ids exactly (relationships and vectors reference ids by value, so no remapping is needed), and
+- preserves object ids exactly (relationships and vectors reference ids by value, so no remapping is needed),
+- carries the source's id counter over (the header's `next_object_id`), so an id the source gave an object it later deleted is not handed out again by the imported database either; an export from before the header carried it imports as before, with the counter starting past the highest imported id, and
 - writes `schema.rhype` and tells you how to start the server.
 
 ```text

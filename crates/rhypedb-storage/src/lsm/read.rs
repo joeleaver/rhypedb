@@ -44,6 +44,21 @@ impl LsmCore {
     pub fn live_object_ids(
         &self,
     ) -> Result<std::collections::BTreeMap<u64, roaring::RoaringTreemap>> {
+        Ok(self.object_id_census()?.live)
+    }
+
+    /// [`live_object_ids`](Self::live_object_ids), plus the object-id
+    /// high-water: the highest object id any source mentions, put or
+    /// tombstone, of any type, read from the same view in the same pass.
+    ///
+    /// A deleted object's id stays in the high-water while its tombstone is
+    /// stored. WAL replay restores a memtable's tombstones, and compaction,
+    /// the only path that drops entries, keeps the tombstone of each type's
+    /// highest object id (see `compaction::HighWaterKeeper`). So the
+    /// high-water is never below any object id this store committed, and an
+    /// id allocator seeded past it never hands out an id used before, even
+    /// one whose object was deleted.
+    pub fn object_id_census(&self) -> Result<crate::idsum::ObjectIdCensus> {
         let version = self.read_snapshot();
         let mut merge = crate::idsum::LiveIdMerge::default();
         let view = self.read_view();
@@ -54,7 +69,7 @@ impl LsmCore {
         for sst in view.ssts.iter().rev() {
             merge.apply(&sst.object_id_summary()?);
         }
-        Ok(merge.finish())
+        Ok(merge.finish_census())
     }
 
     /// Take a snapshot for a read-only operation. Returns the latest committed
