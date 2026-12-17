@@ -17,6 +17,7 @@ pub(crate) mod legacy;
 mod tests;
 
 pub use format::{SstCompression, SstFileMeta};
+pub(crate) use reader::SstRangeCursor;
 pub use reader::{SstEntryCursor, SstIterator, SstReader};
 pub(crate) use writer::tmp_path_for;
 pub use writer::{SstMeta, SstWriter};

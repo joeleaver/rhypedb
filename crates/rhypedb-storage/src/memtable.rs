@@ -3,6 +3,8 @@ use crossbeam_skiplist::SkipMap;
 
 use crate::key::InternalKey;
 
+mod range;
+
 /// Value stored in the memtable. `None` represents a tombstone (deletion).
 pub type MemValue = Option<Bytes>;
 

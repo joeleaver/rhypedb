@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A committed transaction's written keys, for conflict detection: the SORTED,
 /// de-duplicated 64-bit fingerprints of the keys (8 bytes per key, binary
@@ -26,6 +26,10 @@ use parking_lot::Mutex;
 
 use crate::snapshot::{ReadHolds, ReadSnapshot, SharedHolds};
 use crate::{Error, Result};
+
+pub(crate) mod range;
+
+use range::StatementWrites;
 
 /// Whether two sorted fingerprint slices share an element. Binary-searches the
 /// smaller in the larger: O(small · log large).
@@ -86,8 +90,10 @@ pub struct TransactionManager {
     /// still holds, wrongly raising `min_active_snapshot()` and letting
     /// compaction GC a version — or the conflict-log trim drop an entry — that
     /// the surviving reader still needs. The count is incremented at `begin` and
-    /// decremented exactly once per transaction — at commit/abort, or on DROP
-    /// of a transaction that was never finished; the key is removed at zero.
+    /// decremented exactly once per transaction: at commit/abort, or on DROP of
+    /// a transaction that was never finished, or once the last clone of its
+    /// [`ReadSnapshot`] goes if that is later (an open range scan has one). The
+    /// key is removed at zero.
     ///
     /// The drop-release is load-bearing: engine paths routinely `drop(txn)` a
     /// read txn (open/rebuild, migrations, `?` error returns). Before it existed
@@ -405,7 +411,8 @@ impl TransactionManager {
 ///
 /// Dropping an unfinished transaction is an abort: its writes are discarded and
 /// its snapshot released, so no code path (early `?` return, `drop(txn)`, panic
-/// unwind) can pin [`TransactionManager::gc_horizon`].
+/// unwind) can leak a hold on [`TransactionManager::gc_horizon`]. The snapshot
+/// stays held while a clone of it, or a range scan started here, is alive.
 pub struct Transaction {
     /// The version of `snapshot`, which outlives it.
     version: u64,
@@ -453,6 +460,12 @@ impl Transaction {
         self.snapshot
             .as_ref()
             .expect("read at the snapshot of a transaction that has committed or aborted")
+    }
+
+    /// [`snapshot`](Self::snapshot), or `None` if the transaction has been
+    /// committed or aborted.
+    pub(crate) fn live_snapshot(&self) -> Option<&Arc<ReadSnapshot>> {
+        self.snapshot.as_ref()
     }
 
     /// The version this transaction's snapshot was taken at. Unlike
@@ -562,13 +575,16 @@ impl Transaction {
     pub fn end_statement(&mut self) {
         match &mut self.statements {
             None => {
-                let visible = self.writes.iter().cloned().collect();
+                let visible = Arc::new(self.writes.iter().cloned().collect());
                 self.statements = Some(Statements { visible, dirty: Vec::new() });
             }
+            Some(st) if st.dirty.is_empty() => {}
             Some(st) => {
+                // Copied here only if an open range scan still reads it.
+                let visible = Arc::make_mut(&mut st.visible);
                 for i in st.dirty.drain(..) {
                     let (key, value) = &self.writes[i];
-                    st.visible.insert(key.clone(), value.clone());
+                    visible.insert(key.clone(), value.clone());
                 }
             }
         }
@@ -612,8 +628,9 @@ impl Transaction {
 struct Statements {
     /// Key → its last write by a finished statement (`None` = tombstone),
     /// sorted for prefix scans. Shares the buffered `Bytes`, so it costs one
-    /// tree node per key, not a copy of the data.
-    visible: BTreeMap<Bytes, Option<Bytes>>,
+    /// tree node per key, not a copy of the data. Behind an `Arc` so a range
+    /// scan can keep reading it as it was when the scan started.
+    visible: Arc<StatementWrites>,
     /// Indices into `writes` written since the last `end_statement`.
     dirty: Vec<usize>,
 }

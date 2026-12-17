@@ -16,9 +16,11 @@ use super::format::{
 };
 
 mod lookup;
+mod range;
 mod scan;
 mod walk;
 
+pub(crate) use range::SstRangeCursor;
 pub use walk::{SstEntryCursor, SstIterator};
 
 /// A reader's sparse index, read in place from the mapped file. Entry `i` is
