@@ -372,6 +372,43 @@ fn open_replaces_the_recovered_wal_at_every_failure_and_crash() {
     }
 }
 
+/// The copy of the WAL at open goes a piece at a time: every acknowledged
+/// commit of a WAL many pieces long comes back, a torn batch at its end does
+/// not, and the new file holds exactly what replay used.
+#[test]
+fn open_copies_a_long_wal_whole_up_to_a_torn_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = wal_path(dir.path());
+    let value = "v".repeat(1000);
+    let acked: Vec<_> = (0..300).map(|i| (format!("k{i:04}"), value.clone())).collect();
+    {
+        let tree = LsmTree::open(config(dir.path())).unwrap();
+        for (key, value) in &acked {
+            put_kv(&tree, key.as_bytes(), value.as_bytes());
+        }
+    }
+    let replayed = std::fs::metadata(&path).unwrap().len();
+    assert!(replayed > 4 * 64 * 1024, "{replayed}");
+    // A batch cut off half way, as a crash in the middle of a write leaves it.
+    let other = dir.path().join("other.wal");
+    let mut wal = Wal::open(&other).unwrap();
+    let header = wal.end() as usize;
+    wal.append_txn(&[(Bytes::from_static(b"ktorn"), Some(Bytes::from(value.clone())))], 9999)
+        .unwrap();
+    drop(wal);
+    let batch = std::fs::read(&other).unwrap()[header..].to_vec();
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, &batch[..batch.len() / 2]).unwrap();
+    drop(file);
+
+    let tree = LsmTree::open(config(dir.path())).unwrap();
+    let expected: Vec<_> = acked.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(scan(&tree), rows(&expected));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), replayed);
+    drop(tree);
+    assert_eq!(reopened(dir.path()), rows(&expected));
+}
+
 /// A new WAL whose header was torn (by a crash, or a disk that was full when
 /// the store was created) holds nothing, and must not be appended to as it is.
 #[test]
