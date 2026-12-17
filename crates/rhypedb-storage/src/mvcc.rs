@@ -90,8 +90,10 @@ pub struct TransactionManager {
     /// still holds, wrongly raising `min_active_snapshot()` and letting
     /// compaction GC a version — or the conflict-log trim drop an entry — that
     /// the surviving reader still needs. The count is incremented at `begin` and
-    /// decremented exactly once per transaction — at commit/abort, or on DROP
-    /// of a transaction that was never finished; the key is removed at zero.
+    /// decremented exactly once per transaction: at commit/abort, or on DROP of
+    /// a transaction that was never finished, or once the last clone of its
+    /// [`ReadSnapshot`] goes if that is later (an open range scan has one). The
+    /// key is removed at zero.
     ///
     /// The drop-release is load-bearing: engine paths routinely `drop(txn)` a
     /// read txn (open/rebuild, migrations, `?` error returns). Before it existed
@@ -409,7 +411,8 @@ impl TransactionManager {
 ///
 /// Dropping an unfinished transaction is an abort: its writes are discarded and
 /// its snapshot released, so no code path (early `?` return, `drop(txn)`, panic
-/// unwind) can pin [`TransactionManager::gc_horizon`].
+/// unwind) can leak a hold on [`TransactionManager::gc_horizon`]. The snapshot
+/// stays held while a clone of it, or a range scan started here, is alive.
 pub struct Transaction {
     /// The version of `snapshot`, which outlives it.
     version: u64,

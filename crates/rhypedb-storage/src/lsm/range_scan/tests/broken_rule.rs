@@ -53,12 +53,10 @@ fn a_pair_in_the_range_panics_wherever_the_keys_live() {
 /// The walk ends too early, or in reverse starts in the wrong place.
 #[test]
 fn a_pair_that_spoils_an_end_of_the_range_panics() {
-    let stored: [&[&'static [u8]]; 4] = [
+    let stored: [&[&'static [u8]]; 3] = [
         &[b"a", b"a1", b"a2", b"b"],
         &[b"\xFFa\0", b"\xFF\xFF", b"\xFF\xFF\xFF"],
         &[b"a", b"a\xFF", b"a\xFF1"],
-        // The last byte puts it between version 1 of `a` and the position `a‖FF…`.
-        &[b"a", b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFE"],
     ];
     for (rows, lower, upper, opts) in [
         // `a` is met first and is below the range.
@@ -74,8 +72,6 @@ fn a_pair_that_spoils_an_end_of_the_range_panics() {
         (stored[1], Included(b"a\xFF\0"), Included(b"\xFF\xFF\xFF"), REVERSE),
         // Two keys below the range lie between its start and `a\xFF1`.
         (stored[2], Included(b"a\xFF1"), Unbounded, REVERSE),
-        // The walk starts at `a`, behind the bound and a key above the range.
-        (stored[3], Unbounded, Included(b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01"), REVERSE),
     ] {
         let tree = in_memory();
         write(&tree, rows.iter().map(|key| (key, Some("v"))));
@@ -83,6 +79,21 @@ fn a_pair_that_spoils_an_end_of_the_range_panics() {
             guarded(|| keys(&tree, lower, upper, opts)).expect_err("wrong rows");
             tree.flush().unwrap();
         }
+    }
+}
+
+/// A walk in reverse that starts behind the upper bound, at a key that is a
+/// prefix of it, meets a key above the range. (Its last byte puts that key
+/// between version 1 of `a` and the position `a‖FF…`.)
+#[test]
+fn a_key_above_the_range_met_in_reverse_panics() {
+    let tree = in_memory();
+    write(&tree, [&b"a"[..], b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFE"].map(|key| (key, Some("v"))));
+    let upper = Included(&b"a\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01"[..]);
+    for _ in 0..2 {
+        let message = guarded(|| keys(&tree, Unbounded, upper, REVERSE)).expect_err("wrong rows");
+        assert!(message.contains("is above the range"), "{message}");
+        tree.flush().unwrap();
     }
 }
 

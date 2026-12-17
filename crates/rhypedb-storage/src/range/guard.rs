@@ -4,7 +4,9 @@
 //! What they promise: a scan read to its end that would return other rows than
 //! a sorted map of the same keys panics instead. They never panic over a
 //! prefix-free keyspace, whatever the bounds. A pair of keys that breaks the
-//! rule without changing the scan's rows may go unnoticed.
+//! rule without changing the scan's rows may go unnoticed. Both are about the
+//! keys as read back: a damaged file can turn one key into another that breaks
+//! the rule, which nothing here can tell from a key stored that way.
 //!
 //! # Why four checks are enough
 //!

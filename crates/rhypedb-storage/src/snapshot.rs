@@ -47,7 +47,9 @@
 //! It pins version GC and nothing else. Read holds are kept apart from the
 //! transactions' snapshots, which also decide how much of the conflict log a
 //! commit keeps, so however long a read lasts it never makes a writer wait,
-//! conflict or fail, nor the conflict log grow.
+//! conflict or fail, nor the conflict log grow. The snapshot of a transaction is
+//! the exception: whoever keeps a clone of it (an open range scan does) keeps
+//! the conflict log's entries since then, up to the log's size limit.
 //!
 //! [`TransactionManager::gc_horizon`]: crate::mvcc::TransactionManager::gc_horizon
 //! [`TransactionManager::begin`]: crate::mvcc::TransactionManager::begin

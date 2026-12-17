@@ -466,3 +466,26 @@ fn a_read_hold_neither_keeps_the_conflict_log_nor_fails_writers() {
     ));
     tm.commit(&mut c, noop_apply).unwrap();
 }
+
+/// A clone of a transaction's snapshot outlives it, and keeps the conflict log
+/// until it is dropped. It makes nothing conflict.
+#[test]
+fn a_kept_transaction_snapshot_keeps_the_conflict_log() {
+    let tm = TransactionManager::new();
+    let commit = || {
+        let mut txn = tm.begin();
+        txn.record_put(Bytes::from("k"), Bytes::from("v"));
+        tm.commit(&mut txn, noop_apply).unwrap();
+    };
+    let logged = || tm.commit_mu.lock().committed_log.len();
+    let txn = tm.begin();
+    let held = Arc::clone(txn.snapshot());
+    drop(txn);
+    for _ in 0..100 {
+        commit();
+    }
+    assert_eq!(logged(), 100);
+    drop(held);
+    commit();
+    assert!(logged() <= 2, "the log kept {} commits", logged());
+}

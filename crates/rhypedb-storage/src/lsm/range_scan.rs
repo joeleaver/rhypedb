@@ -123,7 +123,8 @@ impl LsmCore {
     /// and the scan ends there; it never ends early without one. SST files have
     /// no checksums, though: damage that leaves a block well formed and in order,
     /// such as a changed byte in a value, goes unnoticed, as it does in every
-    /// other read.
+    /// other read. (If it makes a key a prefix of another, a debug build panics
+    /// as for a pair stored that way.)
     pub fn scan_range(
         &self,
         txn: &Transaction,
