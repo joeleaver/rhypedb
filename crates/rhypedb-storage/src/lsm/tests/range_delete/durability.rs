@@ -181,6 +181,54 @@ fn a_failed_flush_keeps_the_range_delete_and_its_retry_writes_it() {
     }
 }
 
+/// If the store can't be marked, the range delete's commit fails and leaves
+/// nothing: no mark, no file, no WAL record. The next one marks the store.
+#[test]
+fn a_range_delete_fails_whole_if_the_store_cannot_be_marked() {
+    for while_publishing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = open(dir.path());
+        put_kv(&tree, b"a", b"1");
+        put_kv(&tree, b"k", b"1");
+        tree.flush().unwrap();
+        let wal = std::fs::read(dir.path().join("wal.log")).unwrap();
+        // A directory in the place of the file the manifest is written to.
+        let blocked = dir.path().join("sst").join("MANIFEST.tmp");
+        if while_publishing {
+            std::fs::create_dir(&blocked).unwrap();
+        } else {
+            tree.set_fail_hook(Some(Arc::new(|at| match at {
+                FailPoint::WriteRangeMark => Err(std::io::Error::other("disk full").into()),
+                _ => Ok(()),
+            })));
+        }
+        let mut txn = tree.begin_txn();
+        tree.delete_range(&mut txn, b"k", b"l").unwrap();
+        assert!(matches!(tree.commit(&mut txn), Err(Error::Io(_))));
+        assert!(!tree.range_deletes_marked());
+        assert_eq!(std::fs::read(dir.path().join("wal.log")).unwrap(), wal);
+        let before = pairs(&[("a", "1"), ("k", "1")]);
+        assert_eq!(rows(&tree, b""), before);
+
+        // Reopened there, it is a store that never deleted a range.
+        let copy = crash_copy(dir.path());
+        let reopened = open(copy.path());
+        assert_eq!(rows(&reopened, b""), before);
+        drop(reopened);
+        assert!(!refuses_older_releases(copy.path()));
+
+        if while_publishing {
+            std::fs::remove_dir(&blocked).unwrap();
+        }
+        tree.set_fail_hook(None);
+        del_range(&tree, b"k", b"l");
+        assert!(refuses_older_releases(crash_copy(dir.path()).path()));
+        at_every_stage(dir.path(), tree, |tree, stage| {
+            assert_eq!(rows(tree, b""), pairs(&[("a", "1")]), "{stage}");
+        });
+    }
+}
+
 /// A range delete still in a frozen memtable hides rows of older sources, and
 /// not newer ones.
 #[test]

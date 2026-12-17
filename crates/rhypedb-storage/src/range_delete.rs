@@ -101,6 +101,15 @@
 //!   deleted. What a jump passes over is not live at this snapshot, so
 //!   `high_water` need not name it, and `!more` still proves that nothing live
 //!   follows.
+//! - **`scan_range`** merges its sources by key, newest version first, and asks
+//!   the cover about the entry that decides a key. Each source that had the key
+//!   then learns what hid it, and from its second key in a row under the same
+//!   tombstone it seeks to that tombstone's far end (`to` forward, `from` in
+//!   reverse), again only if the tombstone is above the source's highest entry
+//!   version. The transaction's finished range deletes are asked first. They
+//!   hide every stored entry, so any source may seek past them, and none of the
+//!   statement writes, which came later. The scan shares that set, as it was
+//!   when the scan began.
 //! - **`live_object_ids`** merges per-source id summaries, which carry no
 //!   versions. A source that some range tombstone in the view could affect (it
 //!   reaches both the object keyspace and the source's own keys) is summarised
@@ -119,6 +128,10 @@
 //! they never jump; they skip whole sources only, which is decided on user keys.
 //! (A stored prefix of `to` can come after the jump although it is below `to`,
 //! so the cursor checks both of its bounds at every key.)
+//!
+//! In reverse the jump goes to `from`, and a stored prefix of `from`, which is
+//! live, can sort after it. `scan_range` finds its upper bound with such a key in
+//! mind already, so a jump is the same seek with `from` as the bound.
 //!
 //! # Conflicts: first committer wins
 //!
@@ -259,7 +272,7 @@ mod tests;
 use bytes::Bytes;
 
 pub use cover::ReadAt;
-pub(crate) use cover::{CoverCursor, CoveredRun, ReadCover};
+pub(crate) use cover::{CoverCursor, CoveredRun, OwnedCoverCursor, ReadCover};
 pub(crate) use log::TombstoneLog;
 pub(crate) use merge::MergedRanges;
 pub(crate) use set::TombstoneSet;

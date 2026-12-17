@@ -47,6 +47,27 @@ impl ReadCover {
         })
     }
 
+    /// The newest visible tombstone holding `key`, and the nearest bounds around
+    /// the key (`None`: unbounded), between which the answer is the same.
+    fn look_up(&self, key: &[u8]) -> (Around<&Bytes>, Option<&RangeTombstone>) {
+        let (mut lo, mut hi): Around<&Bytes> = (None, None);
+        let mut newest: Option<&RangeTombstone> = None;
+        for set in &self.sets {
+            let stab = set.stab(key, self.snapshot);
+            lo = lo.max(stab.lo); // `None` is below every bound.
+            hi = match (hi, stab.hi) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(t) = stab.newest
+                && newest.is_none_or(|n| n.version < t.version)
+            {
+                newest = Some(t);
+            }
+        }
+        ((lo, hi), newest)
+    }
+
     /// Every bound of every set, sorted, each once.
     pub(super) fn bounds(&self) -> Vec<&Bytes> {
         let mut bounds: Vec<&Bytes> = self.sets.iter().flat_map(|s| s.bounds()).collect();
@@ -56,6 +77,14 @@ impl ReadCover {
     }
 }
 
+/// The bounds around a key: `[lo, hi)`, `None` being unbounded.
+type Around<B> = (Option<B>, Option<B>);
+
+fn is_within(key: &[u8], (lo, hi): &Around<impl AsRef<[u8]>>) -> bool {
+    lo.as_ref().is_none_or(|lo| lo.as_ref() <= key)
+        && hi.as_ref().is_none_or(|hi| key < hi.as_ref())
+}
+
 /// Asks a [`ReadCover`] about one key after another, remembering the answer up
 /// to the nearest bounds around the last key: a scan inside one interval pays
 /// two comparisons a row. Keys may come in any order.
@@ -63,7 +92,7 @@ impl ReadCover {
 pub(crate) struct CoverCursor<'a> {
     cover: Option<&'a ReadCover>,
     /// The bounds `newest` holds between (`None` inside: unbounded).
-    around: Option<(Option<&'a Bytes>, Option<&'a Bytes>)>,
+    around: Option<Around<&'a Bytes>>,
     newest: Option<&'a RangeTombstone>,
 }
 
@@ -76,28 +105,10 @@ impl<'a> CoverCursor<'a> {
     /// The newest tombstone holding `key`.
     pub(crate) fn newest(&mut self, key: &[u8]) -> Option<&'a RangeTombstone> {
         let cover = self.cover?;
-        if let Some((lo, hi)) = self.around
-            && lo.is_none_or(|lo| lo.as_ref() <= key)
-            && hi.is_none_or(|hi| key < hi.as_ref())
-        {
-            return self.newest;
+        if !self.around.as_ref().is_some_and(|around| is_within(key, around)) {
+            let (around, newest) = cover.look_up(key);
+            (self.around, self.newest) = (Some(around), newest);
         }
-        let (mut lo, mut hi): (Option<&Bytes>, Option<&Bytes>) = (None, None);
-        self.newest = None;
-        for set in &cover.sets {
-            let stab = set.stab(key, cover.snapshot);
-            lo = lo.max(stab.lo); // `None` is below every bound.
-            hi = match (hi, stab.hi) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(t) = stab.newest
-                && self.newest.is_none_or(|n| n.version < t.version)
-            {
-                self.newest = Some(t);
-            }
-        }
-        self.around = Some((lo, hi));
         self.newest
     }
 
@@ -130,6 +141,30 @@ impl<'a> CoverCursor<'a> {
             }
         }
         false
+    }
+}
+
+/// A [`CoverCursor`] that owns its cover, for a scan that outlives its call.
+#[derive(Debug)]
+pub(crate) struct OwnedCoverCursor {
+    cover: ReadCover,
+    around: Option<Around<Bytes>>,
+    newest: Option<RangeTombstone>,
+}
+
+impl OwnedCoverCursor {
+    pub(crate) fn new(cover: ReadCover) -> Self {
+        Self { cover, around: None, newest: None }
+    }
+
+    /// The newest tombstone holding `key`.
+    pub(crate) fn newest(&mut self, key: &[u8]) -> Option<&RangeTombstone> {
+        if !self.around.as_ref().is_some_and(|around| is_within(key, around)) {
+            let ((lo, hi), newest) = self.cover.look_up(key);
+            self.around = Some((lo.cloned(), hi.cloned()));
+            self.newest = newest.cloned();
+        }
+        self.newest.as_ref()
     }
 }
 

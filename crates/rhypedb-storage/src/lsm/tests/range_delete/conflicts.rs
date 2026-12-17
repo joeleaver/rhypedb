@@ -44,7 +44,7 @@ fn a_range_delete_fails_if_a_key_in_it_was_written_meanwhile() {
         |t, txn| t.put_unchecked(txn, b"k5", Bytes::from("new")).unwrap(),
         &k_to_l
     ));
-    // The end is not in it, and neither is a key written and range-deleted.
+    // The end is not in it, and neither is the last key before its start.
     assert!(!second_conflicts(|t, txn| put(t, txn, b"l", b"new"), &k_to_l));
     assert!(!second_conflicts(|t, txn| put(t, txn, b"j\xFF", b"new"), &k_to_l));
 }

@@ -9,6 +9,8 @@ use crate::range_delete::{
     CoverCursor, CoveredRun, RangeTombstone, ReadAt, TOMBSTONE_OVERHEAD, TombstoneLog, TombstoneSet,
 };
 
+mod range;
+
 /// Value stored in the memtable. `None` represents a tombstone (deletion).
 pub type MemValue = Option<Bytes>;
 

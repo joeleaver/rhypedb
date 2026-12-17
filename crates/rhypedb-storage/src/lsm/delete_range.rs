@@ -12,6 +12,7 @@ use crate::mvcc::Transaction;
 use crate::sst::{SstRanges, SstReader, SstWriter};
 use crate::{Error, Result};
 
+use super::pause::FailPoint;
 use super::{LsmCore, discard_sst_tmp};
 
 impl LsmCore {
@@ -60,6 +61,7 @@ impl LsmCore {
         self.verify_owner()?;
         let sst_path = self.next_sst_path();
         let discard_tmp = |_: &Error| discard_sst_tmp(&sst_path);
+        self.fail_point(FailPoint::WriteRangeMark)?;
         SstWriter::new_with_key_bound(&sst_path, None, self.config.block_compression, 0)?
             .with_ranges(Some(SstRanges::default()))
             .finish()

@@ -10,10 +10,11 @@
 //! deletes ranges of growing size.
 
 use std::hint::black_box;
+use std::ops::Bound;
 use std::time::Instant;
 
 use bytes::Bytes;
-use rhypedb_storage::lsm::{LsmConfig, LsmTree};
+use rhypedb_storage::lsm::{LsmConfig, LsmTree, RangeScanOptions};
 
 const GROUPS: u64 = 2_000;
 const ROWS: u64 = 100;
@@ -64,6 +65,17 @@ fn fill() -> (tempfile::TempDir, std::sync::Arc<LsmTree>) {
     (dir, tree)
 }
 
+/// The first 100 rows `scan_range` yields from `from` on.
+fn range_scan(tree: &LsmTree, from: &[u8]) {
+    let txn = tree.begin_txn();
+    let scan = tree
+        .scan_range(&txn, Bound::Included(from), Bound::Unbounded, RangeScanOptions::default())
+        .unwrap();
+    for row in scan.take(100) {
+        black_box(row.unwrap());
+    }
+}
+
 fn measure(tree: &LsmTree, label: &str) {
     let at = tree.read_snapshot();
     let get = time(50_000, |i| {
@@ -83,22 +95,24 @@ fn measure(tree: &LsmTree, label: &str) {
     let chunk = time(2_000, |i| {
         black_box(tree.scan_chunk_raw(&at, b"r:", &key(group(i), 0), 100).unwrap());
     });
+    let ordered = time(2_000, |i| range_scan(tree, &key(group(i), 0)));
     let full = time(1, |_| {
         black_box(tree.scan_prefix_at(&at, b"r:").unwrap());
     });
     println!(
-        "{label:>16} {get:>9.0} {absent:>9.0} {:>11.1} {:>11.1} {:>11.1} {:>10.1}",
+        "{label:>16} {get:>9.0} {absent:>9.0} {:>11.1} {:>11.1} {:>11.1} {:>11.1} {:>10.1}",
         many / 1e3,
         group_scan / 1e3,
         chunk / 1e3,
+        ordered / 1e3,
         full / 1e6
     );
 }
 
 fn main() {
     println!(
-        "{:>16} {:>9} {:>9} {:>11} {:>11} {:>11} {:>10}",
-        "tombstones", "get ns", "absent ns", "100 gets us", "scan 100 us", "chunk us", "all ms"
+        "{:>16} {:>9} {:>9} {:>11} {:>11} {:>11} {:>11} {:>10}",
+        "tombstones", "get ns", "absent ns", "100 gets us", "scan 100 us", "chunk us", "range us", "all ms"
     );
     let (_dir, tree) = fill();
     measure(&tree, "never");
@@ -120,7 +134,10 @@ fn main() {
         measure(&tree, &format!("{count}, flushed"));
     }
 
-    println!("\n{:>16} {:>14} {:>16}", "rows deleted", "delete+commit", "chunk scan over");
+    println!(
+        "\n{:>16} {:>14} {:>16} {:>16}",
+        "rows deleted", "delete+commit", "chunk scan over", "range scan over"
+    );
     let (_dir, tree) = fill();
     for groups in [1, 10, 100, 1_000] {
         let start = Instant::now();
@@ -132,6 +149,13 @@ fn main() {
         let scan = time(200, |_| {
             black_box(tree.scan_chunk_raw(&at, b"r:", &key(groups, 0), 100).unwrap());
         });
-        println!("{:>16} {:>14} {:>16}", groups * ROWS, format!("{commit:.0?}"), format!("{:.0}us", scan / 1e3));
+        let ordered = time(200, |_| range_scan(&tree, &key(groups, 0)));
+        println!(
+            "{:>16} {:>14} {:>14.0}us {:>14.0}us",
+            groups * ROWS,
+            format!("{commit:.0?}"),
+            scan / 1e3,
+            ordered / 1e3
+        );
     }
 }

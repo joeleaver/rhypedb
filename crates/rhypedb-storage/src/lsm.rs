@@ -17,6 +17,7 @@ mod levels;
 mod manifest;
 mod merge;
 mod pause;
+mod range_scan;
 mod read;
 mod write;
 
@@ -26,6 +27,7 @@ use manifest::ManifestState;
 use pause::{FailPoint, PausePoint};
 
 pub use bounded_scan::ChunkScan;
+pub use range_scan::{RangeScan, RangeScanOptions, ScanDirection};
 
 const DEFAULT_MEMTABLE_FLUSH_SIZE: usize = 4 * 1024 * 1024; // 4MB
 const DEFAULT_COMPACT_TRIGGER_SSTS: usize = 4;

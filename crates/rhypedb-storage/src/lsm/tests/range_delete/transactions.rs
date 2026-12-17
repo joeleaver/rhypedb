@@ -1,7 +1,10 @@
 //! What a transaction's own writes, range deletes and reads do to one another.
 //! jkbase's mail store relies on the three ordering rules tested first.
 
+use std::ops::Bound;
+
 use super::*;
+use crate::lsm::{RangeScanOptions, ScanDirection};
 
 const BEFORE: &[(&str, &str)] = &[("a", "old"), ("k1", "old"), ("k2", "old"), ("k3", "old"), ("z", "old")];
 
@@ -88,19 +91,32 @@ fn rule_3_own_reads_follow_finished_statements() {
     let tree = seeded(dir.path());
     let mut txn = tree.begin_txn();
     let reads = Arc::clone(&tree);
-    let own = |txn: &Transaction| text(reads.scan_prefix(txn, b"").unwrap());
+    // The same by every kind of scan.
+    let own = |txn: &Transaction| {
+        let rows = reads.scan_prefix(txn, b"").unwrap();
+        for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+            let opts = RangeScanOptions { direction, keys_only: false };
+            let scan = reads.scan_range(txn, Bound::Unbounded, Bound::Unbounded, opts).unwrap();
+            let mut ranged: Vec<_> = scan.map(|row| row.unwrap()).collect();
+            if direction == ScanDirection::Reverse {
+                ranged.reverse();
+            }
+            assert_eq!(ranged, rows, "{direction:?}");
+        }
+        text(rows)
+    };
     let get = |txn: &Transaction, k: &[u8]| reads.get(txn, k).unwrap();
 
-    put(&tree, &mut txn, b"k15", b"new");
+    put(&tree, &mut txn, b"k0", b"new");
     txn.end_statement();
     tree.delete_range(&mut txn, b"k", b"k3").unwrap();
     // Not before the statement ends.
-    assert!(get(&txn, b"k1").is_some() && get(&txn, b"k15").is_some());
+    assert!(get(&txn, b"k1").is_some() && get(&txn, b"k0").is_some());
     assert_eq!(own(&txn).len(), 6);
 
     txn.end_statement();
     assert_eq!(own(&txn), pairs(&[("a", "old"), ("k3", "old"), ("z", "old")]));
-    for hidden in [b"k1".as_slice(), b"k15", b"k2"] {
+    for hidden in [b"k1".as_slice(), b"k0", b"k2"] {
         assert_eq!(get(&txn, hidden), None);
     }
     assert_eq!(get(&txn, b"k3"), Some(Bytes::from("old")));

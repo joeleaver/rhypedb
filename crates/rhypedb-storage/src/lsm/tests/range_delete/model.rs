@@ -8,6 +8,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::*;
+use crate::lsm::{RangeScanOptions, ScanDirection};
 use crate::zone::{CompareOp, FieldPredicate};
 
 const FIELD: u32 = 7;
@@ -280,6 +281,48 @@ fn check_reads(
     }
 }
 
+/// `scan_range` over the two prefix-free spaces, both ways, between random
+/// bounds: what `txn` sees must be `view`.
+fn check_range_scans(
+    tree: &LsmTree,
+    txn: &Transaction,
+    view: &BTreeMap<Key, Bytes>,
+    rng: &mut StdRng,
+    ctx: &str,
+) {
+    use std::ops::Bound::{Excluded, Included};
+    for _ in 0..4 {
+        let mut bound = |whole: &[u8]| loop {
+            let b = if rng.random_bool(0.3) { whole.to_vec() } else { random_bound(rng) };
+            if !b.starts_with(b"v") {
+                return if rng.random_bool(0.5) { Included(b) } else { Excluded(b) };
+            }
+        };
+        let (lower, upper) = (bound(b"o:"), bound(b"q"));
+        let (lower, upper) = (lower.as_ref().map(Vec::as_slice), upper.as_ref().map(Vec::as_slice));
+        let want = view.iter().filter(|(k, _)| {
+            (match lower {
+                Included(b) => k.as_slice() >= b,
+                Excluded(b) => k.as_slice() > b,
+                _ => true,
+            }) && match upper {
+                Included(b) => k.as_slice() <= b,
+                Excluded(b) => k.as_slice() < b,
+                _ => true,
+            }
+        });
+        let mut want: Vec<_> =
+            want.map(|(k, v)| (Bytes::copy_from_slice(k), v.clone())).collect();
+        for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+            let opts = RangeScanOptions { direction, keys_only: false };
+            let scan = tree.scan_range(txn, lower, upper, opts).unwrap();
+            let got: Vec<_> = scan.map(|row| row.unwrap()).collect();
+            assert_eq!(got, want, "scan_range {direction:?} {lower:?}..{upper:?} {ctx}");
+            want.reverse();
+        }
+    }
+}
+
 fn check_object_ids(tree: &LsmTree, model: &Model, ctx: &str) {
     let mut want: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for key in model.live_at(tree.read_snapshot().version()).keys() {
@@ -296,7 +339,7 @@ fn check_object_ids(tree: &LsmTree, model: &Model, ctx: &str) {
     assert_eq!(got, want, "live_object_ids {ctx}");
 }
 
-fn check_own_reads(tree: &LsmTree, model: &Model, open: &OpenTxn, ctx: &str) {
+fn check_own_reads(tree: &LsmTree, model: &Model, open: &OpenTxn, rng: &mut StdRng, ctx: &str) {
     let view = open.view(model.live_at(open.txn.snapshot_version()));
     let written = open.ops.iter().filter_map(|op| match op {
         Op::Write { key, .. } => Some(key),
@@ -310,6 +353,7 @@ fn check_own_reads(tree: &LsmTree, model: &Model, open: &OpenTxn, ctx: &str) {
         let got = tree.scan_prefix(&open.txn, prefix).unwrap();
         assert_eq!(got, under(&view, prefix), "own scan {prefix:?} {ctx}");
     }
+    check_range_scans(tree, &open.txn, &view, rng, ctx);
 }
 
 struct Outcomes {
@@ -396,7 +440,7 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
                     }
                 }
                 if rng.random_bool(0.2) {
-                    check_own_reads(&tree, &model, t, &ctx);
+                    check_own_reads(&tree, &model, t, &mut rng, &ctx);
                 }
             }
             75..88 if !open.is_empty() => {
@@ -445,6 +489,9 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
                     check_reads(&tree, &model, at, &mut rng, &ctx);
                 }
                 check_object_ids(&tree, &model, &ctx);
+                let txn = tree.begin_txn();
+                let live = model.live_at(txn.snapshot_version());
+                check_range_scans(&tree, &txn, &live, &mut rng, &ctx);
                 match rng.random_range(0..4) {
                     0 if held.len() < 2 => held.push(now),
                     1 if !held.is_empty() => drop(held.remove(0)),
@@ -454,7 +501,7 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
         }
     }
     for t in &open {
-        check_own_reads(&tree, &model, t, "at the end");
+        check_own_reads(&tree, &model, t, &mut rng, "at the end");
         check_reads(&tree, &model, t.txn.snapshot(), &mut rng, "at the end");
     }
     outcomes

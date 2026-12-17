@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -16,8 +17,9 @@ pub(super) struct TxnRanges {
     all: RangeUnion,
     /// The ones since the last `end_statement`, which its reads don't see yet.
     unfinished: RangeUnion,
-    /// The ones its reads see.
-    finished: RangeUnion,
+    /// The ones its reads see. Shared with the range scans that started while
+    /// it was so.
+    finished: Arc<RangeUnion>,
     /// The keys of the buffered writes, in order, to find those in a range.
     keys: BTreeSet<Bytes>,
 }
@@ -30,8 +32,11 @@ impl TxnRanges {
     /// Finish the current statement's ranges and return them.
     pub(super) fn finish_statement(&mut self) -> RangeUnion {
         let ranges = std::mem::take(&mut self.unfinished);
-        for (from, to) in ranges.iter() {
-            self.finished.insert(from.clone(), to.clone());
+        if !ranges.is_empty() {
+            let finished = Arc::make_mut(&mut self.finished);
+            for (from, to) in ranges.iter() {
+                finished.insert(from.clone(), to.clone());
+            }
         }
         ranges
     }
@@ -78,7 +83,7 @@ impl Transaction {
 
     /// The ranges its finished statements deleted, which its own reads must hide
     /// in the snapshot (see [`end_statement`](Self::end_statement)).
-    pub(crate) fn finished_ranges(&self) -> Option<&RangeUnion> {
+    pub(crate) fn finished_ranges(&self) -> Option<&Arc<RangeUnion>> {
         self.ranges.as_ref().map(|r| &r.finished).filter(|f| !f.is_empty())
     }
 }
