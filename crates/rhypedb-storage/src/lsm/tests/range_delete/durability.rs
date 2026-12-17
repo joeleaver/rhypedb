@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::lsm::pause::FailPoint;
+use crate::sst::{SstReader, SstWriter};
 use crate::wal::{RecordType, Wal, WalRecord};
 
 /// A copy of the directory of a tree still open: what a crash at this moment
@@ -340,6 +341,28 @@ fn compacting_one_file_drops_the_rows_its_own_tombstone_hides() {
     tree.compact().unwrap();
     assert_eq!(tree.sst_count(), 1);
     assert_eq!((sst_entries(&tree), sst_tombstones(&tree)), (0, 0));
+}
+
+/// A merge with range deletes meets a damaged key too short to hold a version.
+#[test]
+fn a_merge_does_not_panic_on_a_key_too_short_for_a_version() {
+    let tree = LsmTree::open_in_memory(manual_config(Path::new(""))).unwrap();
+    put_kv(&tree, b"a", b"1");
+    del_range(&tree, b"k", b"l");
+    tree.flush().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.sst");
+    let mut writer = SstWriter::new(&path).unwrap();
+    writer.add(b"k", &Some(Bytes::from("v"))).unwrap();
+    writer.finish().unwrap();
+    let damaged = Arc::new(SstReader::open(&path).unwrap());
+    tree.publish_levels(|levels| levels.with_sst(Arc::clone(&damaged)));
+
+    match tree.compact() {
+        Ok(_) | Err(Error::SstCorrupted(_)) => {}
+        Err(e) => panic!("{e}"),
+    }
+    assert_eq!(rows(&tree, b"a"), pairs(&[("a", "1")]));
 }
 
 #[test]

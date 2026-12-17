@@ -40,7 +40,8 @@ pub(crate) struct VisibleCursor<C> {
     direction: ScanDirection,
     started: bool,
     /// The last entry returned, as its key and version. Forward, the key's older
-    /// versions are still to be skipped.
+    /// versions are still to be skipped. In reverse only the debug checks want
+    /// it, and release builds leave it empty.
     returned: Option<(Bytes, u64)>,
     /// The range tombstone that hid it, if one did.
     hidden_by: Option<RangeTombstone>,
@@ -72,14 +73,16 @@ impl<C: InternalCursor + Clone> VisibleCursor<C> {
     /// The next user key's deciding entry, or `None` at the end of the range
     /// (do not call again after that, or after an error).
     pub(crate) fn next(&mut self) -> Result<Option<VisibleEntry>> {
-        if self.range.is_empty() {
+        if !self.started && self.range.is_empty() {
             return Ok(None);
         }
         let next = match self.direction {
             ScanDirection::Forward => self.next_forward(),
             ScanDirection::Reverse => self.next_reverse(),
         }?;
-        self.returned = next.as_ref().map(|entry| (entry.key.clone(), entry.version));
+        if self.direction == ScanDirection::Forward || cfg!(debug_assertions) {
+            self.returned = next.as_ref().map(|entry| (entry.key.clone(), entry.version));
+        }
         Ok(next)
     }
 
@@ -106,12 +109,11 @@ impl<C: InternalCursor + Clone> VisibleCursor<C> {
     /// The range only ever gets smaller, so a scan ends even over keys that
     /// break the prefix-free rule.
     fn skip(&mut self, t: &RangeTombstone) {
-        let Some((at, version)) = &self.returned else {
-            return;
-        };
         match self.direction {
             ScanDirection::Forward => {
-                if cfg!(debug_assertions) {
+                if cfg!(debug_assertions)
+                    && let Some((at, version)) = &self.returned
+                {
                     let here = InternalKey::new(at, *version).into_bytes();
                     let before = KeyRange {
                         lower: self.range.lower.clone(),
@@ -129,7 +131,8 @@ impl<C: InternalCursor + Clone> VisibleCursor<C> {
                     return;
                 };
                 if cfg!(debug_assertions) {
-                    guard::assert_prefix_free_step(Some(at), &next.key);
+                    let at = self.returned.as_ref().map(|(key, _)| key.as_ref());
+                    guard::assert_prefix_free_step(at, &next.key);
                 }
                 if next.key < t.from {
                     return;

@@ -80,7 +80,8 @@ impl LsmCore {
     /// - the SSTs it still reads from: a file that a compaction has replaced
     ///   keeps its disk space until the scan lets go of it;
     /// - the commit conflict log since its snapshot, as an open transaction
-    ///   does, up to that log's size limits.
+    ///   does, up to that log's size limits, and the keys of those commits if
+    ///   the process has used [`delete_range`](Self::delete_range).
     ///
     /// And if `txn` finishes another statement while the scan is open, its
     /// finished writes are copied once, so ending a statement per row scanned
@@ -296,14 +297,23 @@ pub struct RangeScan {
 }
 
 impl RangeScan {
+    /// Whether any range delete could hide a row of this scan. Without one, as
+    /// in most stores, a row costs no more than this test.
+    fn has_range_deletes(&self) -> bool {
+        self.cover.is_some() || self.deleted.is_some()
+    }
+
     /// The newest entry of the next user key, across all sources.
     fn next_key(&mut self) -> Result<Option<VisibleEntry>> {
-        let hidden_by = self.hidden_by.take();
+        let deletes = self.has_range_deletes();
+        let hidden_by = if deletes { self.hidden_by.take() } else { None };
         while let Some(i) = self.to_advance.pop() {
             let Some(source) = &mut self.sources[i] else {
                 continue;
             };
-            source.pass(hidden_by.as_ref());
+            if deletes {
+                source.pass(hidden_by.as_ref());
+            }
             match source.next(&self.range, self.opts.direction)? {
                 Some(entry) => self.heads.push(Head {
                     entry,
@@ -336,9 +346,11 @@ impl RangeScan {
     /// is settled.
     fn resolve(&mut self, entry: VisibleEntry) -> Option<(Bytes, Bytes)> {
         let VisibleEntry { key, version, value } = entry;
-        self.hidden_by = self.hiding(&key, version);
-        if self.hidden_by.is_some() {
-            return None;
+        if self.has_range_deletes() {
+            self.hidden_by = self.hiding(&key, version);
+            if self.hidden_by.is_some() {
+                return None;
+            }
         }
         let value = value?;
         Some(if self.opts.keys_only {
