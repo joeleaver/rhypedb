@@ -56,7 +56,10 @@ impl SstReader {
         Ok(BlockWalk {
             reader: self,
             index,
-            data: self.block(index)?,
+            data: self.block(index).map_err(|e| match e {
+                Error::SstCorrupted(what) => block_corrupt(self, index, &what),
+                other => other,
+            })?,
             pos: 0,
             last_key: 0..0,
             count: 0,
@@ -154,7 +157,7 @@ impl BlockWalk<'_> {
 
     #[cold]
     fn corrupt(&self, what: &str) -> Error {
-        Error::SstCorrupted(format!("block {}: {what}", self.index))
+        block_corrupt(self.reader, self.index, what)
     }
 
     pub(super) fn index(&self) -> usize {
@@ -209,6 +212,12 @@ impl BlockWalk<'_> {
     pub(super) fn value(&self, entry: &EntrySpan) -> MemValue {
         entry.value_end.map(|end| self.data.slice(entry.key_end..end))
     }
+}
+
+/// Damage to block `index` of `reader`'s file: the error names both.
+#[cold]
+fn block_corrupt(reader: &SstReader, index: usize, what: &str) -> Error {
+    Error::SstCorrupted(format!("{}, block {index}: {what}", reader.path().display()))
 }
 
 /// `a > b`, for neighboring keys: it runs for every entry read. Those share

@@ -368,8 +368,17 @@ pub(crate) async fn handle_status(
                 });
             }
             Err(e) => {
+                // Only the queue's length needs the storage: the models' state
+                // is still known.
                 result["vectors"] = serde_json::Value::Null;
-                result["vectorizer"] = serde_json::Value::Null;
+                result["vectorizer"] = serde_json::json!({
+                    "pending": null,
+                    "indexes": null,
+                    "model_loaded": vectorizer.model_loaded(),
+                    "model_error": vectorizer.model_error(),
+                    "reranker_loaded": vectorizer.reranker_loaded(),
+                    "reranker_error": vectorizer.reranker_error(),
+                });
                 storage_error.get_or_insert(e.to_string());
             }
         }

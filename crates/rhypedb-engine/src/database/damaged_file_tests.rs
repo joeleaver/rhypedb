@@ -1,9 +1,11 @@
 //! A row that can't be read is an error, not a missing row (issue #134).
 
+use bytes::Bytes;
 use rhypedb_schema::parser::parse_schema;
 use rhypedb_storage::key::KeyBuilder;
 
-use super::migration_driver::plan_if_present;
+use super::migration_driver::drive_async_migration;
+use super::migration_types::MigrationEventHub;
 use super::*;
 use crate::test_support::damage_row;
 
@@ -85,14 +87,35 @@ fn a_link_fails_if_a_target_it_copies_is_damaged() {
     assert!(db.get_links("Post", post, "reviewer").unwrap().is_empty());
 }
 
-/// The driver gives up quietly on a plan that is gone, and only then.
+/// The driver gives up quietly on a plan that is gone, and only then: one it
+/// can't read is still there, with a migration to finish.
 #[test]
-fn an_unreadable_migration_plan_is_not_a_missing_one() {
+fn the_driver_fails_on_a_plan_it_cannot_read() {
+    use rhypedb_storage::lsm::LsmConfig;
     let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path()).unwrap();
-    let txn = db.storage().begin_txn();
-    let missing = crate::catalog::load_migration_plan(db.storage(), &txn, 7);
-    assert!(plan_if_present(missing).unwrap().is_none());
-    let damaged = rhypedb_storage::Error::SstCorrupted("damaged".into());
-    assert!(is_damage(plan_if_present(Err(EngineError::Storage(damaged)))));
+    let plan = KeyBuilder::catalog_migration_plan(7);
+    {
+        let storage = LsmTree::open(LsmConfig::new(dir.path())).unwrap();
+        let mut txn = storage.begin_txn();
+        // Rows on both sides, so the plan's block is neither the first nor the last.
+        for n in 0..40u64 {
+            let mut key = plan.to_vec();
+            key[2] = if n < 20 { b'A' } else { b'Z' };
+            key.extend_from_slice(&n.to_be_bytes());
+            storage.put(&mut txn, &key, Bytes::from_static(b"filler")).unwrap();
+        }
+        storage.put(&mut txn, &plan, Bytes::from_static(b"a plan")).unwrap();
+        storage.commit(&mut txn).unwrap();
+        storage.flush().unwrap();
+    }
+    let drive = |plan_id| {
+        let storage = LsmTree::open(LsmConfig::new(dir.path())).unwrap();
+        let converter: crate::catalog::RegisteredConverter = Arc::new(|_, v: &Value| Ok(v.clone()));
+        let control = std::sync::atomic::AtomicU8::new(0);
+        let events = MigrationEventHub::new();
+        drive_async_migration(&std::sync::Weak::new(), &storage, &converter, &control, plan_id, 1, &events)
+    };
+    assert!(drive(8).is_ok(), "no plan 8: nothing to drive");
+    damage_row(dir.path(), &plan);
+    assert!(is_damage(drive(7)));
 }

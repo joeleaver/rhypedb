@@ -21,6 +21,9 @@ use crate::zone::{CompareOp, FieldPredicate};
 const VERSIONS: [u32; 7] = [1, 3, 4, SST_VERSION_V5, SST_VERSION_V6_LZ4, SST_VERSION_UNCOMPRESSED, SST_VERSION_COMPRESSED];
 const BLOCKS: usize = 5;
 const YEAR: u32 = 1;
+/// A second zone field, the year's century, so that a zone map whose field
+/// count is damaged reads some of its field ids as bounds.
+const CENTURY: u32 = 2;
 
 /// The entries of the test file: 48 objects of type 1 and 16 of type 2, each
 /// with a year. Every eighth object has an older version too, and every ninth
@@ -46,7 +49,7 @@ fn file(version: u32) -> Vec<u8> {
     let compression = if version_is_compressed(version) { SstCompression::Lz4 } else { SstCompression::None };
     let years: crate::zone::ZoneFieldExtractor = Arc::new(|_key: &[u8], value: &[u8]| {
         let year = u32::from_be_bytes(value.try_into().unwrap()) as u64;
-        vec![(YEAR, year.to_be_bytes())]
+        vec![(YEAR, year.to_be_bytes()), (CENTURY, (year / 100).to_be_bytes())]
     });
     let mut writer = SstWriter::new_with_options(&path, Some(years), compression).unwrap();
     for (key, value) in entries() {
@@ -83,6 +86,13 @@ struct Layout {
 
 impl Layout {
     fn of(bytes: &[u8]) -> Self {
+        let layout = Self::of_any(bytes);
+        assert_eq!(layout.blocks.len(), BLOCKS);
+        layout
+    }
+
+    /// [`of`](Self::of), for a file of any number of blocks.
+    fn of_any(bytes: &[u8]) -> Self {
         let footer = bytes.len()
             - match u32_at(bytes, 4) {
                 1 => FOOTER_V1_SIZE,
@@ -99,7 +109,6 @@ impl Layout {
             starts.push((u64_at(bytes, at), entry));
             at += 8;
         }
-        assert_eq!(starts.len(), BLOCKS);
         let ends = starts.iter().skip(1).map(|s| s.0).chain([start]);
         let blocks = starts.iter().zip(ends).map(|(&(from, entry), to)| (from..to, entry)).collect();
         Self { footer, index_ref, index: start..at, blocks }
@@ -528,13 +537,61 @@ fn a_damaged_zone_map_header_never_hides_a_row() {
         let bytes = file(version);
         let healthy = healthy(&bytes);
         let zones = Layout::of(&bytes).index.end;
-        // [num_blocks u32][num_fields u32][field id u32], one field.
-        for place in zones..zones + 12 {
+        // [num_blocks u32][num_fields u32][field id u32; 2]
+        for place in zones..zones + 16 {
             for bit in 0..8 {
                 let mut damaged = bytes.clone();
                 damaged[place] ^= 1 << bit;
                 check(damaged, &healthy, &format!("v{version}: zone map byte {place}, bit {bit}"));
             }
         }
+        // One field fewer: the second field's id would be read as the first
+        // bound, and every bound after it shifted by four bytes.
+        let mut damaged = bytes.clone();
+        damaged[zones + 7] = 1;
+        assert!(check(damaged, &healthy, &format!("v{version}: one zone field")).is_none());
+    }
+}
+
+/// A filter whose size says it is smaller than it is would read bits from the
+/// wrong places, and deny keys it holds. Open looks up the file's first and
+/// last keys, but some smaller sizes still admit both: those must be refused
+/// for the bytes left over.
+#[test]
+fn a_filter_size_that_does_not_match_its_bits_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sst");
+    let keys: Vec<Bytes> = (0..20_000).map(|n| KeyBuilder::object(1, n)).collect();
+    let mut writer = SstWriter::new_with_options(&path, None, SstCompression::None).unwrap();
+    for key in &keys {
+        writer.add(InternalKey::new(key, 9).as_bytes(), &Some(Bytes::from_static(b"v"))).unwrap();
+    }
+    writer.finish().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    // [algorithm u8][num_bits u32][k u8][bits]
+    let filter = u64_at(&bytes, Layout::of_any(&bytes).index_ref - 12);
+    let algo = crate::bloom::HashAlgo::from_byte(bytes[filter]).unwrap();
+    let num_bits = u32_at(&bytes, filter + 1);
+    let (first, last) = (&keys[0], &keys[keys.len() - 1]);
+
+    // The sizes a filter of exactly that many bits would pass open with, yet
+    // deny a key of the file.
+    let mut header = bytes[filter + 1..filter + 6].to_vec();
+    let harmful: Vec<u32> = (1..num_bits)
+        .filter(|&smaller| {
+            header[..4].copy_from_slice(&smaller.to_be_bytes());
+            let bits = &bytes[filter + 6..filter + 6 + (smaller as usize).div_ceil(8)];
+            let view = Bytes::from([&header[..], bits].concat());
+            let bloom = crate::bloom::BloomFilter::from_bytes(&view, algo).unwrap();
+            bloom.contains(first) && bloom.contains(last) && keys.iter().any(|key| !bloom.contains(key))
+        })
+        .collect();
+    assert!(!harmful.is_empty(), "the file shows nothing");
+
+    for smaller in harmful {
+        let mut damaged = bytes.clone();
+        damaged[filter + 1..filter + 5].copy_from_slice(&smaller.to_be_bytes());
+        let opened = SstReader::from_bytes("damaged", Bytes::from(damaged));
+        assert!(matches!(opened, Err(Error::SstCorrupted(_))), "{smaller} bits: opened");
     }
 }

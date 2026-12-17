@@ -89,7 +89,11 @@ fn damaged_tree(dir: &Path, compression: SstCompression, damage: Damage) -> Arc<
 }
 
 fn assert_corrupted<T: std::fmt::Debug>(what: &str, read: &str, result: crate::Result<T>) {
-    assert!(matches!(result, Err(Error::SstCorrupted(_))), "{what}: {read} returned {result:?}");
+    // The error names the file, so an operator can find it.
+    assert!(
+        matches!(&result, Err(Error::SstCorrupted(e)) if e.contains(".sst")),
+        "{what}: {read} returned {result:?}"
+    );
 }
 
 #[test]

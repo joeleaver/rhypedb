@@ -93,7 +93,8 @@ subscribers (each paired with a `SubLagged` push — see [Subscriptions](#subscr
 
 `storage_error` is there only when the storage could not be read, for example
 because a data file is damaged. The numbers that needed it (`objects` and
-`edges`, or `vectors` and `vectorizer`) are then `null`, never `0`.
+`edges`, or `vectors` and the `vectorizer` block's `pending` and `indexes`) are
+then `null`, never `0`. The `vectorizer` block's model fields are still given.
 
 ```json
 {

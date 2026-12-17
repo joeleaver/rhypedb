@@ -378,7 +378,7 @@ pub(super) fn plan_if_present(
 /// surface it to a `wait_for_migration` waiter; a clean completion, a pause, or
 /// a dropped-DB upgrade-`None` all return `Ok(())` (the plan is left for the next
 /// open in the drop case).
-fn drive_async_migration(
+pub(super) fn drive_async_migration(
     weak: &std::sync::Weak<DatabaseCore>,
     storage: &LsmTree,
     converter: &crate::catalog::RegisteredConverter,
