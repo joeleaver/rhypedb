@@ -342,45 +342,11 @@ pub(crate) async fn handle_status(
     result["cover_peers_sound"] = serde_json::json!(db.cover_peers_sound());
 
     if let Some(vectorizer) = &state.vectorizer {
-        match vectorizer.status() {
-            Ok(status) => {
-                let vectors_total: u64 = status.index_stats.iter().map(|s| s.vectors as u64).sum();
-                let indexes: Vec<serde_json::Value> = status
-                    .index_stats
-                    .iter()
-                    .map(|s| serde_json::json!({ "name": s.name, "vectors": s.vectors }))
-                    .collect();
-                result["vectors"] = serde_json::json!(vectors_total);
-                result["vectorizer"] = serde_json::json!({
-                    "pending": status.pending,
-                    "indexes": indexes,
-                    // Issue #18: the embedding model's fail-soft load state. `model_loaded`
-                    // is true once ANY model has loaded successfully; `model_error` is the
-                    // most recent load failure, if one is currently in effect (cleared as
-                    // soon as a load succeeds). See `Vectorizer::model_loaded`/`model_error`.
-                    "model_loaded": status.model_loaded,
-                    "model_error": status.model_error,
-                    // The cross-encoder reranker's own (separate) fail-soft load
-                    // state — only ever non-default when `[vectorizer] cross_encoder`
-                    // names a reranker model (it is `"off"` by default). See `Vectorizer::reranker_loaded`/`reranker_error`.
-                    "reranker_loaded": status.reranker_loaded,
-                    "reranker_error": status.reranker_error,
-                });
-            }
-            Err(e) => {
-                // Only the queue's length needs the storage: the models' state
-                // is still known.
-                result["vectors"] = serde_json::Value::Null;
-                result["vectorizer"] = serde_json::json!({
-                    "pending": null,
-                    "indexes": null,
-                    "model_loaded": vectorizer.model_loaded(),
-                    "model_error": vectorizer.model_error(),
-                    "reranker_loaded": vectorizer.reranker_loaded(),
-                    "reranker_error": vectorizer.reranker_error(),
-                });
-                storage_error.get_or_insert(e.to_string());
-            }
+        let (vectors, block, error) = vectorizer_status(vectorizer, vectorizer.status());
+        result["vectors"] = vectors;
+        result["vectorizer"] = block;
+        if let Some(e) = error {
+            storage_error.get_or_insert(e);
         }
     } else {
         // No `@vectorize` fields → no vector index → zero indexed vectors.
@@ -392,6 +358,43 @@ pub(crate) async fn handle_status(
     }
 
     Json(result)
+}
+
+/// `/status`'s `vectors` total and `vectorizer` block from `status`, and the
+/// error that made the counts `null`, if one did. The models' load state needs
+/// no storage, so it is given either way.
+pub(crate) fn vectorizer_status(
+    vectorizer: &rhypedb_engine::vectorizer::Vectorizer,
+    status: rhypedb_engine::EngineResult<rhypedb_engine::vectorizer::IndexingStatus>,
+) -> (serde_json::Value, serde_json::Value, Option<String>) {
+    let (vectors, pending, indexes, error) = match status {
+        Ok(status) => {
+            let total: u64 = status.index_stats.iter().map(|s| s.vectors as u64).sum();
+            let indexes: Vec<serde_json::Value> = status
+                .index_stats
+                .iter()
+                .map(|s| serde_json::json!({ "name": s.name, "vectors": s.vectors }))
+                .collect();
+            (serde_json::json!(total), serde_json::json!(status.pending), serde_json::json!(indexes), None)
+        }
+        Err(e) => (serde_json::Value::Null, serde_json::Value::Null, serde_json::Value::Null, Some(e.to_string())),
+    };
+    let block = serde_json::json!({
+        "pending": pending,
+        "indexes": indexes,
+        // Issue #18: the embedding model's fail-soft load state. `model_loaded`
+        // is true once ANY model has loaded successfully; `model_error` is the
+        // most recent load failure, if one is currently in effect (cleared as
+        // soon as a load succeeds). See `Vectorizer::model_loaded`/`model_error`.
+        "model_loaded": vectorizer.model_loaded(),
+        "model_error": vectorizer.model_error(),
+        // The cross-encoder reranker's own (separate) fail-soft load
+        // state — only ever non-default when `[vectorizer] cross_encoder`
+        // names a reranker model (it is `"off"` by default). See `Vectorizer::reranker_loaded`/`reranker_error`.
+        "reranker_loaded": vectorizer.reranker_loaded(),
+        "reranker_error": vectorizer.reranker_error(),
+    });
+    (vectors, block, error)
 }
 
 /// Best-effort resident-set size of THIS process in bytes, from Linux

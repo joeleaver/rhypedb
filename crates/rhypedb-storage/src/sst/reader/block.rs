@@ -214,10 +214,13 @@ impl BlockWalk<'_> {
     }
 }
 
-/// Damage to block `index` of `reader`'s file: the error names both.
+/// Damage to block `index` of `reader`'s file: the error names both, the
+/// file by its name alone. The error can reach clients (`/status`, a query's
+/// error), and the data directory's path may say whose data it is.
 #[cold]
 fn block_corrupt(reader: &SstReader, index: usize, what: &str) -> Error {
-    Error::SstCorrupted(format!("{}, block {index}: {what}", reader.path().display()))
+    let file = reader.path().file_name().unwrap_or_default().to_string_lossy();
+    Error::SstCorrupted(format!("{file}, block {index}: {what}"))
 }
 
 /// `a > b`, for neighboring keys: it runs for every entry read. Those share

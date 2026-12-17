@@ -1,6 +1,7 @@
 //! Compaction: merging runs of SSTs (size-tiered or all at once) with version
 //! GC, inline or on the background worker.
 
+use std::io::Write as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -276,7 +277,10 @@ pub(super) fn compaction_worker(
                     Err(e) => {
                         let e = e.to_string();
                         if last_error.as_ref() != Some(&e) {
-                            eprintln!(
+                            // Not `eprintln!`: it panics on a closed stderr,
+                            // and the worker must live on to mark itself idle.
+                            let _ = writeln!(
+                                std::io::stderr(),
                                 "rhypedb: a compaction in {} failed ({e}); it is retried after \
                                  the next flush",
                                 lsm.config.data_dir.display()
