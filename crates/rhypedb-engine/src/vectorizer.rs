@@ -430,9 +430,8 @@ impl Vectorizer {
 
         // Recover next_job_id by scanning existing queue entries.
         let mut max_job_id = 0u64;
-        let snapshot = storage.read_snapshot();
         let prefix = KeyBuilder::queue_prefix();
-        if let Ok(entries) = storage.scan_prefix_at(snapshot, &prefix) {
+        if let Ok(entries) = storage.scan_prefix_at(&storage.read_snapshot(), &prefix) {
             for (key, _) in &entries {
                 if key.len() >= 10 {
                     let id_bytes: [u8; 8] = key[2..10].try_into().unwrap();

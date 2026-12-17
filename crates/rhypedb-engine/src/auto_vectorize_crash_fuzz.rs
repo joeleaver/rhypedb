@@ -177,8 +177,8 @@ fn assert_recovered(dir: &Path) -> usize {
         let vector_key = KeyBuilder::vector(type_id, id, field_id);
         let Ok(obj) = db.get("Note", id) else {
             // Never committed, or created and deleted in one transaction.
-            assert_eq!(storage.get_at(snapshot, &state_key).unwrap(), None, "object {id}");
-            assert_eq!(storage.get_at(snapshot, &vector_key).unwrap(), None, "object {id}");
+            assert_eq!(storage.get_at(&snapshot, &state_key).unwrap(), None, "object {id}");
+            assert_eq!(storage.get_at(&snapshot, &vector_key).unwrap(), None, "object {id}");
             continue;
         };
         survivors += 1;
@@ -190,15 +190,15 @@ fn assert_recovered(dir: &Path) -> usize {
                     "object {id} ({body:?}) must end Indexed",
                 );
                 let stored = storage
-                    .get_at(snapshot, &vector_key)
+                    .get_at(&snapshot, &vector_key)
                     .unwrap()
                     .and_then(|v| deserialize_f32_vec(&v))
                     .unwrap_or_else(|| panic!("object {id} must have a durable vector"));
                 assert_eq!(stored, vector_of(body), "object {id} has its current text's vector");
             }
             _ => {
-                assert_eq!(storage.get_at(snapshot, &state_key).unwrap(), None);
-                assert_eq!(storage.get_at(snapshot, &vector_key).unwrap(), None);
+                assert_eq!(storage.get_at(&snapshot, &state_key).unwrap(), None);
+                assert_eq!(storage.get_at(&snapshot, &vector_key).unwrap(), None);
             }
         }
     }

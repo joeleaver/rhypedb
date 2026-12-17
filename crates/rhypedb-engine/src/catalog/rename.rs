@@ -2,9 +2,11 @@
 //! [`apply_migration_with_cover`] and the [`WriteOverlay`] multi-verb plans read
 //! their earlier verbs' writes through.
 
+use std::sync::Arc;
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_schema::Schema;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 
@@ -78,7 +80,7 @@ impl WriteOverlay {
 
     /// Point read layered over `snap`: an overlay hit wins (`Some` = value,
     /// `None` = deleted); otherwise fall through to the snapshot.
-    pub(super) fn get_at(&self, storage: &LsmTree, snap: u64, key: &[u8]) -> EngineResult<Option<Bytes>> {
+    pub(super) fn get_at(&self, storage: &LsmTree, snap: &ReadSnapshot, key: &[u8]) -> EngineResult<Option<Bytes>> {
         match self.map.get(key) {
             Some(Some(v)) => Ok(Some(v.clone())),
             Some(None) => Ok(None),
@@ -97,7 +99,7 @@ impl WriteOverlay {
     pub(super) fn scan_prefix_at(
         &self,
         storage: &LsmTree,
-        snap: u64,
+        snap: &ReadSnapshot,
         prefix: &[u8],
     ) -> EngineResult<Vec<(Bytes, Bytes)>> {
         let base = storage.scan_prefix_at(snap, prefix)?;
@@ -155,7 +157,7 @@ pub(crate) fn apply_migration_with_cover(
     let _guard = CATALOG_INIT_LOCK.lock();
 
     let mut txn = storage.begin_txn();
-    let snap = txn.snapshot();
+    let snap = Arc::clone(txn.snapshot());
 
     #[allow(clippy::type_complexity)]
     let result = (|| -> EngineResult<(MigrationReport, bool, Vec<(u64, u64)>)> {
@@ -174,7 +176,7 @@ pub(crate) fn apply_migration_with_cover(
                 max_supported: CATALOG_FORMAT_CURRENT,
             }));
         }
-        let mut cat = load_existing(storage, snap, format_before)?;
+        let mut cat = load_existing(storage, &snap, format_before)?;
 
         let mut report = MigrationReport {
             catalog_format_before: format_before,
@@ -235,7 +237,7 @@ pub(crate) fn apply_migration_with_cover(
         // still reference the OLD name — the cutover would silently never
         // land and a later reopen would hard-error `FieldKindChanged`.
         // Symmetric to the offline `change_field_type` interlock.
-        let plans = scan_migration_plans(storage, snap)?;
+        let plans = scan_migration_plans(storage, &snap)?;
         for verb in verbs {
             let blocked = match verb {
                 RenameVerb::Type { old, .. } => plans
@@ -310,7 +312,7 @@ pub(crate) fn apply_migration_with_cover(
                         apply_relation_rename_verb(
                             storage,
                             schema,
-                            snap,
+                            &snap,
                             &overlay,
                             &mut cat,
                             type_name,
@@ -325,7 +327,7 @@ pub(crate) fn apply_migration_with_cover(
                         apply_field_rename_verb(
                             storage,
                             schema,
-                            snap,
+                            &snap,
                             &overlay,
                             &mut cat,
                             type_name,
@@ -409,7 +411,7 @@ pub(crate) fn apply_migration_with_cover(
         // rewritten above) until a cover is rebuilt.
         let mut raised: Vec<(u64, u64)> = Vec::new();
         for &type_id in &renamed_type_ids {
-            let epoch = stage_epoch_bump(storage, snap, Some(&overlay), cover, type_id, &mut puts)?;
+            let epoch = stage_epoch_bump(storage, &snap, Some(&overlay), cover, type_id, &mut puts)?;
             raised.push((type_id, epoch));
         }
 

@@ -72,37 +72,37 @@ fn backfill_writes_format_initialized_digest_and_counters() {
 
     assert!(
         storage
-            .get_at(snap, &KeyBuilder::catalog_format())
+            .get_at(&snap, &KeyBuilder::catalog_format())
             .unwrap()
             .is_some()
     );
     assert!(
         storage
-            .get_at(snap, &KeyBuilder::catalog_initialized())
+            .get_at(&snap, &KeyBuilder::catalog_initialized())
             .unwrap()
             .is_some()
     );
     assert!(
         storage
-            .get_at(snap, &KeyBuilder::catalog_digest())
+            .get_at(&snap, &KeyBuilder::catalog_digest())
             .unwrap()
             .is_some()
     );
     assert!(
         storage
-            .get_at(snap, &KeyBuilder::catalog_next_type())
+            .get_at(&snap, &KeyBuilder::catalog_next_type())
             .unwrap()
             .is_some()
     );
     assert!(
         storage
-            .get_at(snap, &KeyBuilder::catalog_next_field())
+            .get_at(&snap, &KeyBuilder::catalog_next_field())
             .unwrap()
             .is_some()
     );
     assert!(
         storage
-            .get_at(snap, &KeyBuilder::catalog_next_rel())
+            .get_at(&snap, &KeyBuilder::catalog_next_rel())
             .unwrap()
             .is_some()
     );

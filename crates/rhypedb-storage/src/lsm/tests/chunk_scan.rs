@@ -28,9 +28,9 @@ fn collect_via_chunks(tree: &LsmTree, chunk_size: usize) -> Vec<u64> {
             None => Bytes::from(prefix.to_vec()),
             Some(c) => ckey(c + 1),
         };
-        let snap = tree.txn_manager().current_version();
+        let snap = tree.read_snapshot();
         let chunk = tree
-            .scan_chunk_raw(snap, prefix, &start, chunk_size)
+            .scan_chunk_raw(&snap, prefix, &start, chunk_size)
             .unwrap();
         let Some(hw) = chunk.high_water.clone() else {
             break;
@@ -74,9 +74,9 @@ fn collect_via_raw_resume(tree: &LsmTree, chunk_size: usize) -> Vec<u64> {
     let mut out = Vec::new();
     let mut start = Bytes::from(prefix.to_vec());
     for _ in 0..10_000 {
-        let snap = tree.txn_manager().current_version();
+        let snap = tree.read_snapshot();
         let chunk = tree
-            .scan_chunk_raw(snap, prefix, &start, chunk_size)
+            .scan_chunk_raw(&snap, prefix, &start, chunk_size)
             .unwrap();
         out.extend(chunk.live.iter().map(|(k, _)| ckey_id(k)));
         match chunk.high_water {
@@ -117,8 +117,8 @@ fn scan_chunk_raw_walks_through_long_tombstone_run() {
 
     // `visited` counts the tombstones a chunk walks, so a budgeted caller
     // pays for a run that yields no live rows.
-    let snap = tree.txn_manager().current_version();
-    let run = tree.scan_chunk_raw(snap, b"P:", &ckey(20), 8).unwrap();
+    let snap = tree.read_snapshot();
+    let run = tree.scan_chunk_raw(&snap, b"P:", &ckey(20), 8).unwrap();
     assert!(run.live.is_empty());
     assert_eq!(run.visited, 8);
 
@@ -153,8 +153,8 @@ fn scan_chunk_raw_more_reflects_cross_source_overflow() {
     // cap 8: SST returns 5 (<8), memtable returns 5 (<8) — neither
     // saturates — but merged is 10 distinct > 8, so the first chunk MUST
     // set more=true.
-    let snap = tree.txn_manager().current_version();
-    let first = tree.scan_chunk_raw(snap, b"P:", b"P:", 8).unwrap();
+    let snap = tree.read_snapshot();
+    let first = tree.scan_chunk_raw(&snap, b"P:", b"P:", 8).unwrap();
     assert_eq!(first.live.len(), 8);
     assert!(first.more, "cross-source overflow must report more=true");
 
@@ -201,7 +201,7 @@ fn flush_of_multi_version_key_straddling_block_boundary_reads_latest() {
     }
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     assert_eq!(
-        tree.get_at(tree.read_snapshot(), target).unwrap(),
+        tree.get_at(&tree.read_snapshot(), target).unwrap(),
         Some(Bytes::from("v2")),
         "straddling multi-version key read the STALE version"
     );
@@ -239,14 +239,14 @@ fn multi_get_of_multi_version_key_straddling_block_boundary_reads_latest() {
     }
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
     let snap = tree.read_snapshot();
-    let got = tree.multi_get_at(snap, &[target]).unwrap();
+    let got = tree.multi_get_at(&snap, &[target]).unwrap();
     assert_eq!(
         got,
         vec![Some(Bytes::from("v2"))],
         "batched multi_get returned the STALE version (must match get_at)"
     );
     // Differential: both paths agree.
-    assert_eq!(got[0], tree.get_at(snap, target).unwrap());
+    assert_eq!(got[0], tree.get_at(&snap, target).unwrap());
 }
 
 // An empty range yields high_water=None (the worker's terminal signal).
@@ -254,8 +254,8 @@ fn multi_get_of_multi_version_key_straddling_block_boundary_reads_latest() {
 fn scan_chunk_raw_empty_range_high_water_none() {
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(test_config(dir.path())).unwrap();
-    let snap = tree.txn_manager().current_version();
-    let chunk = tree.scan_chunk_raw(snap, b"P:", b"P:", 8).unwrap();
+    let snap = tree.read_snapshot();
+    let chunk = tree.scan_chunk_raw(&snap, b"P:", b"P:", 8).unwrap();
     assert!(chunk.live.is_empty());
     assert!(chunk.high_water.is_none());
     assert!(!chunk.more);

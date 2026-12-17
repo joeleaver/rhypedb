@@ -2,9 +2,11 @@
 //! the epoch bump, and the [`FieldCoverMaintainer`] the database supplies so
 //! sibling `@indexed` covers are rewritten.
 
+use std::sync::Arc;
 use crate::error::{CatalogError, EngineError, EngineResult};
 use bytes::Bytes;
 use rhypedb_schema::Schema;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_storage::lsm::LsmTree;
 
@@ -94,7 +96,7 @@ pub(crate) trait FieldCoverMaintainer {
 /// one write a change to every object of a type at once needs (GH #54).
 pub(super) fn stage_epoch_bump(
     storage: &LsmTree,
-    snap: u64,
+    snap: &ReadSnapshot,
     overlay: Option<&WriteOverlay>,
     cover: Option<&dyn FieldCoverMaintainer>,
     type_id: u64,
@@ -124,7 +126,7 @@ pub(crate) fn apply_field_type_change(
     let _guard = CATALOG_INIT_LOCK.lock();
 
     let mut txn = storage.begin_txn();
-    let snap = txn.snapshot();
+    let snap = Arc::clone(txn.snapshot());
 
     #[allow(clippy::type_complexity)]
     let result = (|| -> EngineResult<(MigrationReport, bool, Option<(u64, u64)>)> {
@@ -142,7 +144,7 @@ pub(crate) fn apply_field_type_change(
                 max_supported: CATALOG_FORMAT_CURRENT,
             }));
         }
-        let mut cat = load_existing(storage, snap, format_before)?;
+        let mut cat = load_existing(storage, &snap, format_before)?;
 
         let qual = format!("{}.{}", verb.type_name, verb.field_name);
 
@@ -156,7 +158,7 @@ pub(crate) fn apply_field_type_change(
         // (Database::change_field_type, *_consuming, and
         // MigrationContext::change_field_type via run_migrations) since they
         // all funnel here. Settled plans (Completed/Cancelled) don't block.
-        let plans = scan_migration_plans(storage, snap)?;
+        let plans = scan_migration_plans(storage, &snap)?;
         if let Some((qualified, plan_id)) = active_plan_for_type(&plans, &verb.type_name) {
             return Err(EngineError::Catalog(
                 CatalogError::MigrationFieldHasActivePlan { qualified, plan_id },
@@ -174,7 +176,7 @@ pub(crate) fn apply_field_type_change(
 
         // ---- Object scan + closure + re-serialize ---------------------
         let prefix = KeyBuilder::object_prefix(type_id);
-        let entries = storage.scan_prefix_at(snap, &prefix)?;
+        let entries = storage.scan_prefix_at(&snap, &prefix)?;
 
         let mut puts: Vec<(Bytes, Bytes)> = Vec::with_capacity(entries.len() + 4);
         // Retire every copy of this type's objects. A field-type change
@@ -186,7 +188,7 @@ pub(crate) fn apply_field_type_change(
         // converted blob without it. The in-memory epoch is raised after the
         // commit: a consuming migration's new handle shares these counters
         // (GH #54).
-        let epoch = stage_epoch_bump(storage, snap, None, cover, type_id, &mut puts)?;
+        let epoch = stage_epoch_bump(storage, &snap, None, cover, type_id, &mut puts)?;
         let mut objects_converted: u64 = 0;
         for (key, data) in entries {
             if key.len() < 8 {

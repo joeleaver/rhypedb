@@ -67,7 +67,14 @@ impl LsmCore {
         // below and carries committed data we must NEITHER merge NOR delete.
         // The run is CONTIGUOUS in the oldest→newest order, so the merged
         // output can take its place without reordering shadowing between files.
-        let (inputs, bottommost, min_snapshot) = {
+        //
+        // The GC horizon is read AFTER the inputs are captured, once, and
+        // decides every drop below. No input can then hold a version newer
+        // than the visible one the horizon starts from (a flush excludes
+        // commits, so an SST holds only published versions), and whatever
+        // snapshot is taken from here on is at least the horizon: no read, in
+        // progress or to come, needs a version this merge drops.
+        let (inputs, bottommost, gc_horizon) = {
             let levels = self.levels();
             let ssts = &levels.ssts;
             let run = match scope {
@@ -85,11 +92,11 @@ impl LsmCore {
             // shadows nothing and can go.
             let bottommost = run.start == 0;
             let inputs: Vec<Arc<SstReader>> = ssts[run].to_vec();
-            (inputs, bottommost, self.txn_manager.min_active_snapshot())
+            (inputs, bottommost, self.txn_manager.gc_horizon())
         };
         let merged_paths: Vec<PathBuf> = inputs.iter().map(|s| s.path().to_path_buf()).collect();
         if self.in_memory {
-            return self.compact_in_memory(inputs, merged_paths, bottommost, min_snapshot);
+            return self.compact_in_memory(inputs, merged_paths, bottommost, gc_horizon);
         }
 
         let sst_id = self
@@ -120,7 +127,7 @@ impl LsmCore {
         // preserving the inputs. A silently-stopping walk would truncate the
         // merge and then the inputs would be unlinked = permanent data loss.
         let mut merge = KWayMerge::new(&inputs).inspect_err(discard_tmp)?;
-        let mut gc = VersionGc::new(min_snapshot, bottommost);
+        let mut gc = VersionGc::new(gc_horizon, bottommost);
         while let Some((key, value)) = merge.next_entry().inspect_err(discard_tmp)? {
             if gc.keep(&key, value.is_none()) {
                 writer.add(&key, &value).inspect_err(discard_tmp)?;
@@ -186,7 +193,7 @@ impl LsmCore {
         inputs: Vec<Arc<SstReader>>,
         merged_paths: Vec<PathBuf>,
         bottommost: bool,
-        min_snapshot: u64,
+        gc_horizon: u64,
     ) -> Result<bool> {
         let sst_id = self
             .next_sst_id
@@ -199,7 +206,7 @@ impl LsmCore {
             key_bound,
         )?;
         let mut merge = KWayMerge::new(&inputs)?;
-        let mut gc = VersionGc::new(min_snapshot, bottommost);
+        let mut gc = VersionGc::new(gc_horizon, bottommost);
         while let Some((key, value)) = merge.next_entry()? {
             if gc.keep(&key, value.is_none()) {
                 writer.add(&key, &value)?;
@@ -394,12 +401,12 @@ impl<'a> KWayMerge<'a> {
 ///
 /// Per user key, entries arrive newest version first (the version is stored
 /// bit-complemented). Keep every version down to AND INCLUDING the "floor" —
-/// the newest version `<= min_snapshot`, the value the OLDEST active reader
+/// the newest version `<= gc_horizon`, the value the OLDEST active reader
 /// still sees; every version strictly older than the floor is invisible to all
-/// readers and is dropped. (Keeping only "latest + versions >= min_snapshot"
-/// would wrongly drop a floor STRICTLY BELOW min_snapshot, stranding a
-/// long-lived reader.) With no active reader, min_snapshot is u64::MAX and
-/// this collapses to "keep only the latest".
+/// readers and is dropped. (Keeping only "latest + versions >= gc_horizon"
+/// would wrongly drop a floor STRICTLY BELOW gc_horizon, stranding a
+/// long-lived reader.) With no active reader, `gc_horizon` is the visible
+/// version and this collapses to "keep only the latest".
 ///
 /// When the merge is bottommost (no older SST outside it), a floor that is a
 /// TOMBSTONE shadows nothing any reader can see, so it is dropped too.
@@ -412,7 +419,7 @@ impl<'a> KWayMerge<'a> {
 /// previous key, which would re-emit K's older versions as if new (and
 /// resurrect a deleted value once its tombstone is dropped).
 pub(super) struct VersionGc {
-    min_snapshot: u64,
+    gc_horizon: u64,
     bottommost: bool,
     open: Vec<OpenKey>,
     spare: Vec<Vec<u8>>,
@@ -424,9 +431,9 @@ struct OpenKey {
 }
 
 impl VersionGc {
-    pub(super) fn new(min_snapshot: u64, bottommost: bool) -> Self {
+    pub(super) fn new(gc_horizon: u64, bottommost: bool) -> Self {
         Self {
-            min_snapshot,
+            gc_horizon,
             bottommost,
             open: Vec::new(),
             spare: Vec::new(),
@@ -473,7 +480,7 @@ impl VersionGc {
         if key.floor_kept {
             return false;
         }
-        if version <= self.min_snapshot {
+        if version <= self.gc_horizon {
             key.floor_kept = true;
             if is_tombstone && self.bottommost {
                 return false;

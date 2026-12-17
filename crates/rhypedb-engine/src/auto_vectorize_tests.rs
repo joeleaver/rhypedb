@@ -131,7 +131,7 @@ impl Fixture {
             self.db.field_ids()["Note.embedding"],
         );
         let storage = self.db.storage();
-        storage.get_at(storage.read_snapshot(), &key).unwrap().is_some()
+        storage.get_at(&storage.read_snapshot(), &key).unwrap().is_some()
     }
 
     pub(super) fn take_embedded(&self) -> Vec<String> {
@@ -365,3 +365,33 @@ fn a_reloaded_handle_keeps_the_attachment() {
 
 #[path = "auto_vectorize_txn_tests.rs"]
 mod txn;
+
+/// Embedding a batch can take long and reads nothing: the snapshot the texts
+/// were read at must be gone by then, or it would keep compaction from
+/// collecting whatever is overwritten meanwhile.
+#[test]
+fn no_snapshot_is_held_while_a_batch_is_embedded() {
+    struct HoldProbe(Arc<Database>, Arc<Mutex<Vec<(usize, u64)>>>);
+    impl Embedder for HoldProbe {
+        fn embed(&mut self, texts: &[&str]) -> EmbedResult<Vec<Vec<f32>>> {
+            self.1.lock().push(self.0.storage().txn_manager().active_snapshot_stats());
+            Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+        fn model_name(&self) -> &str {
+            "mock"
+        }
+    }
+    let f = Fixture::new(true);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (db, seen) = (Arc::clone(&f.db), Arc::clone(&held));
+    f.vz.set_embedder_loader(move |_, _| {
+        Ok(Box::new(HoldProbe(Arc::clone(&db), Arc::clone(&seen))) as Box<dyn Embedder>)
+    });
+    let note = FieldMap::from([("body".to_string(), Value::String("text".into()))]);
+    f.db.create("Note", note).unwrap();
+    assert_eq!(f.drain(), 1);
+    assert_eq!(*held.lock(), [(0, 0)]);
+}

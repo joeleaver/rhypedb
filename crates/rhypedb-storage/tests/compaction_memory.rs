@@ -119,7 +119,7 @@ fn check(compression: SstCompression) {
     let snap = tree.read_snapshot();
     for i in [0u32, 1, 2, 3, 12_345, 399_999] {
         assert_eq!(
-            tree.get_at(snap, format!("o:{i:010}").as_bytes()).unwrap().as_deref(),
+            tree.get_at(&snap, format!("o:{i:010}").as_bytes()).unwrap().as_deref(),
             Some(format!("value-{i:012}").as_bytes())
         );
     }

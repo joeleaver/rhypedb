@@ -78,7 +78,7 @@ fn flag_index_bytes(db: &Database) -> usize {
             let mut bytes = 0;
             let mut start = prefix.to_vec();
             loop {
-                let chunk = db.storage().scan_chunk_raw(snap, &prefix, &start, 65_536).unwrap();
+                let chunk = db.storage().scan_chunk_raw(&snap, &prefix, &start, 65_536).unwrap();
                 bytes += chunk.live.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
                 match chunk.high_water {
                     Some(hw) if chunk.more => {

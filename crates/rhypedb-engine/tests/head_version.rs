@@ -42,7 +42,7 @@ fn every_returned_write_is_at_or_below_the_head() {
     let (_sub, rx) = db.subscriptions().subscribe(SubscriptionFilter::all());
 
     let mut last = db.head_version();
-    assert_eq!(last, db.read_snapshot(), "the head is the read snapshot");
+    assert_eq!(last, db.read_snapshot().version(), "the head is what a snapshot reads at");
 
     let created = db.create("Item", item("a", 1)).unwrap();
     let ev = only_event(&rx);

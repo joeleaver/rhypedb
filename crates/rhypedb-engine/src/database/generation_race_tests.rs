@@ -53,7 +53,7 @@ fn movie_side_user_copy(db: &Database, movie: u64, rating: u64) -> (Bytes, u64) 
     let rel = db.rel_ids["Rating.movie"];
     let value = db
         .storage
-        .get_at(db.storage.read_snapshot(), &KeyBuilder::reverse_edge(movie, rel, rating))
+        .get_at(&db.storage.read_snapshot(), &KeyBuilder::reverse_edge(movie, rel, rating))
         .unwrap()
         .expect("reverse edge");
     let copy = find_bytes_field_in_raw(&value, "user__cover").expect("user copy");
@@ -220,7 +220,7 @@ fn assert_trusted_copies_use_current_names(db: &Database, holder: &str, rel: &st
     let prefix = [rhypedb_storage::key::KeyPrefix::ReverseEdge as u8, rhypedb_storage::key::SEPARATOR];
     let snap = db.storage.read_snapshot();
     let mut checked = 0;
-    for (key, value) in db.storage.scan_prefix_at(snap, &prefix).unwrap() {
+    for (key, value) in db.storage.scan_prefix_at(&snap, &prefix).unwrap() {
         // r:<target 8>:<rel 8>:<source 8>
         if key.len() < 2 + 8 + 1 + 8 || u64::from_be_bytes(key[11..19].try_into().unwrap()) != rel_id {
             continue;
@@ -363,7 +363,7 @@ fn a_consuming_type_change_keeps_the_shared_counters_in_step() {
         let rel = db.rel_ids["User.recommendation"];
         let value = db
             .storage
-            .get_at(db.storage.read_snapshot(), &KeyBuilder::reverse_edge(m2, rel, u))
+            .get_at(&db.storage.read_snapshot(), &KeyBuilder::reverse_edge(m2, rel, u))
             .unwrap()
             .unwrap();
         let stamp = find_u64_field_in_raw(&value, "favourite__cover_v").unwrap();

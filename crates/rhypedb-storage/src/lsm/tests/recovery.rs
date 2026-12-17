@@ -39,7 +39,7 @@ fn legacy_wal_converted_to_framed_on_open() {
     let snap = tree.read_snapshot();
     for i in 0..3u64 {
         assert!(
-            tree.get_at(snap, format!("lk{i}").as_bytes())
+            tree.get_at(&snap, format!("lk{i}").as_bytes())
                 .unwrap()
                 .is_some(),
             "legacy record lk{i} lost on upgrade open"
@@ -68,8 +68,8 @@ fn legacy_wal_converted_to_framed_on_open() {
     })
     .unwrap();
     let snap = reopened.read_snapshot();
-    assert!(reopened.get_at(snap, b"lk0").unwrap().is_some());
-    assert!(reopened.get_at(snap, b"lk_new").unwrap().is_some());
+    assert!(reopened.get_at(&snap, b"lk0").unwrap().is_some());
+    assert!(reopened.get_at(&snap, b"lk_new").unwrap().is_some());
 }
 
 // Recovery must order SSTs by the versions they hold, NOT by file id. A
@@ -116,16 +116,16 @@ fn recovery_orders_ssts_by_version_not_file_id() {
     let snap = tree.read_snapshot();
     let new = Some(Bytes::copy_from_slice(b"new"));
     assert_eq!(
-        tree.get_at(snap, key).unwrap(),
+        tree.get_at(&snap, key).unwrap(),
         new,
         "point read must resolve the newest version regardless of file id"
     );
     assert_eq!(
-        tree.multi_get_at(snap, &[key]).unwrap(),
+        tree.multi_get_at(&snap, &[key]).unwrap(),
         vec![new.clone()],
         "batch read must too"
     );
-    let scanned = tree.scan_prefix_at(snap, b"v:").unwrap();
+    let scanned = tree.scan_prefix_at(&snap, b"v:").unwrap();
     assert_eq!(scanned.len(), 1);
     assert_eq!(
         scanned[0].1,
@@ -389,7 +389,7 @@ fn read_snapshot_sees_committed_writes() {
 
     let snapshot = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snapshot, b"key").unwrap(),
+        tree.get_at(&snapshot, b"key").unwrap(),
         Some(Bytes::from("value"))
     );
 }
@@ -406,7 +406,7 @@ fn read_snapshot_scan_prefix_works() {
     tree.commit(&mut txn).unwrap();
 
     let snapshot = tree.read_snapshot();
-    let results = tree.scan_prefix_at(snapshot, b"a:").unwrap();
+    let results = tree.scan_prefix_at(&snapshot, b"a:").unwrap();
     assert_eq!(results.len(), 2);
 }
 
@@ -424,16 +424,16 @@ fn count_prefix_at_counts_live_keys_only() {
 
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.count_prefix_at(snap, b"a:").unwrap(),
+        tree.count_prefix_at(&snap, b"a:").unwrap(),
         3,
         "3 live under a:"
     );
     assert_eq!(
-        tree.count_prefix_at(snap, b"b:").unwrap(),
+        tree.count_prefix_at(&snap, b"b:").unwrap(),
         1,
         "prefix isolates b:"
     );
-    assert_eq!(tree.count_prefix_at(snap, b"z:").unwrap(), 0, "no match");
+    assert_eq!(tree.count_prefix_at(&snap, b"z:").unwrap(), 0, "no match");
 
     // A tombstone is not counted; the count tracks the delete's snapshot,
     // matching scan_prefix_at's live-only semantics.
@@ -442,30 +442,14 @@ fn count_prefix_at_counts_live_keys_only() {
     tree.commit(&mut txn).unwrap();
     let snap2 = tree.read_snapshot();
     assert_eq!(
-        tree.count_prefix_at(snap2, b"a:").unwrap(),
+        tree.count_prefix_at(&snap2, b"a:").unwrap(),
         2,
         "deleted key not counted"
     );
     // The old snapshot still sees the pre-delete count (MVCC).
     assert_eq!(
-        tree.count_prefix_at(snap, b"a:").unwrap(),
+        tree.count_prefix_at(&snap, b"a:").unwrap(),
         3,
         "pre-delete snapshot unchanged"
     );
-}
-
-#[test]
-fn read_snapshot_does_not_register_in_active_set() {
-    let dir = tempfile::tempdir().unwrap();
-    let tree = LsmTree::open(test_config(dir.path())).unwrap();
-    let before = tree.txn_manager().min_active_snapshot();
-
-    let _snapshot = tree.read_snapshot();
-    let _snapshot2 = tree.read_snapshot();
-    let _snapshot3 = tree.read_snapshot();
-
-    // Read snapshots should NOT show up in active_snapshots.
-    // min_active_snapshot is u64::MAX when nothing is registered.
-    let after = tree.txn_manager().min_active_snapshot();
-    assert_eq!(before, after);
 }

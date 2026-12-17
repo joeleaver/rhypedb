@@ -236,7 +236,7 @@ fn read_stored_vector(
 ) -> Option<Vec<f32>> {
     let key = KeyBuilder::vector(type_id, oid, field_id);
     let snap = storage.read_snapshot();
-    let data = storage.get_at(snap, &key).ok()??;
+    let data = storage.get_at(&snap, &key).ok()??;
     deserialize_f32_vec(&data)
 }
 

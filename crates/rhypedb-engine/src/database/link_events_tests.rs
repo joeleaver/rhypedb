@@ -95,7 +95,7 @@ fn link_publishes_for_the_source_and_each_inverse_target_at_the_commit_version()
     );
     // A to-many link commits once and queues no background work, so the
     // latest committed version is this link's.
-    let committed = db.storage.read_snapshot();
+    let committed = db.head_version();
     assert!(events.iter().all(|e| e.version == committed && e.origin == Some(5)), "{events:?}");
 
     // The plain verb is the untagged write.
@@ -298,10 +298,10 @@ fn event_fields_are_read_at_the_given_version_not_the_latest() {
     db.update("Page", page, renamed).unwrap();
     let after = db.storage.read_snapshot();
 
-    assert_eq!(title(&db.event_fields_at(before, ("Page", page))), Some("before"));
-    assert_eq!(title(&db.event_fields_at(after, ("Page", page))), Some("after"));
+    assert_eq!(title(&db.event_fields_at(&before, ("Page", page))), Some("before"));
+    assert_eq!(title(&db.event_fields_at(&after, ("Page", page))), Some("after"));
     // Not there at that version (or of an unknown type): no fields, which a
     // server's read rules deny.
-    assert_eq!(db.event_fields_at(before, ("Page", 9_999)), None);
-    assert_eq!(db.event_fields_at(after, ("Nope", page)), None);
+    assert_eq!(db.event_fields_at(&before, ("Page", 9_999)), None);
+    assert_eq!(db.event_fields_at(&after, ("Nope", page)), None);
 }
