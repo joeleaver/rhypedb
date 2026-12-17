@@ -1,5 +1,6 @@
 use bytes::Bytes;
 
+use crate::range_delete::{CoveredRun, ReadAt};
 use crate::sst::format::{SST_MAGIC, TOMBSTONE_MARKER};
 
 use super::SstReader;
@@ -16,21 +17,27 @@ impl SstReader {
     ///
     /// For SSTs without a zone map (legacy v1-v3 files, or v4 files written
     /// with no extractor), falls back to the standard `scan_prefix` path.
-    pub fn scan_prefix_filtered(
+    pub fn scan_prefix_filtered<'a>(
         &self,
         prefix: &[u8],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
         predicate: &crate::zone::FieldPredicate,
     ) -> Vec<(Bytes, Option<Bytes>)> {
+        let at = at.into();
+        let version = at.version;
+        let mut cover = at.cursor();
+        if cover.hides_prefix(prefix, self.max_entry_version()) {
+            return Vec::new();
+        }
         // v6 walks block-by-block (the absolute-offset cursor below has no
         // compressed-file analogue). The block-aware path additionally skips
         // decompressing any zone-pruned block.
         if self.compressed() {
-            return self.scan_prefix_filtered_v6(prefix, version, predicate);
+            return self.scan_prefix_filtered_v6(prefix, at, predicate);
         }
 
         let Some(zone_map) = &self.zone_map else {
-            return self.scan_prefix(prefix, version);
+            return self.scan_prefix(prefix, at);
         };
 
         let mut results = Vec::new();
@@ -112,7 +119,7 @@ impl SstReader {
             let same_key = last_user_key
                 .as_ref()
                 .is_some_and(|prev| prev.as_slice() == user_key);
-            if !same_key {
+            if !same_key && cover.hiding(user_key, entry_version).is_none() {
                 last_user_key = Some(user_key.to_vec());
                 let value = if is_tomb {
                     None
@@ -140,13 +147,15 @@ impl SstReader {
     fn scan_prefix_filtered_v6(
         &self,
         prefix: &[u8],
-        version: u64,
+        at: ReadAt<'_>,
         predicate: &crate::zone::FieldPredicate,
     ) -> Vec<(Bytes, Option<Bytes>)> {
         let Some(zone_map) = &self.zone_map else {
-            return self.scan_prefix(prefix, version);
+            return self.scan_prefix(prefix, at);
         };
 
+        let version = at.version;
+        let mut cover = at.cursor();
         let mut results = Vec::new();
         let mut last_user_key: Option<Vec<u8>> = None;
         let start_block = self.block_idx_for_offset(self.prefix_start_offset(prefix));
@@ -210,7 +219,7 @@ impl SstReader {
                 let same_key = last_user_key
                     .as_ref()
                     .is_some_and(|prev| prev.as_slice() == user_key);
-                if !same_key {
+                if !same_key && cover.hiding(user_key, entry_version).is_none() {
                     last_user_key = Some(user_key.to_vec());
                     let value = if is_tomb {
                         None
@@ -232,119 +241,21 @@ impl SstReader {
     ///
     /// Uses the sparse index to jump directly to the relevant byte range
     /// instead of scanning from the start of the file.
-    pub fn scan_prefix(&self, prefix: &[u8], version: u64) -> Vec<(Bytes, Option<Bytes>)> {
-        self.scan_prefix_impl(prefix, version, usize::MAX)
-    }
-
-    /// Seek-then-scan variant of `scan_prefix_max`: skip entries whose
-    /// user_key is less than `start_user_key`, then emit at most
-    /// `max_distinct` distinct user keys within the `prefix` range. Powers
-    /// `Gt` / `Ge` range queries on a secondary index, where the lower
-    /// bound is the predicate's target value (not the field prefix itself).
-    pub fn scan_from_max(
+    ///
+    /// Rows a range tombstone hides are left out. It never seeks past a run of
+    /// them, since a stored key that prefixes another could be missed (see
+    /// [`crate::range_delete`]), but skips the file when they cover the prefix.
+    pub fn scan_prefix<'a>(
         &self,
         prefix: &[u8],
-        start_user_key: &[u8],
-        version: u64,
-        max_distinct: usize,
+        at: impl Into<ReadAt<'a>>,
     ) -> Vec<(Bytes, Option<Bytes>)> {
-        if max_distinct == 0 || !start_user_key.starts_with(prefix) {
-            return Vec::new();
-        }
-
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
-
-        // The sparse-index binary search uses the lowest-version-tagged
-        // internal-key form of the seek point — same trick as
-        // `prefix_start_offset`.
-        let start_offset = self.user_key_start_offset(start_user_key);
-
-        for (key, value) in self.iter_from(start_offset) {
-            if key.len() < 8 {
-                continue;
-            }
-            let user_key = &key[..key.len() - 8];
-
-            if user_key < start_user_key {
-                continue;
-            }
-            if !user_key.starts_with(prefix) {
-                break;
-            }
-
-            let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
-            let entry_version = !u64::from_be_bytes(ver_bytes);
-            if entry_version > version {
-                continue;
-            }
-
-            let same_key = last_user_key
-                .as_ref()
-                .is_some_and(|prev| prev.as_slice() == user_key);
-            if same_key {
-                continue;
-            }
-
-            if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last_user_key.as_deref(), user_key);
-            }
-            last_user_key = Some(user_key.to_vec());
-            let user_key_len = key.len() - 8;
-            results.push((key.slice(..user_key_len), value));
-            if results.len() >= max_distinct {
-                break;
-            }
-        }
-
-        results
-    }
-
-    /// Binary-search the sparse index for the byte offset of the block that
-    /// could contain `start_user_key`. Sibling of `prefix_start_offset` for
-    /// the case where the caller has a full user key (not just a prefix).
-    fn user_key_start_offset(&self, start_user_key: &[u8]) -> usize {
-        let header_size = SST_MAGIC.len() + 4;
-        if self.index.is_empty() {
-            return header_size;
-        }
-        let mut search_key = Vec::with_capacity(start_user_key.len() + 8);
-        search_key.extend_from_slice(start_user_key);
-        search_key.extend_from_slice(&[0u8; 8]);
-        let block_idx = match self
-            .index
-            .binary_search_from(0, &search_key)
-        {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        };
-        self.index.offset(block_idx) as usize
-    }
-
-    /// Bounded variant: stop after collecting `max_distinct` user keys. Used
-    /// by the LSM bounded range-scan primitive that powers secondary-index
-    /// `LIMIT N` push-down — cuts an O(prefix_size) per-SST walk down to
-    /// O(N).
-    pub fn scan_prefix_max(
-        &self,
-        prefix: &[u8],
-        version: u64,
-        max_distinct: usize,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
-        self.scan_prefix_impl(prefix, version, max_distinct)
-    }
-
-    fn scan_prefix_impl(
-        &self,
-        prefix: &[u8],
-        version: u64,
-        max_distinct: usize,
-    ) -> Vec<(Bytes, Option<Bytes>)> {
-        if max_distinct == 0 {
-            return Vec::new();
-        }
+        let at = at.into();
+        let mut cover = at.cursor();
         let mut results: Vec<(Bytes, Option<Bytes>)> = Vec::new();
+        if cover.hides_prefix(prefix, self.max_entry_version()) {
+            return results;
+        }
 
         let start = self.prefix_start_offset(prefix);
 
@@ -367,30 +278,136 @@ impl SstReader {
             let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
             let entry_version = !u64::from_be_bytes(ver_bytes);
 
-            if entry_version > version {
+            if entry_version > at.version {
                 continue;
             }
 
             // Versions of a key are adjacent and newest first: only the last
             // emitted key can repeat (no per-key copy to remember it).
             let last = results.last().map(|(k, _)| k.as_ref());
-            if last == Some(user_key) {
+            if last == Some(user_key) || cover.hiding(user_key, entry_version).is_some() {
                 continue;
             }
 
-            if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last, user_key);
-            }
             // Zero-copy slice into the iterator's key Bytes (which already
             // shares the SstReader's data refcount).
             let user_key_len = key.len() - 8;
             results.push((key.slice(..user_key_len), value));
+        }
+
+        results
+    }
+
+    /// Seek-then-scan variant of `scan_prefix_max`: skip entries whose
+    /// user_key is less than `start_user_key`, then emit at most
+    /// `max_distinct` distinct user keys within the `prefix` range. Powers
+    /// `Gt` / `Ge` range queries on a secondary index, where the lower
+    /// bound is the predicate's target value (not the field prefix itself).
+    ///
+    /// A key a range tombstone hides comes back as a deleted one. When that
+    /// tombstone hides everything this file holds in its range, the rest of the
+    /// range is seeked past, so a long deleted run costs two rows.
+    pub fn scan_from_max<'a>(
+        &self,
+        prefix: &[u8],
+        start_user_key: &[u8],
+        at: impl Into<ReadAt<'a>>,
+        max_distinct: usize,
+    ) -> Vec<(Bytes, Option<Bytes>)> {
+        if max_distinct == 0 || !start_user_key.starts_with(prefix) {
+            return Vec::new();
+        }
+
+        let at = at.into();
+        let mut cover = at.cursor();
+        let mut skip = CoveredRun::default();
+        let mut start_user_key = start_user_key;
+        let mut results = Vec::new();
+        let mut last_user_key: Option<Vec<u8>> = None;
+
+        // The sparse-index binary search uses the lowest-version-tagged
+        // internal-key form of the seek point — same trick as
+        // `prefix_start_offset`.
+        let mut entries = self.iter_from(self.user_key_start_offset(start_user_key));
+
+        while let Some((key, value)) = entries.next() {
+            if key.len() < 8 {
+                continue;
+            }
+            let user_key = &key[..key.len() - 8];
+
+            if user_key < start_user_key {
+                continue;
+            }
+            if !user_key.starts_with(prefix) {
+                break;
+            }
+
+            let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
+            let entry_version = !u64::from_be_bytes(ver_bytes);
+            if entry_version > at.version {
+                continue;
+            }
+
+            let same_key = last_user_key
+                .as_ref()
+                .is_some_and(|prev| prev.as_slice() == user_key);
+            if same_key {
+                continue;
+            }
+
+            if max_distinct != usize::MAX {
+                crate::key::debug_assert_prefix_free(last_user_key.as_deref(), user_key);
+            }
+            last_user_key = Some(user_key.to_vec());
+            let hiding = cover.hiding(user_key, entry_version);
+            let user_key_len = key.len() - 8;
+            results.push((key.slice(..user_key_len), value.filter(|_| hiding.is_none())));
             if results.len() >= max_distinct {
                 break;
+            }
+            if let Some(to) = skip.after(hiding, self.max_entry_version()) {
+                start_user_key = to;
+                entries = self.iter_from(self.user_key_start_offset(to));
             }
         }
 
         results
+    }
+
+    /// Binary-search the sparse index for the byte offset of the block that
+    /// could contain `start_user_key`. Sibling of `prefix_start_offset` for
+    /// the case where the caller has a full user key (not just a prefix).
+    pub(super) fn user_key_start_offset(&self, start_user_key: &[u8]) -> usize {
+        let header_size = SST_MAGIC.len() + 4;
+        if self.index.is_empty() {
+            return header_size;
+        }
+        let mut search_key = Vec::with_capacity(start_user_key.len() + 8);
+        search_key.extend_from_slice(start_user_key);
+        search_key.extend_from_slice(&[0u8; 8]);
+        let block_idx = match self
+            .index
+            .binary_search_from(0, &search_key)
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        self.index.offset(block_idx) as usize
+    }
+
+    /// Bounded variant: stop after collecting `max_distinct` user keys. Used
+    /// by the LSM bounded range-scan primitive that powers secondary-index
+    /// `LIMIT N` push-down — cuts an O(prefix_size) per-SST walk down to
+    /// O(N).
+    pub fn scan_prefix_max<'a>(
+        &self,
+        prefix: &[u8],
+        at: impl Into<ReadAt<'a>>,
+        max_distinct: usize,
+    ) -> Vec<(Bytes, Option<Bytes>)> {
+        self.scan_from_max(prefix, prefix, at, max_distinct)
     }
 
     /// Find the byte offset where scanning should start for entries whose

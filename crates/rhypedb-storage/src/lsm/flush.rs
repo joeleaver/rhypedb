@@ -38,11 +38,17 @@ use std::sync::atomic::Ordering;
 
 use crate::crash_inject::{self, Site};
 use crate::memtable::MemTable;
-use crate::sst::{SstReader, SstWriter};
+use crate::sst::{SstRanges, SstReader, SstWriter};
 use crate::wal::{FreshWal, Wal};
 use crate::{Error, Result};
 
 use super::{FailPoint, Levels, LsmCore, PausePoint, discard_sst_tmp};
+
+/// What the SST that `frozen` is flushed to carries beside its entries.
+fn ranges_of(frozen: &MemTable) -> Option<SstRanges> {
+    let tombstones = frozen.tombstones();
+    (!tombstones.is_empty()).then_some(SstRanges { tombstones, version_floor: 0 })
+}
 
 impl LsmCore {
     /// Flush the active memtable to a new SST file, after first flushing any
@@ -138,6 +144,14 @@ impl LsmCore {
         // leaves it so, and the next write retries it (see the module docs).
         self.flush_unfinished.store(true, Ordering::Release);
 
+        // Every row of the WAL up to here is about to be durable in an SST. Its
+        // records must be too, or a power failure (with `sync_on_commit` off)
+        // could keep an SST with a delete beside a WAL with only an older put of
+        // the key, which replays into a newer source and comes back to life.
+        if let Some(wal) = &self.wal {
+            wal.lock().sync_before_flush()?;
+        }
+
         // A memtable a failed flush left frozen goes first: it is older than
         // the active one, and its SST must precede the active one's.
         for frozen in &stranded {
@@ -188,14 +202,7 @@ impl LsmCore {
         if self.in_memory {
             return self.flush_frozen_to_memory(frozen);
         }
-        let sst_id = self
-            .next_sst_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let sst_path = self
-            .config
-            .data_dir
-            .join("sst")
-            .join(format!("{sst_id:08}.sst"));
+        let sst_path = self.next_sst_path();
 
         // A failed write (typically ENOSPC) leaves a partial `.sst.tmp`; unlink
         // it on the error path so retries can't stack them up on a full disk.
@@ -210,7 +217,8 @@ impl LsmCore {
             self.config.block_compression,
             frozen.len(),
         )
-        .inspect_err(discard_tmp)?;
+        .inspect_err(discard_tmp)?
+        .with_ranges(ranges_of(frozen));
         for (key, value) in frozen.iter() {
             writer.add(&key, &value).inspect_err(discard_tmp)?;
         }
@@ -250,7 +258,8 @@ impl LsmCore {
             self.config.zone_extractor.clone(),
             self.config.block_compression,
             frozen.len(),
-        )?;
+        )?
+        .with_ranges(ranges_of(frozen));
         for (key, value) in frozen.iter() {
             writer.add(&key, &value)?;
         }

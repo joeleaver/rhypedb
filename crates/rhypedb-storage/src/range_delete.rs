@@ -92,8 +92,9 @@
 //!   for an empty or all-`FF` prefix, which no exclusive bound can enclose).
 //! - **Bounded scans** (`scan_chunk_raw` and what is built on it) also seek past
 //!   a covered run: in a source whose highest entry version is below the cover,
-//!   the walk returns the covered key it met as a deleted key, then jumps to the
-//!   tombstone's `to`. Hidden entries it walks over instead (in a source holding
+//!   the walk returns the first two covered keys it meets as deleted keys, then
+//!   jumps to the tombstone's `to` (from the second, so that a delete of a single
+//!   row costs no seek). Hidden entries it walks over instead (in a source holding
 //!   something newer than the delete) are returned as deleted keys too. So every
 //!   jump and every hidden entry met takes a place in the window and counts in
 //!   `visited`, and a chunk's work stays bounded however many small ranges were
@@ -244,3 +245,44 @@
 //! whose type is unknown (checked in that order: garbage in a torn tail must stay
 //! a torn tail), and a WAL header of an unknown version, now fail
 //! `open` with `UnsupportedWal` and leave the file alone.
+
+mod cover;
+mod log;
+mod merge;
+mod set;
+mod union;
+
+#[cfg(test)]
+mod tests;
+
+use bytes::Bytes;
+
+pub use cover::ReadAt;
+pub(crate) use cover::{CoverCursor, CoveredRun, ReadCover};
+pub(crate) use log::TombstoneLog;
+pub(crate) use merge::MergedRanges;
+pub(crate) use set::TombstoneSet;
+pub(crate) use union::RangeUnion;
+
+/// Heap bytes a range tombstone costs beyond its two keys, counted into a
+/// memtable's size: the struct itself (two `Bytes` and a version), its bounds
+/// in the set's sorted list, and a dozen or so tree slots.
+pub(crate) const TOMBSTONE_OVERHEAD: usize = 256;
+
+/// One committed range delete: every entry of a user key in `[from, to)` with a
+/// version below `version` is deleted at `version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RangeTombstone {
+    pub(crate) from: Bytes,
+    pub(crate) to: Bytes,
+    pub(crate) version: u64,
+}
+
+/// The smallest key above every key that starts with `prefix`, or `None` when
+/// there is none (an empty prefix, or one of `FF` bytes only).
+pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != 0xFF)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}

@@ -4,18 +4,21 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use crate::bloom::{BloomFilter, HashAlgo};
-use crate::idsum::{META_TAG_OBJECT_IDS, ObjectIdSummary, object_key_ids};
+use crate::idsum::META_TAG_OBJECT_IDS;
 use crate::zone::ZoneMap;
 use crate::{Error, Result};
 
 use super::format::{
     BLOCK_FLAG_LZ4, BLOCK_FLAG_RAW, BLOCK_FRAME_HEADER, ENTRIES_PER_BLOCK, FOOTER_V1_SIZE,
     FOOTER_V2_SIZE, FOOTER_V4_SIZE, MAX_BLOCK_UNCOMP_LEN, META_BLOCK_MIN_SIZE, META_PTR_SIZE,
-    SST_MAGIC, SST_VERSION_MAX, SstFileMeta, TOMBSTONE_MARKER, version_has_meta,
-    version_is_compressed,
+    META_TAG_RANGES, SST_MAGIC, SST_VERSION_MAX, SstFileMeta, TOMBSTONE_MARKER, version_has_meta,
+    version_has_ranges, version_is_compressed,
 };
+use super::ranges::{self, DecodedRanges};
 
 mod lookup;
+mod object_ids;
+mod range_info;
 mod scan;
 mod walk;
 
@@ -117,6 +120,8 @@ pub struct SstReader {
     /// recorded one. Decoded on demand ([`SstReader::object_id_summary`]) so
     /// an open file holds no decoded copy.
     object_ids_range: Option<std::ops::Range<usize>>,
+    /// The range-tombstone section of a v9/v10 file; `None` for older ones.
+    ranges: Option<DecodedRanges>,
     path: PathBuf,
 }
 
@@ -290,6 +295,7 @@ impl SstReader {
 
         // v7/v8 meta block, via the pointer stored just before the v4 footer.
         let mut object_ids_range = None;
+        let mut ranges = None;
         let file_meta = if version_has_meta(version) {
             let footer_start = data.len() - FOOTER_V4_SIZE;
             if footer_start < SST_MAGIC.len() + 4 + META_PTR_SIZE {
@@ -317,6 +323,8 @@ impl SstReader {
                 };
                 if tag == META_TAG_OBJECT_IDS {
                     object_ids_range = Some(meta_offset + start..meta_offset + end);
+                } else if tag == META_TAG_RANGES && version_has_ranges(version) {
+                    ranges = Some(ranges::decode(&m[start..end])?);
                 }
                 pos = end;
             }
@@ -328,6 +336,10 @@ impl SstReader {
         } else {
             None
         };
+
+        if version_has_ranges(version) && ranges.is_none() {
+            return Err(Error::SstCorrupted("range tombstones missing".into()));
+        }
 
         // Locate the index entries (validated once here; read in place later).
         let mut positions = Vec::with_capacity(index_count);
@@ -371,51 +383,11 @@ impl SstReader {
             file_meta,
             mapping,
             object_ids_range,
+            ranges,
             path,
         };
         reader.last_user_key = reader.compute_last_user_key()?;
         Ok(reader)
-    }
-
-    /// The object ids this file holds, by the kind of their newest entry:
-    /// decoded from the meta block when the writer recorded them, otherwise
-    /// (files written before the summary existed) collected by walking just
-    /// this file's object keyspace — the cost every open used to pay for every
-    /// file.
-    pub fn object_id_summary(&self) -> Result<ObjectIdSummary> {
-        if let Some(r) = &self.object_ids_range {
-            return ObjectIdSummary::decode(&self.data[r.clone()]);
-        }
-        let prefix = [crate::key::KeyPrefix::Object as u8, crate::key::SEPARATOR];
-        let mut summary = ObjectIdSummary::default();
-        let mut start = prefix.to_vec();
-        loop {
-            let rows = self.scan_from_max(&prefix, &start, u64::MAX, 4096);
-            let more = rows.len() == 4096;
-            for (key, value) in &rows {
-                if let Some((type_id, object_id)) = object_key_ids(key) {
-                    summary.record(type_id, object_id, value.is_some());
-                }
-            }
-            match rows.last() {
-                Some((last, _)) if more => {
-                    // Smallest key after `last`.
-                    start = last.to_vec();
-                    start.push(0);
-                }
-                _ => break,
-            }
-        }
-        // The walk touched the pages around every object key (about half of a
-        // text-heavy file). It runs once, at open; hand them back rather than
-        // keep them mapped until something else happens to read them.
-        self.release_pages(0, self.data_end);
-        Ok(summary)
-    }
-
-    /// Whether the writer recorded an object-id summary in this file.
-    pub fn has_object_id_summary(&self) -> bool {
-        self.object_ids_range.is_some()
     }
 
     /// Walk the FINAL data block (the sparse index only records each block's

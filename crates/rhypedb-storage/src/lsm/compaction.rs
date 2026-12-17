@@ -2,7 +2,7 @@
 //! GC, inline or on the background worker.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,6 +12,10 @@ use crate::sst::{SstReader, SstWriter};
 use crate::{Error, Result};
 
 use super::{CompactionState, LsmCore, discard_sst_tmp};
+
+mod merge_job;
+
+use merge_job::MergeJob;
 
 impl LsmCore {
     /// Compact ALL SST files into a single new SST (a "major" compaction),
@@ -61,72 +65,34 @@ impl LsmCore {
         // inputs. Confirm data-dir ownership before mutating the SST set.
         self.verify_owner()?;
 
-        // Capture the EXACT set of SSTs being merged from one view of the
-        // sources. `flush()` only ever APPENDS to the SST list, so any SST that
-        // appears after this view is a flush that raced the (lock-free) merge
-        // below and carries committed data we must NEITHER merge NOR delete.
-        // The run is CONTIGUOUS in the oldest→newest order, so the merged
-        // output can take its place without reordering shadowing between files.
-        let (inputs, bottommost, min_snapshot) = {
-            let levels = self.levels();
-            let ssts = &levels.ssts;
-            let run = match scope {
-                CompactionScope::All if ssts.len() >= 2 => 0..ssts.len(),
-                CompactionScope::All => return Ok(false),
-                CompactionScope::Tiered => {
-                    let sizes: Vec<u64> = ssts.iter().map(|s| s.file_size()).collect();
-                    match pick_tiered_run(&sizes, self.config.compact_trigger_ssts) {
-                        Some(run) => run,
-                        None => return Ok(false),
-                    }
-                }
-            };
-            // No SST older than the run: a tombstone at the run's floor then
-            // shadows nothing and can go.
-            let bottommost = run.start == 0;
-            let inputs: Vec<Arc<SstReader>> = ssts[run].to_vec();
-            (inputs, bottommost, self.txn_manager.min_active_snapshot())
+        let Some(job) = self.plan_merge(scope)? else {
+            return Ok(false);
         };
-        let merged_paths: Vec<PathBuf> = inputs.iter().map(|s| s.path().to_path_buf()).collect();
         if self.in_memory {
-            return self.compact_in_memory(inputs, merged_paths, bottommost, min_snapshot);
+            return self.compact_in_memory(job);
         }
 
-        let sst_id = self
-            .next_sst_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let sst_path = self
-            .config
-            .data_dir
-            .join("sst")
-            .join(format!("{sst_id:08}.sst"));
+        let sst_path = self.next_sst_path();
 
         // Compaction writes the WHOLE merged SST before unlinking any input, so
         // on a full disk it fails mid-write. Unlink the partial `.sst.tmp` on
         // that error path — otherwise each retry (the background worker
         // re-triggers) strands another one until a restart's open-time sweep.
         let discard_tmp = |_: &Error| discard_sst_tmp(&sst_path);
-        let key_bound: usize = inputs.iter().map(|s| s.max_entry_count()).sum();
         let mut writer = SstWriter::new_with_key_bound(
             &sst_path,
             self.config.zone_extractor.clone(),
             self.config.block_compression,
-            key_bound,
+            job.key_bound(),
         )
-        .inspect_err(discard_tmp)?;
+        .inspect_err(discard_tmp)?
+        .with_ranges(job.output_ranges());
 
         // Fallible walks: a corrupt block ABORTS the compaction (propagated up)
         // BEFORE the merged SST is published and the inputs are deleted —
         // preserving the inputs. A silently-stopping walk would truncate the
         // merge and then the inputs would be unlinked = permanent data loss.
-        let mut merge = KWayMerge::new(&inputs).inspect_err(discard_tmp)?;
-        let mut gc = VersionGc::new(min_snapshot, bottommost);
-        while let Some((key, value)) = merge.next_entry().inspect_err(discard_tmp)? {
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value).inspect_err(discard_tmp)?;
-            }
-        }
-        drop(merge);
+        job.write_entries(&mut writer).inspect_err(discard_tmp)?;
 
         let meta = writer.finish().inspect_err(discard_tmp)?;
         // CRASH BOUNDARY: merged SST published on disk, but the manifest still
@@ -137,11 +103,12 @@ impl LsmCore {
         // Release our handles on the inputs before they can be deleted: once
         // no `Arc` remains, their mappings are unmapped (and on platforms that
         // refuse to delete a mapped file, the delete can succeed).
-        drop(inputs);
+        let keep_empty = job.keeps_empty_output();
+        let merged_paths = job.into_paths();
 
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
         let mut retire = merged_paths.clone();
-        let new_reader = if meta.entry_count == 0 {
+        let new_reader = if meta.entry_count == 0 && !keep_empty {
             // Everything we merged was compacted away: the empty output is
             // never named, and goes with the inputs.
             retire.push(sst_path.clone());
@@ -179,36 +146,24 @@ impl LsmCore {
     }
 
     /// The in-memory body of [`compact_inner`](Self::compact_inner): the same
-    /// k-way merge and version GC, into an SST held as bytes, spliced in where
+    /// merge, into an SST held as bytes, spliced in where
     /// the run was. The inputs are freed when their last reader lets go.
-    fn compact_in_memory(
-        &self,
-        inputs: Vec<Arc<SstReader>>,
-        merged_paths: Vec<PathBuf>,
-        bottommost: bool,
-        min_snapshot: u64,
-    ) -> Result<bool> {
+    fn compact_in_memory(&self, job: MergeJob) -> Result<bool> {
         let sst_id = self
             .next_sst_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let key_bound: usize = inputs.iter().map(|s| s.max_entry_count()).sum();
         let mut writer = SstWriter::new_in_memory(
             format!("{sst_id:08}.sst"),
             self.config.zone_extractor.clone(),
             self.config.block_compression,
-            key_bound,
-        )?;
-        let mut merge = KWayMerge::new(&inputs)?;
-        let mut gc = VersionGc::new(min_snapshot, bottommost);
-        while let Some((key, value)) = merge.next_entry()? {
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value)?;
-            }
-        }
-        drop(merge);
+            job.key_bound(),
+        )?
+        .with_ranges(job.output_ranges());
+        job.write_entries(&mut writer)?;
         let (meta, reader) = writer.finish_in_memory()?;
+        let output = (meta.entry_count > 0 || job.keeps_empty_output()).then(|| Arc::new(reader));
+        let merged_paths = job.into_paths();
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
-        let output = (meta.entry_count > 0).then(|| Arc::new(reader));
         self.publish_levels(|levels| levels.with_run_replaced(&merged, output));
         Ok(true)
     }

@@ -33,6 +33,12 @@ pub(super) const SST_MAGIC: &[u8; 4] = b"RSST";
 ///   BEFORE the unchanged v4 footer. Lets `LsmTree::open` recover each file's
 ///   max version from the footer instead of walking (and, for v6,
 ///   decompressing) every block of every SST.
+/// - v9 / v10: v7 / v8 respectively, plus a REQUIRED meta section with the
+///   file's range tombstones ([`super::ranges`]). A version of its own, not
+///   just a section, because readers skip sections they don't know: a release
+///   that ignored range tombstones would bring deleted rows back. Written only
+///   in a store that uses range deletes, which makes earlier releases refuse
+///   it (see [`crate::range_delete`]).
 #[cfg_attr(not(test), allow(dead_code))] // named for the format history + tests
 pub(super) const SST_VERSION_V5: u32 = 5;
 pub(super) const SST_VERSION_V6_LZ4: u32 = 6;
@@ -44,12 +50,26 @@ pub(super) const SST_VERSION_UNCOMPRESSED: u32 = 7;
 /// the [`SST_VERSION_V5`] doc comment for the format history.
 pub(super) const SST_VERSION_COMPRESSED: u32 = 8;
 
+/// [`SST_VERSION_UNCOMPRESSED`] with a range-tombstone section.
+pub(super) const SST_VERSION_RANGES_UNCOMPRESSED: u32 = 9;
+
+/// [`SST_VERSION_COMPRESSED`] with a range-tombstone section.
+pub(super) const SST_VERSION_RANGES_COMPRESSED: u32 = 10;
+
 /// Highest SST version this build can read.
-pub(super) const SST_VERSION_MAX: u32 = 8;
+pub(super) const SST_VERSION_MAX: u32 = 10;
 
 /// Whether a file of `version` stores its data region as LZ4 frames.
 pub(super) fn version_is_compressed(version: u32) -> bool {
-    version == SST_VERSION_V6_LZ4 || version == SST_VERSION_COMPRESSED
+    matches!(
+        version,
+        SST_VERSION_V6_LZ4 | SST_VERSION_COMPRESSED | SST_VERSION_RANGES_COMPRESSED
+    )
+}
+
+/// Whether a file of `version` must carry a range-tombstone section.
+pub(super) fn version_has_ranges(version: u32) -> bool {
+    version >= SST_VERSION_RANGES_UNCOMPRESSED
 }
 
 /// Whether a file of `version` carries a meta block.
@@ -61,12 +81,16 @@ pub(super) fn version_has_meta(version: u32) -> bool {
 pub(super) const META_PTR_SIZE: usize = 8 + 4;
 
 /// Meta block payload: `[min_version u64][max_version u64][entry_count u64]`,
-/// then zero or more tagged sections `[tag u8][len u32][payload]` — today
-/// only [`META_TAG_OBJECT_IDS`] (the file's object-id summary, see
-/// [`crate::idsum`]). Readers take the fields they know and skip unknown tags,
+/// then zero or more tagged sections `[tag u8][len u32][payload]`:
+/// [`META_TAG_OBJECT_IDS`] (the file's object-id summary, see
+/// [`crate::idsum`]) and, in v9/v10, [`META_TAG_RANGES`] (see
+/// [`super::ranges`]). Readers take the fields they know and skip unknown tags,
 /// so later versions can append sections; a file without a section is read as
 /// "not recorded", never as "empty".
 pub(super) const META_BLOCK_MIN_SIZE: usize = 8 + 8 + 8;
+
+/// Tag of the range-tombstone section (tag 1 is the object-id summary's).
+pub(super) const META_TAG_RANGES: u8 = 2;
 
 /// v6 per-block frame header: `[flag u8][uncomp_len u32 BE][payload_len u32 BE]`.
 /// Fixed width whether the block is stored raw or LZ4 — keeps the writer offset
@@ -123,10 +147,13 @@ pub(super) const TOMBSTONE_MARKER: u32 = u32::MAX;
 /// emit a sparse-index entry and to compute the block_idx for zone maps.
 pub(super) const ENTRIES_PER_BLOCK: usize = 16;
 
-/// Per-file facts recorded by the writer in the v7/v8 meta block.
+/// Per-file facts recorded by the writer in the meta block (v7 and later).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SstFileMeta {
+    /// Lowest version among the file's entries; 0 in a file without entries.
     pub min_version: u64,
+    /// The highest version the file accounts for: of its entries, and in v9/v10
+    /// of its range tombstones and of the files it was merged from.
     pub max_version: u64,
     pub entry_count: u64,
 }

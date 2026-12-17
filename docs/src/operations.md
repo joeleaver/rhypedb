@@ -221,6 +221,15 @@ Obsolete SSTs are deleted as soon as possible, so one is left only when a delete
 was refused or the process stopped right after a compaction; the open-time log
 and `sst/MANIFEST` (`obsolete` lines) show any that remain.
 
+**Range deletes rule out rolling back.** This concerns programs that embed the
+`rhypedb-storage` crate and call `LsmTree::delete_range`; the rhypedb server does
+not. Once a store has committed its first range delete, releases without range
+deletes refuse to open it (`SST corrupted: unsupported version`), and so they do a
+backup of it, for good, even after compaction has dropped every trace of the
+deletion. They would otherwise take the deletion in the write-ahead log for
+damage and drop every commit from there on. A store that has never deleted a range
+can be rolled back as before.
+
 **Copying a data directory.** Copy it whole, with `LOCK`, preserving modification
 times (`cp -a`, `rsync -a`), or use [backups](backup-recovery.md).
 

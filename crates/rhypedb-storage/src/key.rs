@@ -117,6 +117,13 @@ pub(crate) fn debug_assert_prefix_free(prev: Option<&[u8]>, next: &[u8]) {
     );
 }
 
+/// The user key and the version in an internal key (see [`InternalKey`]), which
+/// must be at least the version's 8 bytes long.
+pub(crate) fn split_internal_key(internal_key: &[u8]) -> (&[u8], u64) {
+    let (user_key, suffix) = internal_key.split_at(internal_key.len() - 8);
+    (user_key, !u64::from_be_bytes(suffix.try_into().expect("8 bytes")))
+}
+
 /// Encodes an internal key with a version suffix for MVCC.
 ///
 /// Format: `<user_key><version_u64_be>`

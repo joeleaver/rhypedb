@@ -24,6 +24,11 @@ pub enum RecordType {
     /// unterminated trailing batch is discarded rather than applied as a
     /// partial transaction. Never carried into the rebuilt memtable.
     Commit = 3,
+    /// A range delete: the key holds the range's inclusive start, the value its
+    /// exclusive end. Releases that don't know this type take it for a torn
+    /// tail and truncate the WAL at it, so a store writes one only once it is
+    /// marked as unreadable for them (see [`crate::range_delete`]).
+    RangeDelete = 4,
 }
 
 impl TryFrom<u8> for RecordType {
@@ -33,7 +38,8 @@ impl TryFrom<u8> for RecordType {
             1 => Ok(Self::Put),
             2 => Ok(Self::Delete),
             3 => Ok(Self::Commit),
-            _ => Err(Error::WalCorrupted(format!("unknown record type: {v}"))),
+            4 => Ok(Self::RangeDelete),
+            _ => Err(Error::UnsupportedWal(format!("unknown record type {v}"))),
         }
     }
 }
@@ -107,7 +113,6 @@ impl WalRecord {
 
         let stored_crc = u32::from_be_bytes(data[0..4].try_into().unwrap());
         let version = u64::from_be_bytes(data[4..12].try_into().unwrap());
-        let record_type = RecordType::try_from(data[12])?;
         let key_len = u32::from_be_bytes(data[13..17].try_into().unwrap()) as usize;
         let value_len = u32::from_be_bytes(data[17..21].try_into().unwrap()) as usize;
 
@@ -122,6 +127,11 @@ impl WalRecord {
                 "CRC mismatch: stored={stored_crc:#x}, computed={computed_crc:#x}"
             )));
         }
+
+        // Only now: a type this release doesn't know in a record whose CRC is
+        // right was written by a newer release and is an error, while garbage
+        // in a torn tail must stay a torn tail.
+        let record_type = RecordType::try_from(data[12])?;
 
         let key = Bytes::copy_from_slice(&data[HEADER_SIZE..HEADER_SIZE + key_len]);
         let value =
@@ -146,6 +156,17 @@ impl WalRecord {
 /// replayed with old per-record semantics. The trailing byte is a format
 /// version for future evolution.
 const WAL_MAGIC: &[u8; 8] = b"RHYPWAL\x01";
+
+/// Refuse a file whose header is the magic with a format byte this release
+/// doesn't know: a newer release wrote it. (Without this it would pass for a
+/// legacy file, replay as empty and be replaced.)
+fn check_format(head: &[u8]) -> Result<()> {
+    let (name, version) = WAL_MAGIC.split_at(WAL_MAGIC.len() - 1);
+    if head.len() >= WAL_MAGIC.len() && head.starts_with(name) && head[name.len()] != version[0] {
+        return Err(Error::UnsupportedWal(format!("unknown format {}", head[name.len()])));
+    }
+    Ok(())
+}
 
 /// Append-only write-ahead log.
 pub struct Wal {
@@ -185,7 +206,10 @@ impl Wal {
         let mut f = File::open(path)?;
         let mut head = [0u8; 8];
         match f.read_exact(&mut head) {
-            Ok(()) => Ok(&head != WAL_MAGIC),
+            Ok(()) => {
+                check_format(&head)?;
+                Ok(&head != WAL_MAGIC)
+            }
             // Fewer than 8 bytes: empty or a torn header — empty is not legacy,
             // and a sub-8-byte non-empty file can't be a valid magic, so treat a
             // non-empty short file as legacy (it predates framing).
@@ -208,7 +232,19 @@ impl Wal {
         writes: &[(Bytes, Option<Bytes>)],
         commit_version: u64,
     ) -> Result<()> {
-        if writes.is_empty() {
+        self.append_commit(writes, &[], commit_version)
+    }
+
+    /// [`append_txn`](Self::append_txn) for a transaction that may also delete
+    /// ranges (`[from, to)` pairs): their records go first and count in the
+    /// footer like any other.
+    pub(crate) fn append_commit(
+        &mut self,
+        writes: &[(Bytes, Option<Bytes>)],
+        ranges: &[(Bytes, Bytes)],
+        commit_version: u64,
+    ) -> Result<()> {
+        if writes.is_empty() && ranges.is_empty() {
             return Ok(());
         }
         let mut buf = Vec::with_capacity(
@@ -216,9 +252,13 @@ impl Wal {
                 .iter()
                 .map(|(k, v)| HEADER_SIZE + k.len() + v.as_ref().map_or(0, |v| v.len()))
                 .sum::<usize>()
+                + ranges.iter().map(|(f, t)| HEADER_SIZE + f.len() + t.len()).sum::<usize>()
                 + HEADER_SIZE
                 + 8,
         );
+        for (from, to) in ranges {
+            encode_record_into(&mut buf, RecordType::RangeDelete, commit_version, from, to);
+        }
         for (key, value) in writes {
             let (record_type, val): (RecordType, &[u8]) = match value {
                 Some(v) => (RecordType::Put, v),
@@ -227,7 +267,7 @@ impl Wal {
             encode_record_into(&mut buf, record_type, commit_version, key, val);
         }
         // Footer LAST: version = commit_version, empty key, value = data count.
-        let count = (writes.len() as u64).to_be_bytes();
+        let count = ((writes.len() + ranges.len()) as u64).to_be_bytes();
         encode_record_into(&mut buf, RecordType::Commit, commit_version, &[], &count);
 
         self.writer.write_all(&buf)?;
@@ -249,6 +289,17 @@ impl Wal {
         self.writer.get_ref().sync_all()?;
         // CRASH BOUNDARY: the txn's WAL records are fully durable on the platter.
         crash_inject::hit(Site::WalAfterFsync);
+        Ok(())
+    }
+
+    /// Make everything appended so far durable, for a flush about to publish
+    /// SSTs holding the same rows: with `sync_on_commit` off, a power failure
+    /// could otherwise keep such an SST but only an older part of the WAL,
+    /// whose rows would replay into a source newer than the SST. (No crash
+    /// points of its own: to a crash of the process this changes nothing.)
+    pub(crate) fn sync_before_flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
         Ok(())
     }
 
@@ -314,6 +365,7 @@ impl Wal {
         let mut data = Vec::new();
         reader.read_to_end(&mut data)?;
 
+        check_format(&data)?;
         // Detect framing from the magic header; skip it before decoding records.
         let framed = data.len() >= WAL_MAGIC.len() && &data[..WAL_MAGIC.len()] == WAL_MAGIC;
         let mut offset = if framed { WAL_MAGIC.len() } else { 0 };

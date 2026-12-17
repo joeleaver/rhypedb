@@ -156,6 +156,7 @@ fn classify_storage(e: &rhypedb_storage::Error) -> ErrorClass {
         S::WriteConflict => ErrorClass::Conflict,
         S::Io(_)
         | S::WalCorrupted(_)
+        | S::UnsupportedWal(_)
         | S::SstCorrupted(_)
         // A raw storage miss reaching a caller is an engine bug: user-facing
         // misses are `ObjectNotFound` / `TypeNotFound`.

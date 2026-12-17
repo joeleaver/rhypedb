@@ -3,6 +3,7 @@ use bytes::Bytes;
 use crate::Result;
 use crate::key::InternalKey;
 use crate::memtable::MemValue;
+use crate::range_delete::{CoverCursor, ReadAt};
 use crate::sst::format::TOMBSTONE_MARKER;
 
 use super::SstReader;
@@ -141,14 +142,19 @@ impl SstReader {
     /// passes them sorted by user key.
     ///
     /// Returns one entry per input in the same order:
-    /// - `None` — needle is not in this SST (look in older layers).
+    /// - `None` — needle is not in this SST, or a range tombstone hides it here
+    ///   (look in older layers).
     /// - `Some(None)` — tombstone is the latest visible version.
     /// - `Some(Some(bytes))` — put is the latest visible version.
-    pub fn multi_get_versioned(
+    pub fn multi_get_versioned<'a>(
         &self,
         sorted_user_keys: &[&[u8]],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
     ) -> Result<Vec<Option<MemValue>>> {
+        let at = at.into();
+        let version = at.version;
+        let mut cover = at.cursor();
+        let max_entry_version = self.max_entry_version();
         let n = sorted_user_keys.len();
         let mut out: Vec<Option<MemValue>> = vec![None; n];
         if n == 0 || self.index.is_empty() {
@@ -174,11 +180,13 @@ impl SstReader {
         let mut block_floor = 0usize;
         for i in order {
             let needle = sorted_user_keys[i];
-            if !self.might_contain(needle) {
+            if cover.hiding(needle, max_entry_version).is_some() || !self.might_contain(needle) {
                 continue;
             }
             let (found, block_idx) = self.point_lookup_from(needle, version, block_floor)?;
-            out[i] = found;
+            out[i] = found
+                .filter(|(v, _)| cover.hiding(needle, *v).is_none())
+                .map(|(_, value)| value);
             block_floor = block_idx;
         }
         Ok(out)
@@ -213,11 +221,12 @@ impl SstReader {
     /// user key (the newest visible version), tombstones preserved as
     /// `Some(None)` in the returned vector so layer merging can suppress
     /// older puts.
-    pub fn multi_scan_prefix_versioned(
+    pub fn multi_scan_prefix_versioned<'a>(
         &self,
         sorted_prefixes: &[&[u8]],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
     ) -> Vec<Vec<(Bytes, MemValue)>> {
+        let at = at.into();
         let n = sorted_prefixes.len();
         let mut out: Vec<Vec<(Bytes, MemValue)>> = (0..n).map(|_| Vec::new()).collect();
         if n == 0 || self.index.is_empty() {
@@ -230,11 +239,15 @@ impl SstReader {
         // are disjoint, so a per-prefix scan returns identical results.
         if self.compressed() {
             for (i, prefix) in sorted_prefixes.iter().enumerate() {
-                out[i] = self.scan_prefix(prefix, version);
+                out[i] = self.scan_prefix(prefix, at);
             }
             return out;
         }
 
+        let mut cover = at.cursor();
+        let max_entry_version = self.max_entry_version();
+        // The prefix last tested for being hidden as a whole.
+        let mut tested = usize::MAX;
         let data_end = self.data_end;
         let mut i = 0usize;
         let mut pos = 0usize;
@@ -244,6 +257,14 @@ impl SstReader {
 
         while i < n {
             let prefix = sorted_prefixes[i];
+            if tested != i {
+                tested = i;
+                if cover.hides_prefix(prefix, max_entry_version) {
+                    i += 1;
+                    last_user_key = None;
+                    continue;
+                }
+            }
 
             // Seed cursor at the first prefix's starting block.
             if !seeded {
@@ -294,11 +315,11 @@ impl SstReader {
                 let entry_ver = !u64::from_be_bytes(
                     self.data[key_end - 8..key_end].try_into().unwrap(),
                 );
-                if entry_ver <= version {
+                if entry_ver <= at.version {
                     let same_key = last_user_key
                         .as_ref()
                         .is_some_and(|prev| prev.as_slice() == entry_user);
-                    if !same_key {
+                    if !same_key && cover.hiding(entry_user, entry_ver).is_none() {
                         last_user_key = Some(entry_user.to_vec());
                         let value = if is_tomb {
                             None
@@ -331,7 +352,18 @@ impl SstReader {
     /// Find the latest visible version of a user key at the given snapshot version.
     /// Scans through versioned entries to find the newest version <= snapshot.
     pub fn get_versioned(&self, user_key: &[u8], version: u64) -> Result<Option<MemValue>> {
-        if self.index.is_empty() {
+        self.get_under(user_key, version, &mut CoverCursor::none())
+    }
+
+    /// [`get_versioned`](Self::get_versioned) that finds nothing where a range
+    /// tombstone of `cover` hides what the file holds for the key.
+    pub(crate) fn get_under(
+        &self,
+        user_key: &[u8],
+        version: u64,
+        cover: &mut CoverCursor<'_>,
+    ) -> Result<Option<MemValue>> {
+        if self.index.is_empty() || cover.hiding(user_key, self.max_entry_version()).is_some() {
             return Ok(None);
         }
 
@@ -340,10 +372,12 @@ impl SstReader {
         if !self.might_contain(user_key) {
             return Ok(None);
         }
-        Ok(self.point_lookup_from(user_key, version, 0)?.0)
+        let (found, _) = self.point_lookup_from(user_key, version, 0)?;
+        Ok(found.filter(|(v, _)| cover.hiding(user_key, *v).is_none()).map(|(_, value)| value))
     }
 
-    /// The newest entry of `user_key` with version `<= version`, searching
+    /// The newest entry of `user_key` with version `<= version`, as its version
+    /// and value, searching
     /// sparse-index blocks from `block_floor` on. Also returns the block the
     /// search started in, so a batch caller probing needles in seek-key order
     /// can pass it as the next needle's floor.
@@ -367,7 +401,7 @@ impl SstReader {
         user_key: &[u8],
         version: u64,
         block_floor: usize,
-    ) -> Result<(Option<MemValue>, usize)> {
+    ) -> Result<(Option<(u64, MemValue)>, usize)> {
         let lo = InternalKey::new(user_key, version);
         let lo = lo.as_bytes();
         let hi = InternalKey::new(user_key, 0); // !0 = FF×8: user_key's largest internal key
@@ -416,12 +450,10 @@ impl SstReader {
                 if key_len == own_len {
                     // In range and exactly user_key's length: one of its own
                     // entries, and the newest with version <= `version`.
-                    let found = if is_tombstone {
-                        Some(None)
-                    } else {
-                        Some(Some(blk.slice(value_start..value_end)))
-                    };
-                    return Ok((found, block_idx));
+                    let suffix = key[own_len - 8..].try_into().expect("8 bytes");
+                    let found = !u64::from_be_bytes(suffix);
+                    let value = (!is_tombstone).then(|| blk.slice(value_start..value_end));
+                    return Ok((Some((found, value)), block_idx));
                 }
             }
             bi += 1;
