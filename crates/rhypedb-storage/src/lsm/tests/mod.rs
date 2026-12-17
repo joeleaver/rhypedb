@@ -8,6 +8,7 @@ mod concurrency;
 mod failed_flush;
 mod keys_and_snapshots;
 mod manifest;
+mod range_delete;
 mod recovery;
 mod rollback;
 mod statements;
