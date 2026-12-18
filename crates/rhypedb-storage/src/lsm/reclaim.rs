@@ -95,8 +95,8 @@ impl LsmCore {
             self.signal_compaction();
         } else if let Err(e) = self.compact_tiered() {
             eprintln!(
-                "rhypedb: a compaction in {} failed ({e}); it is retried after \
-                 the next flush",
+                "rhypedb: a compaction in {} failed ({e}); it is retried at the \
+                 next flush or transaction end",
                 self.config.data_dir.display()
             );
         }

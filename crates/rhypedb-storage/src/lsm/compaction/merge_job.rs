@@ -128,6 +128,9 @@ struct Hidden<'a> {
     /// The run whose ranges `run_ranges` holds.
     run: std::ops::Range<usize>,
     run_ranges: RangeUnion,
+    /// The bytes of each SST that `run_ranges` hide, as far as asked: each is
+    /// looked up once while the ranges stay the same.
+    hidden: Vec<Option<u64>>,
 }
 
 impl<'a> Hidden<'a> {
@@ -143,7 +146,8 @@ impl<'a> Hidden<'a> {
                 ranges
             })
             .collect();
-        Self { ssts, settled, run: 0..0, run_ranges: RangeUnion::default() }
+        let hidden = vec![None; ssts.len()];
+        Self { ssts, settled, run: 0..0, run_ranges: RangeUnion::default(), hidden }
     }
 
     /// The start of the nearest older files, `ssts[start..run.start]`, that
@@ -155,11 +159,15 @@ impl<'a> Hidden<'a> {
         if self.run.end != run.end || self.run.start < run.start {
             self.run = run.end..run.end;
             self.run_ranges = RangeUnion::default();
+            self.hidden.fill(None);
         }
         while self.run.start > run.start {
             self.run.start -= 1;
-            for (from, to) in self.settled[self.run.start].iter() {
-                self.run_ranges.insert(from.clone(), to.clone());
+            if !self.settled[self.run.start].is_empty() {
+                for (from, to) in self.settled[self.run.start].iter() {
+                    self.run_ranges.insert(from.clone(), to.clone());
+                }
+                self.hidden.fill(None);
             }
         }
         if self.run_ranges.is_empty() {
@@ -168,9 +176,11 @@ impl<'a> Hidden<'a> {
         let (mut hidden, mut size) = (0u64, 0u64);
         for start in (0..run.start).rev() {
             let sst = &self.ssts[start];
-            for (from, to) in self.run_ranges.iter() {
-                hidden = hidden.saturating_add(sst.size_between(from, to));
-            }
+            let ranges = &self.run_ranges;
+            let in_sst = *self.hidden[start].get_or_insert_with(|| {
+                ranges.iter().fold(0u64, |n, (from, to)| n.saturating_add(sst.size_between(from, to)))
+            });
+            hidden = hidden.saturating_add(in_sst);
             size = size.saturating_add(sst.file_size());
             if hidden.saturating_mul(2) >= size {
                 return Some(start);

@@ -234,6 +234,10 @@ impl LsmCore {
     }
 
     /// Abort a transaction.
+    ///
+    /// If its snapshot was what kept range-deleted rows on disk, this starts
+    /// the compaction that drops them: on the background worker, or here when
+    /// `background_compaction` is off (see `reclaim`).
     pub fn abort(&self, txn: &mut Transaction) {
         self.txn_manager.abort(txn);
         self.reclaim_if_due();
