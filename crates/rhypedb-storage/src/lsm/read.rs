@@ -180,8 +180,8 @@ impl LsmCore {
             if remaining.is_empty() {
                 break;
             }
-            // Range prune: skip SSTs whose [first_user_key, last_user_key]
-            // doesn't overlap the batch. For 20 SSTs created by sequential
+            // Range prune: skip SSTs whose span of internal keys can't hold
+            // an entry of any needle. For 20 SSTs created by sequential
             // memtable flushes, most have non-overlapping ranges — pruning
             // cuts ~90% of per-needle bloom calls on a typical traversal.
             let keys: Vec<&[u8]> = remaining.iter().map(|(_, k)| *k).collect();
