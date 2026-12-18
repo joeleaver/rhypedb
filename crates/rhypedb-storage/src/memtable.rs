@@ -131,14 +131,16 @@ impl MemTable {
         self.map.iter().map(|e| (e.key().clone(), e.value().clone()))
     }
 
-    /// Like `scan_prefix_max`, but begins emitting at the first user_key
-    /// `>= start_user_key` (within the `prefix` range) instead of at the
-    /// prefix's natural start. Powers seek-then-scan range queries on a
-    /// secondary index: skip everything below the predicate's lower bound,
-    /// then take the next N matches.
+    /// The first `max_distinct` user keys under `prefix` at or after
+    /// `start_user_key`, each with its newest version visible at `version`, in
+    /// internal-key order. Powers seek-then-scan range queries on a secondary
+    /// index: skip everything below the predicate's lower bound, then take the
+    /// next N matches.
     ///
     /// `start_user_key` must itself begin with `prefix`; if it doesn't the
-    /// scan returns nothing.
+    /// scan returns nothing. A bounded scan (`max_distinct` below
+    /// `usize::MAX`) needs a prefix-free keyspace under `prefix` (see
+    /// [`crate::key::debug_assert_prefix_free`]); an unbounded one takes any.
     pub fn scan_from_max(
         &self,
         prefix: &[u8],
@@ -149,25 +151,26 @@ impl MemTable {
         if max_distinct == 0 || !start_user_key.starts_with(prefix) {
             return Vec::new();
         }
-        // Same skip-list seek trick as scan_prefix_max — version u64::MAX
-        // gives the lowest sort position for `start_user_key`.
-        let scan_start = InternalKey::new(start_user_key, u64::MAX);
-        let scan_bytes = Bytes::copy_from_slice(scan_start.as_bytes());
+        // Version u64::MAX gives `start_user_key`'s lowest sort position.
+        let seek = InternalKey::new(start_user_key, u64::MAX).into_bytes();
 
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
+        let mut results: Vec<(Bytes, MemValue)> = Vec::new();
+        let mut taken = crate::key::TakenKeys::default();
 
-        for entry in self.map.range(scan_bytes..) {
+        for entry in self.map.range(seek..) {
             let key = entry.key();
-            if key.len() < 8 {
+            let Some(user_key_len) = key.len().checked_sub(8) else {
                 continue;
-            }
-            let user_key = &key[..key.len() - 8];
+            };
+            let user_key = &key[..user_key_len];
 
-            // Internal keys are `user_key ‖ inverted version`, so a SHORTER user key
-            // that is a prefix of `start_user_key` can sort after the seek point: a
-            // resumed scan starting at `hw\0` would otherwise re-read `hw` itself (the
-            // previous chunk's high-water key). Same guard as `SstReader::scan_from_max`.
+            // Internal keys are `user_key ‖ inverted version`, so a SHORTER key
+            // that is a prefix of `start_user_key` sorts among the keys that
+            // extend `start_user_key`: `k`'s entries (`k‖FF…`) lie among those
+            // under `k\xff`. Such a key is below the range, not past it, and the
+            // walk goes on. Only a key above the range is past it: every entry
+            // after one is above the range too. Same rule as
+            // `SstReader::scan_from_max`.
             if user_key < start_user_key {
                 continue;
             }
@@ -175,82 +178,20 @@ impl MemTable {
                 break;
             }
 
-            let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
+            let ver_bytes: [u8; 8] = key[user_key_len..].try_into().unwrap();
             let entry_version = !u64::from_be_bytes(ver_bytes);
             if entry_version > version {
                 continue;
             }
-
-            let same_key = last_user_key
-                .as_ref()
-                .is_some_and(|prev| prev.as_slice() == user_key);
-            if same_key {
+            if taken.is_taken(&results, key) {
                 continue;
             }
-
             if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last_user_key.as_deref(), user_key);
+                let last = results.last().map(|(k, _)| k.as_ref());
+                crate::key::debug_assert_prefix_free(last, user_key);
             }
-            last_user_key = Some(user_key.to_vec());
-            results.push((Bytes::copy_from_slice(user_key), entry.value().clone()));
-            if results.len() >= max_distinct {
-                break;
-            }
-        }
-
-        results
-    }
-
-    /// Same as `scan_prefix` but stops after collecting `max_distinct` user
-    /// keys. Used by bounded range scans for `LIMIT N` push-down — capping
-    /// per-layer emission turns an O(prefix_size) walk into O(N) without
-    /// breaking layer-merge correctness when the caller can tolerate
-    /// occasional shadow effects (e.g. secondary-index workloads where
-    /// updates are rare relative to the prefix size).
-    pub fn scan_prefix_max(
-        &self,
-        prefix: &[u8],
-        version: u64,
-        max_distinct: usize,
-    ) -> Vec<(Bytes, MemValue)> {
-        if max_distinct == 0 {
-            return Vec::new();
-        }
-        let scan_start = InternalKey::new(prefix, u64::MAX);
-        let scan_bytes = Bytes::copy_from_slice(scan_start.as_bytes());
-
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
-
-        for entry in self.map.range(scan_bytes..) {
-            let key = entry.key();
-            if key.len() < 8 {
-                continue;
-            }
-            let user_key = &key[..key.len() - 8];
-
-            if !user_key.starts_with(prefix) {
-                break;
-            }
-
-            let ver_bytes: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
-            let entry_version = !u64::from_be_bytes(ver_bytes);
-            if entry_version > version {
-                continue;
-            }
-
-            let same_key = last_user_key
-                .as_ref()
-                .is_some_and(|prev| prev.as_slice() == user_key);
-            if same_key {
-                continue;
-            }
-
-            if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last_user_key.as_deref(), user_key);
-            }
-            last_user_key = Some(user_key.to_vec());
-            results.push((Bytes::copy_from_slice(user_key), entry.value().clone()));
+            // Zero-copy: the user key is a slice of the skiplist's own key.
+            results.push((key.slice(..user_key_len), entry.value().clone()));
             if results.len() >= max_distinct {
                 break;
             }
@@ -288,49 +229,12 @@ impl MemTable {
         summary
     }
 
-    /// Scan for all entries whose user key starts with `prefix`, visible at `version`.
-    /// Returns (user_key, value) pairs, deduplicated to the latest visible version per key.
+    /// Scan for all entries whose user key starts with `prefix`, visible at
+    /// `version`. Returns (user_key, value) pairs, one per key at its latest
+    /// visible version, in internal-key order (see
+    /// [`scan_from_max`](Self::scan_from_max)).
     pub fn scan_prefix(&self, prefix: &[u8], version: u64) -> Vec<(Bytes, MemValue)> {
-        // Build the scan start: prefix with version u64::MAX (lowest sort position for prefix).
-        let scan_start = InternalKey::new(prefix, u64::MAX);
-        let scan_bytes = Bytes::copy_from_slice(scan_start.as_bytes());
-
-        let mut results: Vec<(Bytes, MemValue)> = Vec::new();
-
-        for entry in self.map.range(scan_bytes..) {
-            let key = entry.key();
-            if key.len() < 8 {
-                continue;
-            }
-            let user_key_len = key.len() - 8;
-            let user_key = &key[..user_key_len];
-
-            // Stop if past the prefix range.
-            if !user_key.starts_with(prefix) {
-                break;
-            }
-
-            // Decode version.
-            let ver_bytes: [u8; 8] = key[user_key_len..].try_into().unwrap();
-            let entry_version = !u64::from_be_bytes(ver_bytes);
-
-            // Skip if not visible at requested version.
-            if entry_version > version {
-                continue;
-            }
-
-            // Deduplicate: only take the first (latest) visible version per
-            // user key. Versions of a key are adjacent and newest first, so
-            // the last emitted key is the only one an entry can repeat.
-            if results.last().is_some_and(|(prev, _)| prev.as_ref() == user_key) {
-                continue;
-            }
-
-            // Zero-copy: the user key is a slice of the skiplist's own key.
-            results.push((key.slice(..user_key_len), entry.value().clone()));
-        }
-
-        results
+        self.scan_from_max(prefix, prefix, version, usize::MAX)
     }
 }
 

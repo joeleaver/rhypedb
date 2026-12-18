@@ -123,6 +123,54 @@ pub(crate) fn follows_its_extension(prev: Option<&[u8]>, next: &[u8]) -> bool {
     prev.is_some_and(|p| p.len() > next.len() && p.starts_with(next))
 }
 
+/// Tells a scan that walks entries in internal order whether it has already
+/// taken a user key, so it keeps one row per key: the first visible version
+/// it meets, which is the newest.
+///
+/// A key's versions are usually adjacent, but not always: an entry of another
+/// key whose bytes fall among the version suffixes sorts between two of them.
+/// It can be an extension of the key (`k‖FF×7‖FB` lands between `k`'s versions
+/// 5, `k‖FF×7‖FA`, and 3, `k‖FF×7‖FC`), or a shorter key whose own version
+/// suffix continues it (`a` at version 1, `a‖FF×7‖FE`, lands between `a\xff`'s
+/// versions 512, `a‖FF×7‖FD‖FF`, and 2, `a‖FF×8‖FD`). So comparing with the
+/// last row taken would take a key twice, the second time at an older version.
+///
+/// A key's entries all lie in `[key ‖ 00×8, key ‖ FF×8]`. `TakenKeys` keeps the
+/// taken keys whose range the walk is still in (each a prefix of the current
+/// entry's internal key, so a handful at most, one in a prefix-free keyspace)
+/// and drops one as soon as the walk is past its range, as compaction's
+/// `VersionGc` does (GH #27).
+#[derive(Debug, Default)]
+pub(crate) struct TakenKeys {
+    /// Indexes into the caller's rows whose keys' ranges are still open.
+    open: Vec<usize>,
+}
+
+impl TakenKeys {
+    /// Whether `rows` already holds the user key of `internal_key`, the
+    /// walk's current entry. If not, that key is taken to be the next row the
+    /// caller pushes. Entries must come in internal order; the caller may
+    /// leave out any it skips (invisible versions, keys outside its range).
+    pub(crate) fn is_taken<V>(&mut self, rows: &[(Bytes, V)], internal_key: &[u8]) -> bool {
+        let user_key = &internal_key[..internal_key.len() - 8];
+        self.open.retain(|&row| {
+            let key = rows[row].0.as_ref();
+            // Still at or before `key ‖ FF×8`, the last of `key`'s entries?
+            // The walk has met `key`, so `internal_key` is at or after its
+            // first entry and below it only if it starts with `key`.
+            internal_key.starts_with(key) && {
+                let rest = &internal_key[key.len()..];
+                rest.len() <= 8 || rest[..8] != [0xFF; 8]
+            }
+        });
+        if self.open.iter().any(|&row| rows[row].0.as_ref() == user_key) {
+            return true;
+        }
+        self.open.push(rows.len());
+        false
+    }
+}
+
 /// Encodes an internal key with a version suffix for MVCC.
 ///
 /// Format: `<user_key><version_u64_be>`
