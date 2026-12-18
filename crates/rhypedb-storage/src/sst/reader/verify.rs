@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use crate::sst::format::{ENTRIES_PER_BLOCK, SST_MAGIC};
+use crate::sst::format::{ENTRIES_PER_BLOCK, INTERNAL_KEY_SUFFIX, SST_MAGIC};
 use crate::{Error, Result};
 
 use super::{SparseIndex, SstReader};
@@ -75,7 +75,7 @@ impl SparseIndex {
 
 impl SstReader {
     /// Check the parts of the file against each other, and read the first and
-    /// last user keys.
+    /// last internal keys.
     pub(super) fn verify(&mut self) -> Result<()> {
         let blocks = self.index.len();
         if blocks == 0 && self.data_end != SST_MAGIC.len() + 4 {
@@ -94,36 +94,41 @@ impl SstReader {
         }
 
         if blocks > 0 {
-            self.first_user_key = self.read_first_user_key();
-            self.last_user_key = Some(self.read_last_user_key()?);
+            self.first_key = self.read_first_key();
+            self.last_key = Some(self.read_last_key()?);
         }
-        // A filter that misses a key the file has would hide others too.
-        for key in [&self.first_user_key, &self.last_user_key].into_iter().flatten() {
-            if !self.might_contain(key) {
+        // A filter that misses a key the file has would hide others too. Both
+        // keys passed a block walk, which checks they hold a version.
+        for key in [&self.first_key, &self.last_key].into_iter().flatten() {
+            if !self.might_contain(&key[..key.len() - INTERNAL_KEY_SUFFIX]) {
                 return Err(corrupt("bloom filter does not know a key of the file"));
             }
         }
         Ok(())
     }
 
-    /// The first block's first user key, or `None` if the block can't be read
-    /// or the index gives another key for it. That is not an error yet: the
-    /// rest of the file can be read, and a read that needs the block gets one.
-    fn read_first_user_key(&self) -> Option<Bytes> {
+    /// The first block's first internal key, or `None` if the block can't be
+    /// read or the index gives another key for it. That is not an error yet:
+    /// the rest of the file can be read, and a read that needs the block gets
+    /// one.
+    fn read_first_key(&self) -> Option<Bytes> {
         let mut block = self.walk_block(0).ok()?;
-        let entry = block.next().ok()??;
-        // The index has the same key, and needs no block kept in memory for it.
-        Some(self.index.key_bytes(0).slice(..block.user_key(&entry).len()))
+        block.next().ok()??;
+        // The walk checked that the index has the same key, and the index needs
+        // no block kept in memory for it.
+        Some(self.index.key_bytes(0))
     }
 
-    /// The last user key, from a walk of the final block: the sparse index only
-    /// records each block's first key.
-    fn read_last_user_key(&self) -> Result<Bytes> {
+    /// The last internal key, from a walk of the final block: the sparse index
+    /// only records each block's first key. Copied, so that a compressed
+    /// file's decompressed block isn't kept alive for it.
+    fn read_last_key(&self) -> Result<Bytes> {
         let mut block = self.walk_block(self.index.len() - 1)?;
         let mut last = None;
         while let Some(entry) = block.next()? {
             last = Some(entry);
         }
-        last.map(|entry| block.user_key_bytes(&entry)).ok_or_else(|| corrupt("last block holds no entry"))
+        last.map(|entry| Bytes::copy_from_slice(block.key(&entry)))
+            .ok_or_else(|| corrupt("last block holds no entry"))
     }
 }

@@ -5,6 +5,7 @@ use crate::Result;
 use crate::idsum::{OBJECT_KEY_LEN, ObjectIdSummary, object_key_ids};
 use crate::key::{KeyPrefix, SEPARATOR};
 use crate::range_delete::{ReadAt, ReadCover, prefix_end};
+use crate::sst::format::INTERNAL_KEY_SUFFIX;
 
 use super::SstReader;
 
@@ -35,17 +36,21 @@ impl SstReader {
         // No last key: the file has no entries, and nothing to walk. No first
         // key: its first block is damaged. The walk then reports it if the
         // object keys start there, and is right without it if they don't.
-        if let (Some(cover), Some(last)) = (cover, &self.last_user_key) {
+        if let (Some(cover), Some(last)) = (cover, &self.last_key) {
             let end = prefix_end(&OBJECTS).expect("not all FF");
-            // In raw order a key can follow its own extensions, or precede them
-            // when they go on with FF. So the smallest user key may be a prefix
-            // of the first entry's (an object key is `OBJECT_KEY_LEN` long), and
-            // the largest may be the last entry's and more.
-            let first = match &self.first_user_key {
-                Some(first) => &first[..first.len().min(OBJECT_KEY_LEN)],
+            // The bounds are internal keys (GH #143), where a key can follow
+            // its own extensions. So the smallest user key may be a prefix of
+            // the first entry's (an object key is `OBJECT_KEY_LEN` long). Every
+            // user key is at most the last internal key, which a user key that
+            // extends it with 0x00 exceeds.
+            let first = match &self.first_key {
+                Some(first) => {
+                    let user_key = &first[..first.len().saturating_sub(INTERNAL_KEY_SUFFIX)];
+                    &user_key[..user_key.len().min(OBJECT_KEY_LEN)]
+                }
                 None => &OBJECTS[..],
             };
-            let last = [last.as_ref(), &[0xFF; 9]].concat();
+            let last = [last.as_ref(), &[0x00]].concat();
             let (from, to) = (first.max(&OBJECTS), last.as_slice().min(&end));
             if from <= to && cover.reaches(from, to, self.min_entry_version()) {
                 return self.walk_object_ids(ReadAt::new(version, Some(cover)));

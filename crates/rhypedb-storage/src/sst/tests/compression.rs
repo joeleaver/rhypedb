@@ -45,8 +45,8 @@ fn assert_v5_v6_parity(
         r6.max_version().unwrap(),
         "max_version mismatch"
     );
-    assert_eq!(r5.first_user_key, r6.first_user_key, "first_user_key");
-    assert_eq!(r5.last_user_key, r6.last_user_key, "last_user_key");
+    assert_eq!(r5.first_key, r6.first_key, "first_key");
+    assert_eq!(r5.last_key, r6.last_key, "last_key");
 
     // Exact-key get for every entry.
     for (k, _) in entries {
@@ -282,7 +282,7 @@ fn v6_compresses_repetitive_data() {
 fn v6_corrupt_block_errors_without_panic() {
     // Build a >=2-block v6 SST, corrupt block 0's uncomp_len so it exceeds
     // the cap, and confirm a read into block 0 returns SstCorrupted (not a
-    // panic). open() succeeds because last_user_key only walks the LAST block.
+    // panic). open() succeeds because last_key only walks the LAST block.
     let entries = gen_objects(1, 40, 1); // ~3 blocks
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("corrupt.sst");

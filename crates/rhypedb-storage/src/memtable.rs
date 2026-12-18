@@ -218,14 +218,16 @@ impl MemTable {
         self.map.iter().map(|e| (e.key().clone(), e.value().clone()))
     }
 
-    /// Like `scan_prefix_max`, but begins emitting at the first user_key
-    /// `>= start_user_key` (within the `prefix` range) instead of at the
-    /// prefix's natural start. Powers seek-then-scan range queries on a
-    /// secondary index: skip everything below the predicate's lower bound,
-    /// then take the next N matches.
+    /// The first `max_distinct` user keys under `prefix` at or after
+    /// `start_user_key`, each with its newest version visible at `version`, in
+    /// internal-key order. Powers seek-then-scan range queries on a secondary
+    /// index: skip everything below the predicate's lower bound, then take the
+    /// next N matches.
     ///
     /// `start_user_key` must itself begin with `prefix`; if it doesn't the
-    /// scan returns nothing.
+    /// scan returns nothing. A bounded scan (`max_distinct` below
+    /// `usize::MAX`) needs a prefix-free keyspace under `prefix` (see
+    /// [`crate::key::debug_assert_prefix_free`]); an unbounded one takes any.
     ///
     /// A key a range tombstone hides comes back as a deleted one, and a run of
     /// them is seeked past; see `SstReader::scan_from_max`.
@@ -243,24 +245,27 @@ impl MemTable {
         let mut cover = at.cursor();
         let mut skip = CoveredRun::default();
         let mut start_user_key = start_user_key;
-        // Version u64::MAX gives the lowest sort position for `start_user_key`.
+        // Version u64::MAX gives a key's lowest sort position.
         let seek = |key: &[u8]| self.map.range(InternalKey::new(key, u64::MAX).into_bytes()..);
 
-        let mut results = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
+        let mut results: Vec<(Bytes, MemValue)> = Vec::new();
+        let mut taken = crate::key::TakenKeys::default();
 
         let mut entries = seek(start_user_key);
         while let Some(entry) = entries.next() {
             let key = entry.key();
-            if key.len() < 8 {
+            let Some(user_key_len) = key.len().checked_sub(8) else {
                 continue;
-            }
-            let user_key = &key[..key.len() - 8];
+            };
+            let user_key = &key[..user_key_len];
 
-            // Internal keys are `user_key ‖ inverted version`, so a SHORTER user key
-            // that is a prefix of `start_user_key` can sort after the seek point: a
-            // resumed scan starting at `hw\0` would otherwise re-read `hw` itself (the
-            // previous chunk's high-water key). Same guard as `SstReader::scan_from_max`.
+            // Internal keys are `user_key ‖ inverted version`, so a SHORTER key
+            // that is a prefix of `start_user_key` sorts among the keys that
+            // extend `start_user_key`: `k`'s entries (`k‖FF…`) lie among those
+            // under `k\xff`. Such a key is below the range, not past it, and the
+            // walk goes on. Only a key above the range is past it: every entry
+            // after one is above the range too. Same rule as
+            // `SstReader::scan_from_max`.
             if user_key < start_user_key {
                 continue;
             }
@@ -272,21 +277,17 @@ impl MemTable {
             if entry_version > at.version {
                 continue;
             }
-
-            let same_key = last_user_key
-                .as_ref()
-                .is_some_and(|prev| prev.as_slice() == user_key);
-            if same_key {
+            if taken.is_taken(&results, key) {
                 continue;
             }
-
             if max_distinct != usize::MAX {
-                crate::key::debug_assert_prefix_free(last_user_key.as_deref(), user_key);
+                let last = results.last().map(|(k, _)| k.as_ref());
+                crate::key::debug_assert_prefix_free(last, user_key);
             }
-            last_user_key = Some(user_key.to_vec());
             let hiding = cover.hiding(user_key, entry_version);
             let value = if hiding.is_some() { None } else { entry.value().clone() };
-            results.push((Bytes::copy_from_slice(user_key), value));
+            // Zero-copy: the user key is a slice of the skiplist's own key.
+            results.push((key.slice(..user_key_len), value));
             if results.len() >= max_distinct {
                 break;
             }
@@ -297,21 +298,6 @@ impl MemTable {
         }
 
         results
-    }
-
-    /// Same as `scan_prefix` but stops after collecting `max_distinct` user
-    /// keys. Used by bounded range scans for `LIMIT N` push-down — capping
-    /// per-layer emission turns an O(prefix_size) walk into O(N) without
-    /// breaking layer-merge correctness when the caller can tolerate
-    /// occasional shadow effects (e.g. secondary-index workloads where
-    /// updates are rare relative to the prefix size).
-    pub fn scan_prefix_max<'a>(
-        &self,
-        prefix: &[u8],
-        at: impl Into<ReadAt<'a>>,
-        max_distinct: usize,
-    ) -> Vec<(Bytes, MemValue)> {
-        self.scan_from_max(prefix, prefix, at, max_distinct)
     }
 
     /// The object ids in this memtable by the kind of their newest entry
@@ -349,9 +335,11 @@ impl MemTable {
         summary
     }
 
-    /// Scan for all entries whose user key starts with `prefix`, visible at `at`.
-    /// Returns (user_key, value) pairs, deduplicated to the latest visible version per key.
-    /// Rows a range tombstone hides are left out.
+    /// Scan for all entries whose user key starts with `prefix`, visible at
+    /// `at`. Returns (user_key, value) pairs, one per key at its latest
+    /// visible version, in internal-key order. Rows a range tombstone hides
+    /// are left out (where [`scan_from_max`](Self::scan_from_max) returns
+    /// them as deleted).
     pub fn scan_prefix<'a>(
         &self,
         prefix: &[u8],
@@ -367,6 +355,7 @@ impl MemTable {
         let scan_bytes = Bytes::copy_from_slice(scan_start.as_bytes());
 
         let mut results: Vec<(Bytes, MemValue)> = Vec::new();
+        let mut taken = crate::key::TakenKeys::default();
 
         for entry in self.map.range(scan_bytes..) {
             let key = entry.key();
@@ -376,7 +365,13 @@ impl MemTable {
             let user_key_len = key.len() - 8;
             let user_key = &key[..user_key_len];
 
-            // Stop if past the prefix range.
+            // A shorter key that `prefix` extends with FF bytes sorts among the
+            // prefix's keys (`k`'s entries, `k‖FF…`, lie among those under
+            // `k\xff`): it is below the range, and the walk goes on. Only a key
+            // above the range is past it (see `scan_from_max`).
+            if user_key < prefix {
+                continue;
+            }
             if !user_key.starts_with(prefix) {
                 break;
             }
@@ -387,12 +382,11 @@ impl MemTable {
                 continue;
             }
 
-            // Deduplicate: only take the first (latest) visible version per
-            // user key. Versions of a key are adjacent and newest first, so
-            // the last emitted key is the only one an entry can repeat.
-            if results.last().is_some_and(|(prev, _)| prev.as_ref() == user_key)
-                || cover.hiding(user_key, entry_version).is_some()
-            {
+            // A row a range tombstone hides is left out. Then only the first
+            // (latest) visible version per user key is taken: newest first,
+            // but a key's versions can have its extensions between them (see
+            // `TakenKeys`). Asked last: it takes the key for the row pushed.
+            if cover.hiding(user_key, entry_version).is_some() || taken.is_taken(&results, key) {
                 continue;
             }
 

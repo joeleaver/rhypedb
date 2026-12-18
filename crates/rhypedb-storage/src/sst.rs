@@ -20,7 +20,7 @@ mod tests;
 
 pub use format::{SstCompression, SstFileMeta};
 pub(crate) use reader::SstRangeCursor;
-pub use reader::{SstEntryCursor, SstReader};
 pub(crate) use ranges::SstRanges;
+pub use reader::{FilteredScan, SstEntryCursor, SstReader};
 pub(crate) use writer::tmp_path_for;
 pub use writer::{SstMeta, SstWriter};

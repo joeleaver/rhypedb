@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::range_delete::TombstoneSet;
+use crate::sst::format::INTERNAL_KEY_SUFFIX;
 
 use super::SstReader;
 
@@ -46,7 +47,11 @@ impl SstReader {
         }
         let offset = |key| self.index.offset(self.seek_block(key, 0)) as usize;
         let start = offset(from);
-        let past_end = self.last_user_key.as_ref().is_none_or(|last| last.as_ref() < to);
+        // The file ends before `to` when its last internal key sorts before
+        // `to ‖ 00×8`, the least internal key of `to` or any key after it.
+        let past_end = self.last_key.as_ref().is_none_or(|last| {
+            last.as_ref() < [to, &[0x00; INTERNAL_KEY_SUFFIX]].concat().as_slice()
+        });
         let end = if past_end { self.data_end } else { offset(to) };
         let share = end.saturating_sub(start) as u128;
         (self.file_size() as u128 * share / self.data_end.max(1) as u128) as u64

@@ -131,6 +131,8 @@ mod index_range_count_tests;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
+mod filter_scan_tests;
+#[cfg(test)]
 mod migration_backfill_tests;
 #[cfg(test)]
 mod migration_cancel_tests;
