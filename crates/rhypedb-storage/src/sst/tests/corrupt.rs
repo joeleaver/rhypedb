@@ -173,8 +173,8 @@ fn reads(reader: SstReader) -> Vec<(String, crate::Result<String>)> {
     for (op, target) in [(CompareOp::Eq, 1940), (CompareOp::Ge, 1930), (CompareOp::Lt, 1920)] {
         let predicate = FieldPredicate { field_id: YEAR, op, target };
         // Which rows besides the matches come back depends on the blocks read.
-        let matches = reader.scan_prefix_filtered(all_objects, 9, &predicate).map(|rows| {
-            rows.into_iter()
+        let matches = reader.scan_prefix_filtered(all_objects, 9, &predicate).map(|scan| {
+            scan.rows.into_iter()
                 .filter(|(_, v)| {
                     v.as_ref().is_some_and(|v| {
                         let year = u32_at(v, 0) as u64;
