@@ -36,10 +36,10 @@ impl SstReader {
     /// skipped block's newer one shadows. When a key's versions lie both in a
     /// skipped block and in a later one read, and a skipped one holds its
     /// newest visible version, the key comes back as a tombstone: this file
-    /// decides it, as no match. The caller is still responsible for re-evaluating the
-    /// predicate on the rows (zone maps don't guarantee every entry in a read
-    /// block matches), and for keeping older sources from supplying keys the
-    /// skipped blocks hold (GH #144).
+    /// decides it, as no match. The caller is still responsible for
+    /// re-evaluating the predicate on the rows (zone maps don't guarantee
+    /// every entry in a read block matches), and for keeping older sources
+    /// from supplying keys the skipped blocks hold (GH #144).
     ///
     /// For SSTs without a zone map (legacy v1-v4 files), falls back to the
     /// standard `scan_prefix` path.

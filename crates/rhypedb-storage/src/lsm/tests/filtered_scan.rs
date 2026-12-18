@@ -326,12 +326,25 @@ fn a_key_through_a_skipped_block_comes_once_from_its_file() {
 /// skipped block and its older one past another key in a block read.
 #[test]
 fn a_key_whose_versions_have_extensions_between_them_reads_its_newest_through_a_skipped_block() {
+    // Entries: `j`'s 20 versions, `k = 10`, 21 extensions, `k = 50`. Block 0
+    // is `j`'s, block 1 (skipped) ends `j`'s and holds `k = 10`, and block 2
+    // starts with extensions and holds `k = 50`.
+    check_extensions_between_versions(20, &[1]);
+    // `j`'s 40 versions, `k = 10`, 41 extensions, `k = 50`: `k = 10` is in
+    // block 2, blocks 3 and 4 hold only extensions, and block 5 holds
+    // `k = 50`. The check looks back past the skipped blocks nearest it.
+    check_extensions_between_versions(40, &[2, 3, 4]);
+}
+
+/// Writes `k = 50`, `fill` versions of `j`, extensions of `k` filling the room
+/// among `k`'s version suffixes, then `k = 10`; flushes; and checks the file
+/// skips `want_skipped` and every read finds `k`'s newest version.
+fn check_extensions_between_versions(fill: usize, want_skipped: &[usize]) {
     let dir = tempfile::tempdir().unwrap();
     let tree = zone_tree(dir.path());
     put_kv(&tree, b"k", &[50]);
     let old = tree.read_snapshot();
-    // Room among `k`'s version suffixes for more than a block of extensions.
-    for _ in 0..20 {
+    for _ in 0..fill {
         put_kv(&tree, b"j", &[10]);
     }
     let older = old.version();
@@ -350,12 +363,9 @@ fn a_key_whose_versions_have_extensions_between_them_reads_its_newest_through_a_
     assert_eq!(tree.read_snapshot().version(), newer);
     tree.flush().unwrap();
 
-    // Entries: `j`'s 20 versions, `k = 10`, 21 extensions, `k = 50`. Block 0
-    // is `j`'s, block 1 (skipped) ends `j`'s and holds `k = 10`, and block 2
-    // starts with extensions and holds `k = 50`.
     let file = crate::sst::SstReader::open(&sst_files(dir.path())[0]).unwrap();
     let scan = file.scan_prefix_filtered(b"k", u64::MAX, &gt(40)).unwrap();
-    assert_eq!(scan.skipped, vec![1], "the layout this test is about");
+    assert_eq!(scan.skipped, want_skipped, "the layout this test is about");
     let k: Vec<_> = scan.rows.iter().filter(|(key, _)| key.as_ref() == b"k").cloned().collect();
     assert_eq!(k, vec![(Bytes::from_static(b"k"), None)]);
     let at = tree.read_snapshot();
