@@ -76,7 +76,8 @@ fn scan_prefix_filtered_skips_blocks_that_cant_match() {
     // Caller re-evaluates predicate; for now we just check the candidate
     // set was correctly narrowed to entries in blocks 2 & 3 = 32 entries
     // (the filter doesn't apply the predicate itself).
-    assert_eq!(results.len(), 32, "should include entries from blocks 2+3 only");
+    assert_eq!(results.rows.len(), 32, "should include entries from blocks 2+3 only");
+    assert_eq!(results.skipped, vec![0, 1], "blocks 0 and 1 are skipped");
 }
 
 /// Build the movie SST (one int field "year" + a zone extractor) with a
@@ -168,5 +169,6 @@ fn scan_prefix_filtered_falls_back_when_no_zone_map() {
     let prefix = KeyBuilder::object_prefix(1);
     // Empty zone map → can't rule out anything → returns everything.
     let results = reader.scan_prefix_filtered(&prefix, u64::MAX, &predicate).unwrap();
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.rows.len(), 10);
+    assert!(results.skipped.is_empty());
 }

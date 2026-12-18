@@ -6,6 +6,7 @@ use bytes::Bytes;
 use crate::Result;
 use crate::mvcc::Transaction;
 use crate::snapshot::ReadSnapshot;
+use crate::sst::{FilteredScan, SstReader};
 
 use super::LsmCore;
 use super::merge::{Run, merge_layers_newest_wins};
@@ -303,6 +304,8 @@ impl LsmCore {
     /// zone maps are a coarse-grained pre-filter, not an exact one. For the
     /// 100 K filter-scan bench, the typical pattern is "this block's max year
     /// is 1985, predicate wants year > 2010 — skip 16 entries with one compare."
+    /// Every row returned is its key's newest visible version, so that
+    /// re-check decides on current data.
     ///
     /// Memtables don't have zone maps, so the active + immutable layers fall
     /// back to the full `scan_prefix` path. The win comes entirely from the
@@ -314,13 +317,24 @@ impl LsmCore {
         predicate: &crate::zone::FieldPredicate,
     ) -> Result<Vec<(Bytes, Bytes)>> {
         let version = snapshot.version();
-        let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
-
         let view = self.read_view();
+        let mut layers: Vec<Run> = Vec::with_capacity(view.ssts.len() + view.immutables.len() + 1);
 
-        // SSTs first (oldest).
+        // SSTs first (oldest), each settled against the keys the older ones
+        // leave live before it joins them. Those keys are only needed up to
+        // the newest file that skipped a block.
+        let mut scans = Vec::with_capacity(view.ssts.len());
         for sst in view.ssts.iter() {
-            layers.push(sst.scan_prefix_filtered(prefix, version, predicate)?);
+            scans.push(sst.scan_prefix_filtered(prefix, version, predicate)?);
+        }
+        let settle_until = scans.iter().rposition(|scan| !scan.skipped.is_empty()).unwrap_or(0);
+        let mut live: Vec<Bytes> = Vec::new();
+        for (i, (sst, FilteredScan { rows, skipped })) in view.ssts.iter().zip(scans).enumerate() {
+            let rows = settle_skipped_blocks(sst, rows, &skipped, &live, version)?;
+            if i < settle_until {
+                live = overlay_live(live, &rows);
+            }
+            layers.push(rows);
         }
 
         // Immutable memtables (oldest first). No zone map — full scan_prefix.
@@ -382,4 +396,92 @@ impl LsmCore {
         layers.push(marker(view.active.scan_prefix(prefix, version)));
         Ok(merge_layers_newest_wins(layers).len() as u64)
     }
+}
+
+/// Complete a filtered scan's run for one SST: add a tombstone for each key an
+/// older source would supply but one of its `skipped` blocks decides.
+///
+/// A skipped block holds no row that matches the predicate, yet it may hold a
+/// key's newest version: an update that no longer matches, or a tombstone. The
+/// key is then this file's to decide, as no match, and the merge must not
+/// fall through to an older source's version (GH #144). Only keys the older
+/// runs leave live, in skipped blocks, are looked up, in one batch, so a
+/// skipped block that no older row overlaps is never read.
+///
+/// `older_live` are the keys the older SSTs' runs leave live, sorted (see
+/// [`overlay_live`]). The result is sorted by user key and still holds at
+/// most one entry per key.
+fn settle_skipped_blocks(
+    sst: &SstReader,
+    mut rows: Run,
+    skipped: &[usize],
+    older_live: &[Bytes],
+    version: u64,
+) -> Result<Run> {
+    if !rows.is_sorted_by(|a, b| a.0 < b.0) {
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if skipped.is_empty() || older_live.is_empty() {
+        return Ok(rows);
+    }
+    // The scan already answered for the keys it read.
+    let mut read = rows.iter().map(|(key, _)| key).peekable();
+    let unread: Vec<&Bytes> = older_live
+        .iter()
+        .filter(|key| {
+            while read.next_if(|row| row < key).is_some() {}
+            read.peek() != Some(key)
+        })
+        .collect();
+    let keys = sst.in_skipped_blocks(&unread, skipped);
+    if keys.is_empty() {
+        return Ok(rows);
+    }
+
+    // A key this file holds a visible version of, but didn't return, has its
+    // newest one in a skipped block: no match. It is a tombstone here.
+    let needles: Vec<&[u8]> = keys.iter().map(|key| key.as_ref()).collect();
+    let found = sst.multi_get_versioned(&needles, version)?;
+    let decided: Run = keys
+        .into_iter()
+        .zip(found)
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| (key.clone(), None))
+        .collect();
+    Ok(merge_disjoint(rows, decided))
+}
+
+/// The keys left live once a newer run, sorted by user key, lies over the
+/// sorted keys `live`: the run's rows replace those of the same key, and its
+/// tombstones drop them.
+fn overlay_live(live: Vec<Bytes>, newer: &Run) -> Vec<Bytes> {
+    let mut out = Vec::with_capacity(live.len() + newer.len());
+    let mut live = live.into_iter().peekable();
+    for (key, value) in newer {
+        while let Some(older) = live.next_if(|older| older < key) {
+            out.push(older);
+        }
+        live.next_if(|older| older == key);
+        if value.is_some() {
+            out.push(key.clone());
+        }
+    }
+    out.extend(live);
+    out
+}
+
+/// Merge two runs sorted by user key that share no key.
+fn merge_disjoint(a: Run, b: Run) -> Run {
+    if b.is_empty() {
+        return a;
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        let next = if x.0 < y.0 { a.next() } else { b.next() };
+        out.extend(next);
+    }
+    out.extend(a);
+    out.extend(b);
+    out
 }

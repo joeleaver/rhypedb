@@ -184,12 +184,7 @@ fn a_key_whose_versions_have_other_keys_between_them_comes_once_at_its_newest() 
         for prefix in [&b""[..], b"k", b"k\xff\xff\xff\xff\xff\xff\xff"] {
             let what = format!("{placement:?} prefix {prefix:x?}");
             let want = model(&writes, prefix);
-            assert_unfiltered_reads(&tree, prefix, &want, &what);
-            // An SST's zone-filtered walk (`SstReader::scan_prefix_filtered`)
-            // is being reworked for GH #144, which brings this case for it.
-            if matches!(placement, Placement::Memtable) {
-                assert_filtered_read(&tree, prefix, &want, &what);
-            }
+            assert_prefix_reads(&tree, prefix, &want, &what);
         }
     }
 }
@@ -228,11 +223,7 @@ fn the_empty_prefix_reads_every_key() {
         let tree = tree_with(dir.path(), &writes, placement);
         let what = format!("{placement:?}");
         let want = model(&writes, b"");
-        assert_unfiltered_reads(&tree, b"", &want, &what);
-        // See `a_key_whose_versions_have_other_keys_between_them_comes_once_at_its_newest`.
-        if matches!(placement, Placement::Memtable) {
-            assert_filtered_read(&tree, b"", &want, &what);
-        }
+        assert_prefix_reads(&tree, b"", &want, &what);
     }
 }
 
@@ -325,11 +316,8 @@ fn a_shorter_key_between_two_versions_of_a_longer_one_does_not_bring_back_the_ol
                 want[1].1 = b"new".to_vec();
             }
             let what = format!("{placement:?} delete {delete}");
-            assert_unfiltered_reads(&tree, b"a", &want, &what);
+            assert_prefix_reads(&tree, b"a", &want, &what);
             assert_unfiltered_reads(&tree, b"", &[want.clone(), model(&writes, b"z")].concat(), &what);
-            if matches!(placement, Placement::Memtable) {
-                assert_filtered_read(&tree, b"a", &want, &what);
-            }
         }
     }
 }
