@@ -18,17 +18,26 @@ use crate::zone::{CompareOp, FieldPredicate};
 enum Placement {
     Memtable,
     Sst,
+    /// All in an SST without compression, which `multi_scan_prefix_at` walks
+    /// for all its prefixes at once.
+    UncompressedSst,
     /// The first half of the writes in an SST, the rest in the memtable.
     Both,
 }
 
-const PLACEMENTS: [Placement; 3] = [Placement::Memtable, Placement::Sst, Placement::Both];
+const PLACEMENTS: [Placement; 4] =
+    [Placement::Memtable, Placement::Sst, Placement::UncompressedSst, Placement::Both];
 
 /// A tree holding `writes` (in order, one commit each) as `placement` says.
 fn tree_with(dir: &Path, writes: &[(Vec<u8>, Vec<u8>)], placement: Placement) -> Arc<LsmTree> {
     let tree = LsmTree::open(LsmConfig {
         // Flush only when the test says so.
         memtable_flush_size: 1 << 30,
+        sync_on_commit: false,
+        block_compression: match placement {
+            Placement::UncompressedSst => SstCompression::None,
+            _ => SstCompression::Lz4,
+        },
         ..test_config(dir)
     })
     .unwrap();
@@ -38,7 +47,7 @@ fn tree_with(dir: &Path, writes: &[(Vec<u8>, Vec<u8>)], placement: Placement) ->
             tree.flush().unwrap();
         }
     }
-    if matches!(placement, Placement::Sst) {
+    if matches!(placement, Placement::Sst | Placement::UncompressedSst) {
         tree.flush().unwrap();
     }
     tree
@@ -227,6 +236,9 @@ fn the_empty_prefix_reads_every_key() {
     }
 }
 
+/// A lower and an upper bound.
+type KeyRange<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
 /// `scan_range` needs a prefix-free keyspace, so `k` itself isn't stored here;
 /// the keys still continue with long runs of 0xFF.
 #[test]
@@ -239,7 +251,7 @@ fn a_range_scan_over_keys_of_ff_runs_reads_both_ways() {
         b"k\xff\xff\xff\xff\xff\xff\xff\xff\xff",
         b"l",
     ]);
-    let bounds: [(Bound<&[u8]>, Bound<&[u8]>); 4] = [
+    let bounds: [KeyRange<'_>; 4] = [
         (Included(b"k\xff"), Unbounded),
         (Included(b"k\xff"), Included(b"k\xff\xff\xff\xff\xff\xff\xff\xff\xff")),
         (Included(b"k\xff\xff"), Included(b"k\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")),
@@ -285,6 +297,37 @@ fn bounded_scans_under_k_ff_skip_a_stored_k() {
             assert_eq!(names(got), want[..max.min(want.len())], "scan_prefix_at_limited {what}");
             let got = tree.scan_from_at_limited(&snap, b"k\xff", b"k\xff\x01", max).unwrap();
             assert_eq!(names(got), want[..max.min(want.len())], "scan_from_at_limited {what}");
+        }
+    }
+}
+
+/// `a` at version 1 (`a‖FF×7‖FE`) sorts between `a\xff`'s versions 512
+/// (`a‖FF×7‖FD‖FF`) and 2 (`a‖FF×8‖FD`): `a\xff` must come once, as of 512,
+/// and stay deleted when 512 deletes it.
+#[test]
+fn a_shorter_key_between_two_versions_of_a_longer_one_does_not_bring_back_the_older() {
+    for delete in [false, true] {
+        let mut writes = vec![(b"a".to_vec(), b"a".to_vec()), (b"a\xff".to_vec(), b"old".to_vec())];
+        // Filler commits, so the next write of `a\xff` is past version 256.
+        writes.extend((0..600u32).map(|i| (format!("z{i:04}").into_bytes(), b"z".to_vec())));
+        for placement in PLACEMENTS {
+            let dir = tempfile::tempdir().unwrap();
+            let tree = tree_with(dir.path(), &writes, placement);
+            assert!(tree.read_snapshot().version() > 512, "versions are commit counts");
+            let mut want = model(&writes, b"a");
+            if delete {
+                del_k(&tree, b"a\xff");
+                want.retain(|(k, _)| k != b"a\xff");
+            } else {
+                put_kv(&tree, b"a\xff", b"new");
+                want[1].1 = b"new".to_vec();
+            }
+            let what = format!("{placement:?} delete {delete}");
+            assert_unfiltered_reads(&tree, b"a", &want, &what);
+            assert_unfiltered_reads(&tree, b"", &[want.clone(), model(&writes, b"z")].concat(), &what);
+            if matches!(placement, Placement::Memtable) {
+                assert_filtered_read(&tree, b"a", &want, &what);
+            }
         }
     }
 }

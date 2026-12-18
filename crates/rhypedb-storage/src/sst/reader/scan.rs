@@ -121,7 +121,7 @@ impl SstReader {
                 }
                 // Newest first, but a key's versions can have its extensions
                 // between them (see `TakenKeys`).
-                if taken.is_taken(&results, user_key) {
+                if taken.is_taken(&results, block.key(&entry)) {
                     continue;
                 }
                 let last = results.last().map(|(k, _)| k.as_ref());

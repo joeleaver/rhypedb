@@ -183,7 +183,7 @@ impl MemTable {
             if entry_version > version {
                 continue;
             }
-            if taken.is_taken(&results, user_key) {
+            if taken.is_taken(&results, key) {
                 continue;
             }
             if max_distinct != usize::MAX {
