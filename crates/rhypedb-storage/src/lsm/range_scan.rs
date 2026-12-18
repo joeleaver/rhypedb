@@ -18,6 +18,7 @@ use crate::mvcc::range::StatementWrites;
 use crate::range::{KeyRange, guard};
 use crate::range::visible::{VisibleCursor, VisibleEntry};
 use crate::range::window::WindowCursor;
+use crate::range_delete::{OwnedCoverCursor, RangeTombstone, RangeUnion};
 use crate::snapshot::ReadSnapshot;
 use crate::sst::SstRangeCursor;
 use crate::{Error, Result};
@@ -27,7 +28,9 @@ use super::LsmCore;
 pub use crate::range::ScanDirection;
 
 /// The version a transaction's own statement writes are merged at: they have
-/// none until commit, and are newer than anything its snapshot sees.
+/// none until commit, and are newer than anything its snapshot sees. So are its
+/// range deletes, which never hide its own writes: those still buffered came
+/// after them.
 const UNCOMMITTED: u64 = u64::MAX;
 
 /// How [`LsmCore::scan_range`] walks. The default is forward, with values.
@@ -60,7 +63,9 @@ impl LsmCore {
     /// window of entries per memtable, however long the range is and however
     /// many versions a key has. Dropping it early costs nothing. Deleted keys
     /// and superseded versions that compaction has not removed yet are read and
-    /// passed over, so a long run of them takes time, though no memory.
+    /// passed over, so a long run of them takes time, though no memory. A range
+    /// deleted with [`delete_range`](Self::delete_range) is skipped with a seek
+    /// in every source that holds nothing newer than the deletion.
     ///
     /// # What an open scan holds
     ///
@@ -75,7 +80,8 @@ impl LsmCore {
     /// - the SSTs it still reads from: a file that a compaction has replaced
     ///   keeps its disk space until the scan lets go of it;
     /// - the commit conflict log since its snapshot, as an open transaction
-    ///   does, up to that log's size limits.
+    ///   does, up to that log's size limits, and the keys of those commits if
+    ///   the process has used [`delete_range`](Self::delete_range).
     ///
     /// And if `txn` finishes another statement while the scan is open, its
     /// finished writes are copied once, so ending a statement per row scanned
@@ -138,17 +144,25 @@ impl LsmCore {
         let hold = Arc::clone(txn.live_snapshot().ok_or(Error::TransactionAborted)?);
         let range = KeyRange::new(lower, upper);
         let mut sources = Vec::new();
+        let mut cover = None;
         if !range.is_empty() {
             let snapshot = hold.version();
             let view = self.read_view();
+            cover = view.read_cover(snapshot).map(OwnedCoverCursor::new);
             // Oldest source first: a source's place is its age.
             sources.extend(view.ssts.iter().map(|sst| {
                 let entries = SstRangeCursor::new(Arc::clone(sst));
-                Source::Sst(VisibleCursor::new(entries, snapshot, opts.direction))
+                let newest = sst.max_entry_version();
+                let range = range.clone();
+                Source::Sst(VisibleCursor::new(entries, snapshot, newest, range, opts.direction))
             }));
             sources.extend(view.immutables.iter().chain([&view.active]).map(|memtable| {
                 let entries = WindowCursor::new(Arc::clone(memtable));
-                Source::MemTable(VisibleCursor::new(entries, snapshot, opts.direction))
+                // As of now: what is committed later, the snapshot doesn't see.
+                let newest = memtable.max_entry_version();
+                let range = range.clone();
+                let direction = opts.direction;
+                Source::MemTable(VisibleCursor::new(entries, snapshot, newest, range, direction))
             }));
             sources.extend(txn.statement_writes().map(|writes| Source::Statements {
                 writes: WindowCursor::new(writes),
@@ -161,6 +175,9 @@ impl LsmCore {
             heads: BinaryHeap::with_capacity(sources.len()),
             to_advance: (0..sources.len()).collect(),
             sources: sources.into_iter().map(Some).collect(),
+            cover,
+            deleted: txn.finished_ranges().cloned(),
+            hidden_by: None,
             last_key: None,
             hold: Some(hold),
         })
@@ -182,8 +199,8 @@ enum Source {
 impl Source {
     fn next(&mut self, range: &KeyRange, direction: ScanDirection) -> Result<Option<VisibleEntry>> {
         let (writes, started) = match self {
-            Source::Sst(cursor) => return cursor.next(range),
-            Source::MemTable(cursor) => return cursor.next(range),
+            Source::Sst(cursor) => return cursor.next(),
+            Source::MemTable(cursor) => return cursor.next(),
             Source::Statements { writes, started } => (writes, started),
         };
         let next = if std::mem::replace(started, true) {
@@ -198,6 +215,18 @@ impl Source {
         Ok(next
             .filter(|(key, _)| !range.is_below(key) && !range.is_above(key))
             .map(|(key, value)| VisibleEntry { key, version: UNCOMMITTED, value }))
+    }
+}
+
+impl Source {
+    /// The key this source returned last is decided: see [`VisibleCursor::pass`].
+    fn pass(&mut self, hidden_by: Option<&RangeTombstone>) {
+        match self {
+            Source::Sst(cursor) => cursor.pass(hidden_by),
+            Source::MemTable(cursor) => cursor.pass(hidden_by),
+            // Nothing hides the transaction's own writes.
+            Source::Statements { .. } => {}
+        }
     }
 }
 
@@ -254,6 +283,12 @@ pub struct RangeScan {
     /// on only when the next row is asked for, so a caller that stops never
     /// pays for a row it did not want.
     to_advance: Vec<usize>,
+    /// The range tombstones the snapshot sees; `None` when there are none.
+    cover: Option<OwnedCoverCursor>,
+    /// The ranges the transaction's finished statements deleted.
+    deleted: Option<Arc<RangeUnion>>,
+    /// What hides the last key decided, for the sources in `to_advance`.
+    hidden_by: Option<RangeTombstone>,
     /// The last key decided, for the prefix-free guard in debug builds.
     last_key: Option<Bytes>,
     /// Keeps the snapshot's versions from being compacted away. `None` once
@@ -262,12 +297,23 @@ pub struct RangeScan {
 }
 
 impl RangeScan {
+    /// Whether any range delete could hide a row of this scan. Without one, as
+    /// in most stores, a row costs no more than this test.
+    fn has_range_deletes(&self) -> bool {
+        self.cover.is_some() || self.deleted.is_some()
+    }
+
     /// The newest entry of the next user key, across all sources.
     fn next_key(&mut self) -> Result<Option<VisibleEntry>> {
+        let deletes = self.has_range_deletes();
+        let hidden_by = if deletes { self.hidden_by.take() } else { None };
         while let Some(i) = self.to_advance.pop() {
             let Some(source) = &mut self.sources[i] else {
                 continue;
             };
+            if deletes {
+                source.pass(hidden_by.as_ref());
+            }
             match source.next(&self.range, self.opts.direction)? {
                 Some(entry) => self.heads.push(Head {
                     entry,
@@ -297,10 +343,15 @@ impl RangeScan {
 
     /// Decide one key, given its newest visible entry across all sources: the
     /// row to yield, or `None` if the key is deleted. The one place a key's fate
-    /// is settled, with the deciding entry's version at hand ([`UNCOMMITTED`]
-    /// for the transaction's own statement writes).
-    fn resolve(&self, entry: VisibleEntry) -> Option<(Bytes, Bytes)> {
-        let VisibleEntry { key, version: _, value } = entry;
+    /// is settled.
+    fn resolve(&mut self, entry: VisibleEntry) -> Option<(Bytes, Bytes)> {
+        let VisibleEntry { key, version, value } = entry;
+        if self.has_range_deletes() {
+            self.hidden_by = self.hiding(&key, version);
+            if self.hidden_by.is_some() {
+                return None;
+            }
+        }
         let value = value?;
         Some(if self.opts.keys_only {
             (Bytes::copy_from_slice(&key), Bytes::new())
@@ -309,11 +360,28 @@ impl RangeScan {
         })
     }
 
+    /// The range delete that hides the entry of `key` at `version`, if one does:
+    /// the transaction's own, or the newest the snapshot sees. Older entries of
+    /// the key are then hidden too.
+    fn hiding(&mut self, key: &[u8], version: u64) -> Option<RangeTombstone> {
+        if version == UNCOMMITTED {
+            return None;
+        }
+        if let Some((from, to)) = self.deleted.as_ref().and_then(|d| d.find(key)) {
+            let (from, to) = (from.clone(), to.clone());
+            return Some(RangeTombstone { from, to, version: UNCOMMITTED });
+        }
+        self.cover.as_mut()?.newest(key).filter(|t| version < t.version).cloned()
+    }
+
     /// End the scan and let go of everything it holds.
     fn finish(&mut self) {
         self.sources = Vec::new();
         self.heads = BinaryHeap::new();
         self.to_advance = Vec::new();
+        self.cover = None;
+        self.deleted = None;
+        self.hidden_by = None;
         self.last_key = None;
         self.hold = None;
     }

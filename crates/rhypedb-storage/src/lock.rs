@@ -123,6 +123,12 @@ impl DataDirGuard {
         self.owner_id
     }
 
+    /// What the LOCK file holds, for a test that copies an open directory.
+    #[cfg(test)]
+    pub(crate) fn stamp(&self) -> String {
+        read_held(&self.file, &self.lock_path).unwrap()
+    }
+
     /// Stamp `token` as the continuity token later opens inherit. Rewrites
     /// the LOCK file in place, so call it only while no flush or compaction
     /// can run `verify_owner` (during open).

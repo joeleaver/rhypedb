@@ -136,3 +136,73 @@ fn a_long_run_of_tombstones_is_passed_over() {
     assert_eq!(reverse, [id_key(9_999), id_key(0)]);
     assert!(keys(&tree, Included(&id_key(1)), Excluded(&id_key(9_999)), REVERSE).is_empty());
 }
+
+/// A range deleted by one `delete_range` is crossed with a seek per source,
+/// whichever source the deletion is in, or while it is still the transaction's
+/// own.
+#[test]
+fn a_deleted_range_is_skipped_with_a_seek() {
+    let rest = [0, 1, ROWS - 2, ROWS - 1];
+    let (from, to) = (id_key(2), id_key(ROWS - 2));
+    let check = |tree: &LsmTree, txn: &crate::mvcc::Transaction, stage: &str| {
+        for opts in [FORWARD, REVERSE] {
+            let (mut ids, read) = count_reads(|| {
+                let scan = tree.scan_range(txn, Unbounded, Unbounded, opts).unwrap();
+                scan.map(|row| id_of(&row.unwrap().0)).collect::<Vec<_>>()
+            });
+            ids.sort_unstable();
+            assert_eq!(ids, rest, "{stage}");
+            // Per SST, out of 250 blocks, and per memtable, out of 4000 entries.
+            let memtables = 1 + tree.levels().immutables.len();
+            assert!(read.blocks <= 8 * tree.sst_count(), "{stage} {opts:?} {read:?}");
+            assert!(read.entries <= 60 * memtables, "{stage} {opts:?} {read:?}");
+        }
+    };
+    for compression in [SstCompression::None, SstCompression::Lz4] {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = big_tree(dir.path(), compression);
+        let mut txn = tree.begin_txn();
+        tree.delete_range(&mut txn, &from, &to).unwrap();
+        txn.end_statement();
+        check(&tree, &txn, "own");
+        tree.commit(&mut txn).unwrap();
+        check(&tree, &tree.begin_txn(), "committed");
+        tree.flush().unwrap();
+        check(&tree, &tree.begin_txn(), "flushed");
+    }
+}
+
+/// What a skip must not pass over: rows written after the deletion, in the same
+/// source or another, and keys outside the range that prefix one of its bounds.
+#[test]
+fn skipping_a_deleted_range_misses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = LsmTree::open(config(dir.path(), SstCompression::Lz4)).unwrap();
+    // `b` prefixes the range's start and `d` its end.
+    let old = ["a", "b", "c1", "c2", "c3", "c4", "c5", "d", "e"];
+    write(&tree, old.map(|k| (k, Some("old"))));
+    let mut txn = tree.begin_txn();
+    tree.delete_range(&mut txn, b"b\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", b"d\0").unwrap();
+    tree.commit(&mut txn).unwrap();
+    let before = tree.begin_txn();
+    write(&tree, [("c3", Some("new"))]);
+
+    let check = |txn: &crate::mvcc::Transaction, want: &[&str], stage: &str| {
+        let keys = |opts| -> Vec<String> {
+            let scan = tree.scan_range(txn, Unbounded, Unbounded, opts).unwrap();
+            scan.map(|row| String::from_utf8(row.unwrap().0.to_vec()).unwrap()).collect()
+        };
+        assert_eq!(keys(FORWARD), want, "{stage}");
+        let mut reverse = keys(REVERSE);
+        reverse.reverse();
+        assert_eq!(reverse, want, "{stage}");
+    };
+    for stage in ["in one memtable", "in one file", "compacted"] {
+        check(&before, &["a", "b", "e"], stage);
+        check(&tree.begin_txn(), &["a", "b", "c3", "e"], stage);
+        match stage {
+            "in one memtable" => tree.flush().unwrap(),
+            _ => tree.compact().unwrap(),
+        }
+    }
+}

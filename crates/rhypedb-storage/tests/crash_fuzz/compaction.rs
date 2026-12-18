@@ -34,7 +34,13 @@ fn run_compaction_case(seed: u64, site: Site, after_hits: u64) {
 
     let db = LsmTree::open(harness_config(dir.path())).unwrap();
     // Build several SSTs so compaction has >= 2 inputs and a non-trivial merge.
-    for _ in 0..6 {
+    // For some seeds a reader holds an old snapshot, so the merge must keep what
+    // it can see.
+    let mut reader = None;
+    for round in 0..6 {
+        if round == 3 && seed.is_multiple_of(3) {
+            reader = Some((db.begin_txn(), shadow.clone()));
+        }
         let n = 2 + rng.below(4);
         for _ in 0..n {
             commit_random_txn(&db, &mut rng, &mut shadow);
@@ -50,6 +56,10 @@ fn run_compaction_case(seed: u64, site: Site, after_hits: u64) {
     }));
     assert_eq!(outcome, Caught::Crashed(site), "expected a crash at {site:?} (seed={seed})");
     crash_inject::disarm();
+    if let Some((txn, seen)) = reader {
+        let rows = db.scan_prefix(&txn, b"k").unwrap();
+        assert!(rows.iter().map(|(_, v)| v).eq(seen.iter().flatten()), "seed={seed} site={site:?}");
+    }
     db.discard_for_crash_recovery();
     drop(db);
 

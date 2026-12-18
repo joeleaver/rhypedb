@@ -46,9 +46,16 @@ fn random_key(rng: &mut StdRng) -> Vec<u8> {
 /// A bound: a key, or one cut short, extended, or nudged, so that it can be a
 /// prefix of stored keys or have a stored key as a prefix.
 fn random_bound(rng: &mut StdRng) -> Bound<Vec<u8>> {
+    if rng.random_bool(0.1) {
+        return Bound::Unbounded;
+    }
+    let key = random_bound_key(rng);
+    if rng.random_bool(0.5) { Bound::Included(key) } else { Bound::Excluded(key) }
+}
+
+fn random_bound_key(rng: &mut StdRng) -> Vec<u8> {
     let mut key = random_key(rng);
-    match rng.random_range(0..9) {
-        0 => return Bound::Unbounded,
+    match rng.random_range(1..9) {
         1 => key.truncate(rng.random_range(0..=key.len())),
         2 => key.push(0x00),
         3 => key.push(0xFF),
@@ -57,7 +64,7 @@ fn random_bound(rng: &mut StdRng) -> Bound<Vec<u8>> {
         5 => key.extend([0xFF, 0xFF, 0x00]),
         _ => {}
     }
-    if rng.random_bool(0.5) { Bound::Included(key) } else { Bound::Excluded(key) }
+    key
 }
 
 pub(super) fn expected(model: &Model, lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>, opts: RangeScanOptions) -> Vec<Row> {
@@ -116,6 +123,7 @@ struct Run {
     readers: Vec<Reader>,
     scans: Vec<OpenScan>,
     next_value: u32,
+    deletes_ranges: bool,
     rows_checked: usize,
     context: String,
 }
@@ -132,6 +140,7 @@ impl Run {
             readers: Vec::new(),
             scans: Vec::new(),
             next_value: 0,
+            deletes_ranges: seed % 2 == 1,
             rows_checked: 0,
             context: format!("{store:?} seed {seed}"),
         };
@@ -156,12 +165,16 @@ impl Run {
         Arc::clone(self.tree.as_ref().unwrap())
     }
 
-    /// Random puts and deletes, buffered in `txn` and applied to `model`.
+    /// Random puts, deletes and (in some seeds) range deletes, buffered in `txn` and applied to `model`.
     fn stage(&mut self, txn: &mut Transaction, model: &mut Model) {
         let tree = self.tree();
         for _ in 0..self.rng.random_range(1..12) {
             let key = random_key(&mut self.rng);
-            if self.rng.random_bool(0.35) {
+            if self.deletes_ranges && self.rng.random_bool(0.04) {
+                let (from, to) = (random_bound_key(&mut self.rng), random_bound_key(&mut self.rng));
+                tree.delete_range(txn, &from, &to).unwrap();
+                model.retain(|key, _| !(from <= *key && *key < to));
+            } else if self.rng.random_bool(0.35) {
                 tree.delete(txn, &key).unwrap();
                 model.remove(&key);
             } else {
@@ -197,7 +210,8 @@ impl Run {
             if path.extension().is_none_or(|e| e != "sst") {
                 continue;
             }
-            let written_now = std::fs::read(&path).unwrap()[7] >= 7;
+            // (A file that knows range deletes has no older counterpart.)
+            let written_now = matches!(std::fs::read(&path).unwrap()[7], 7 | 8);
             match self.store {
                 Store::Legacy(version) if written_now => {
                     crate::sst::legacy::rewrite_uncompressed_as(&path, version);
@@ -266,6 +280,10 @@ impl Run {
                 let mut reader = self.readers.swap_remove(i);
                 // First settle what an earlier, unfinished statement wrote.
                 reader.txn.end_statement();
+                // (A write still buffered came after every range that holds it.)
+                if let Some(deleted) = reader.txn.finished_ranges() {
+                    reader.sees.retain(|key, _| !deleted.contains(key));
+                }
                 for (key, value) in reader.txn.writes() {
                     match value {
                         Some(v) => reader.sees.insert(key.to_vec(), v.to_vec()),

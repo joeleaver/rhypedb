@@ -2,6 +2,7 @@ use bytes::Bytes;
 
 use crate::Result;
 use crate::memtable::MemValue;
+use crate::range_delete::{CoveredRun, ReadAt};
 
 use super::SstReader;
 
@@ -42,16 +43,22 @@ impl SstReader {
     /// from supplying keys the skipped blocks hold (GH #144).
     ///
     /// For SSTs without a zone map (legacy v1-v4 files), falls back to the
-    /// standard `scan_prefix` path.
-    pub fn scan_prefix_filtered(
+    /// standard `scan_prefix` path. Rows a range tombstone hides are left out,
+    /// as there.
+    pub fn scan_prefix_filtered<'a>(
         &self,
         prefix: &[u8],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
         predicate: &crate::zone::FieldPredicate,
     ) -> Result<FilteredScan> {
+        let at = at.into();
         let Some(zone_map) = &self.zone_map else {
-            return Ok(FilteredScan { rows: self.scan_prefix(prefix, version)?, skipped: Vec::new() });
+            return Ok(FilteredScan { rows: self.scan_prefix(prefix, at)?, skipped: Vec::new() });
         };
+        let mut cover = at.cursor();
+        if cover.hides_prefix(prefix, self.max_entry_version()) {
+            return Ok(FilteredScan { rows: Vec::new(), skipped: Vec::new() });
+        }
 
         let mut rows: Vec<Row> = Vec::new();
         let mut skipped: Vec<usize> = Vec::new();
@@ -91,11 +98,17 @@ impl SstReader {
                     block.check_rest()?;
                     break 'blocks;
                 }
-                if block.version(&entry) > version {
+                let version = block.version(&entry);
+                // A row a range tombstone hides is left out, and so are the
+                // key's older versions: the tombstone hides them too. A newer
+                // version in a skipped block decides the key as no match,
+                // which leaving it out says as well.
+                if version > at.version || cover.hiding(user_key, version).is_some() {
                     continue;
                 }
                 // Newest first, but a key's versions can have its extensions
-                // between them (see `TakenKeys`).
+                // between them (see `TakenKeys`). Asked last: it takes the key
+                // for the row pushed.
                 if taken.is_taken(&rows, block.key(&entry)) {
                     continue;
                 }
@@ -103,7 +116,7 @@ impl SstReader {
                 // version: its newest, which doesn't match. Its older
                 // versions here must not stand in for it, and neither must an
                 // older source's, so the key is a tombstone for this scan.
-                let shadowed = self.skipped_holds_visible(&skipped, user_key, version)?;
+                let shadowed = self.skipped_holds_visible(&skipped, user_key, at.version)?;
                 let value = if shadowed { None } else { block.value(&entry) };
                 rows.push((block.user_key_bytes(&entry), value));
             }
@@ -199,8 +212,45 @@ impl SstReader {
     /// Uses the sparse index to jump directly to the relevant block instead of
     /// scanning from the start of the file. Like every scan here, a damaged
     /// block it meets is `Err(SstCorrupted)`, never a result with rows missing.
-    pub fn scan_prefix(&self, prefix: &[u8], version: u64) -> Result<Vec<Row>> {
-        self.scan_from_max(prefix, prefix, version, usize::MAX)
+    ///
+    /// Rows a range tombstone hides are left out. It never seeks past a run of
+    /// them, since a stored key that prefixes another could be missed (see
+    /// [`crate::range_delete`]), but skips the file when they cover the prefix.
+    pub fn scan_prefix<'a>(&self, prefix: &[u8], at: impl Into<ReadAt<'a>>) -> Result<Vec<Row>> {
+        let at = at.into();
+        let mut cover = at.cursor();
+        let mut results: Vec<Row> = Vec::new();
+        if cover.hides_prefix(prefix, self.max_entry_version()) {
+            return Ok(results);
+        }
+        let mut taken = crate::key::TakenKeys::default();
+
+        for index in self.seek_block(prefix, 0)..self.index.len() {
+            let mut block = self.walk_block(index)?;
+            while let Some(entry) = block.next()? {
+                let user_key = block.user_key(&entry);
+                if user_key < prefix {
+                    continue;
+                }
+                if !user_key.starts_with(prefix) {
+                    block.check_rest()?;
+                    return Ok(results);
+                }
+                let version = block.version(&entry);
+                if version > at.version || cover.hiding(user_key, version).is_some() {
+                    continue;
+                }
+                // Newest first, but a key's versions can have its extensions
+                // between them (see `TakenKeys`). Asked last: it takes the key
+                // for the row pushed.
+                if taken.is_taken(&results, block.key(&entry)) {
+                    continue;
+                }
+                results.push((block.user_key_bytes(&entry), block.value(&entry)));
+            }
+        }
+
+        Ok(results)
     }
 
     /// Seek-then-scan variant of `scan_prefix_max`: skip entries whose
@@ -208,21 +258,31 @@ impl SstReader {
     /// `max_distinct` distinct user keys within the `prefix` range. Powers
     /// `Gt` / `Ge` range queries on a secondary index, where the lower
     /// bound is the predicate's target value (not the field prefix itself).
-    pub fn scan_from_max(
+    ///
+    /// A key a range tombstone hides comes back as a deleted one. When that
+    /// tombstone hides everything this file holds in its range, the rest of the
+    /// range is seeked past, so a long deleted run costs two rows.
+    pub fn scan_from_max<'a>(
         &self,
         prefix: &[u8],
         start_user_key: &[u8],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
         max_distinct: usize,
     ) -> Result<Vec<Row>> {
         if max_distinct == 0 || !start_user_key.starts_with(prefix) {
             return Ok(Vec::new());
         }
+        let at = at.into();
+        let mut cover = at.cursor();
+        let mut skip = CoveredRun::default();
+        let mut start_user_key = start_user_key;
         let mut results: Vec<Row> = Vec::new();
         let mut taken = crate::key::TakenKeys::default();
 
-        for index in self.seek_block(start_user_key, 0)..self.index.len() {
+        let mut index = self.seek_block(start_user_key, 0);
+        'blocks: while index < self.index.len() {
             let mut block = self.walk_block(index)?;
+            index += 1;
             while let Some(entry) = block.next()? {
                 let user_key = block.user_key(&entry);
                 if user_key < start_user_key {
@@ -232,7 +292,8 @@ impl SstReader {
                     block.check_rest()?;
                     return Ok(results);
                 }
-                if block.version(&entry) > version {
+                let version = block.version(&entry);
+                if version > at.version {
                     continue;
                 }
                 // Newest first, but a key's versions can have its extensions
@@ -240,6 +301,7 @@ impl SstReader {
                 if taken.is_taken(&results, block.key(&entry)) {
                     continue;
                 }
+                let hiding = cover.hiding(user_key, version);
                 let last = results.last().map(|(k, _)| k.as_ref());
                 if cfg!(debug_assertions)
                     && max_distinct != usize::MAX
@@ -251,10 +313,22 @@ impl SstReader {
                     block.check_rest()?;
                     crate::key::debug_assert_prefix_free(last, &user_key);
                 }
-                results.push((block.user_key_bytes(&entry), block.value(&entry)));
+                let value = block.value(&entry).filter(|_| hiding.is_none());
+                results.push((block.user_key_bytes(&entry), value));
                 if results.len() >= max_distinct {
                     block.check_next()?;
                     return Ok(results);
+                }
+                if let Some(to) = skip.after(hiding, self.max_entry_version()) {
+                    // Every row before `to` is hidden: go on from there, in
+                    // this block if it holds `to`'s rows, else in the one that
+                    // does.
+                    start_user_key = to;
+                    let next = self.seek_block(to, index - 1);
+                    if next >= index {
+                        index = next;
+                        continue 'blocks;
+                    }
                 }
             }
         }
@@ -266,13 +340,13 @@ impl SstReader {
     /// by the LSM bounded range-scan primitive that powers secondary-index
     /// `LIMIT N` push-down — cuts an O(prefix_size) per-SST walk down to
     /// O(N).
-    pub fn scan_prefix_max(
+    pub fn scan_prefix_max<'a>(
         &self,
         prefix: &[u8],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
         max_distinct: usize,
     ) -> Result<Vec<Row>> {
-        self.scan_from_max(prefix, prefix, version, max_distinct)
+        self.scan_from_max(prefix, prefix, at, max_distinct)
     }
 
     /// The block, at or after `from`, where a walk for user keys that are, or

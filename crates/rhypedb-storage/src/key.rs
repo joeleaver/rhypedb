@@ -117,6 +117,13 @@ pub(crate) fn debug_assert_prefix_free(prev: Option<&[u8]>, next: &[u8]) {
     );
 }
 
+/// The user key and the version in an internal key (see [`InternalKey`]), which
+/// must be at least the version's 8 bytes long.
+pub(crate) fn split_internal_key(internal_key: &[u8]) -> (&[u8], u64) {
+    let (user_key, suffix) = internal_key.split_at(internal_key.len() - 8);
+    (user_key, !u64::from_be_bytes(suffix.try_into().expect("8 bytes")))
+}
+
 /// Whether user key `next` is a strict prefix of `prev`, the one before it.
 #[inline]
 pub(crate) fn follows_its_extension(prev: Option<&[u8]>, next: &[u8]) -> bool {

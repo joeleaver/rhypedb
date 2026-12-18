@@ -20,6 +20,7 @@ mod compression;
 mod corrupt;
 mod multi;
 mod pruning;
+mod ranges;
 mod round_trip;
 mod scan;
 mod zone;
