@@ -86,7 +86,8 @@ fn a_filtered_scan_returns_no_stale_row_when_the_newer_block_is_pruned() {
     let s = tree.read_snapshot();
     let pred = FieldPredicate { field_id: 0, op: CompareOp::Gt, target: 40 };
     assert_eq!(tree.scan_prefix_at(&s, b"k:").unwrap(), vec![(Bytes::from("k:a"), Bytes::from_static(&[10]))]);
-    // The caller re-checks the predicate on each row, and these rows pass it.
+    // The caller re-checks the predicate on each row, and the stale rows the
+    // scan returned before #144 (`k:a = 50`, `k:b = 50`) pass it.
     assert_eq!(tree.scan_prefix_filtered_at(&s, b"k:", &pred).unwrap(), vec![]);
 }
 
@@ -287,4 +288,35 @@ fn check_random_history(seed: u64, rng: &mut StdRng, mut key: impl FnMut(&mut St
             }
         }
     }
+}
+
+/// One key whose versions run through a block that is read, a skipped one
+/// and another read one: the file's run holds the key once, at its newest.
+#[test]
+fn a_key_through_a_skipped_block_comes_once_from_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = zone_tree(dir.path());
+    for i in 0..15 {
+        put_kv(&tree, format!("k:a{i:02}").as_bytes(), &[50]);
+    }
+    // Snapshots keep every version through the flush.
+    let mut held = Vec::new();
+    for _ in 0..17 {
+        put_kv(&tree, b"k:b", &[10]);
+        held.push(tree.read_snapshot());
+    }
+    put_kv(&tree, b"k:b", &[60]);
+    for i in 0..15 {
+        put_kv(&tree, format!("k:c{i:02}").as_bytes(), &[50]);
+    }
+    tree.flush().unwrap();
+    // Entries: 15 `k:a`, then `k:b` newest (60) to oldest, then 15 `k:c`.
+    // Block 0 ends with `k:b = 60`; block 1 is 16 versions of 10; block 2
+    // starts with the oldest `k:b`.
+    let file = crate::sst::SstReader::open(&sst_files(dir.path())[0]).unwrap();
+    let scan = file.scan_prefix_filtered(b"k:", u64::MAX, &gt(40)).unwrap();
+    assert_eq!(scan.skipped, vec![1]);
+    let b: Vec<_> = scan.rows.iter().filter(|(k, _)| k.as_ref() == b"k:b").collect();
+    assert_eq!(b, vec![&(Bytes::from("k:b"), Some(Bytes::from_static(&[60])))]);
+    drop((scan, file, held));
 }

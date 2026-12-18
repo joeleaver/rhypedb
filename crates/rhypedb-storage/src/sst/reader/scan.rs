@@ -55,7 +55,8 @@ impl SstReader {
 
         let mut rows: Vec<Row> = Vec::new();
         let mut skipped: Vec<usize> = Vec::new();
-        // The last key emitted, unless a block was skipped since.
+        // The last key emitted. A skipped block between doesn't change it: the
+        // key's versions there are older than the one emitted.
         let mut last_user_key: Option<Bytes> = None;
         let start = self.seek_block(prefix, 0);
 
@@ -69,7 +70,6 @@ impl SstReader {
                 predicate.target,
             );
             if ruled_out {
-                last_user_key = None;
                 skipped.push(index);
                 // Except the first: only its index key says that the rows
                 // sought don't start in the block before it, so check that key.
