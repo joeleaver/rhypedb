@@ -30,7 +30,8 @@ impl Vectorizer {
 /// makes the database refuse to open.
 ///
 /// Close the database, and everything that holds its storage, first: Windows
-/// refuses to overwrite a mapped file.
+/// refuses to overwrite a mapped file. That includes keys and values read from
+/// it, which point into the mapping: copy them out first.
 pub fn damage_row(data_dir: &Path, user_key: &[u8]) {
     // An entry: `[key_len u32][value_len u32][user_key][version u64][value]`.
     let key_len = (user_key.len() as u32 + 8).to_be_bytes();
