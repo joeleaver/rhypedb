@@ -107,7 +107,7 @@ impl Vectorizer {
                     set.len()
                 );
             }
-            let mut c = self.brute_force_restricted(&index_key, &index, &query_vec[0], set);
+            let mut c = self.brute_force_restricted(&index_key, &index, &query_vec[0], set)?;
             c.truncate(retrieval_k);
             c
         } else {
@@ -121,7 +121,7 @@ impl Vectorizer {
         // exact order IS what we return. Skipped on the brute path (already
         // exact).
         if exact_rescore && !use_brute {
-            candidates = self.rerank_candidates(&index_key, &index, &query_vec[0], candidates);
+            candidates = self.rerank_candidates(&index_key, &index, &query_vec[0], candidates)?;
         }
 
         // Cross-encoder rerank: only when explicitly enabled AND we can read
@@ -143,7 +143,7 @@ impl Vectorizer {
                     let snapshot = self.storage.read_snapshot();
                     for (obj_id, _dist) in &candidates {
                         let obj_key = KeyBuilder::object(type_id, *obj_id);
-                        if let Ok(Some(data)) = self.storage.get_at(&snapshot, &obj_key) {
+                        if let Some(data) = self.storage.get_at(&snapshot, &obj_key)? {
                             let fields = deserialize_fields(&data);
                             if let Some(Value::String(text)) = fields.get(&source_field) {
                                 candidate_texts.push((*obj_id, text.clone()));
@@ -272,7 +272,7 @@ impl Vectorizer {
                 eprintln!("[brute] key={index_key} restrict={} (exact small-set path)", set.len());
             }
             return Ok(self
-                .brute_force_restricted(&index_key, &index, query_vec, set)
+                .brute_force_restricted(&index_key, &index, query_vec, set)?
                 .into_iter()
                 .map(|(id, dist)| SimilarHit::by_distance(id, dist))
                 .collect());
@@ -280,7 +280,7 @@ impl Vectorizer {
 
         let results = index.search(query_vec, k, ef);
         let results = if exact_rescore {
-            self.rerank_candidates(&index_key, &index, query_vec, results)
+            self.rerank_candidates(&index_key, &index, query_vec, results)?
         } else {
             results
         };
@@ -303,9 +303,8 @@ impl Vectorizer {
     /// Robustness: candidates whose f32 is missing, corrupt, or a mismatched
     /// dimension are scored `f32::INFINITY` so they sort last — they are never
     /// dropped, so a rerank can never under-fill relative to the ANN result. A
-    /// single consistent snapshot is used for the whole batch. On a storage
-    /// error the ANN order is returned unchanged (rerank is a best-effort recall
-    /// boost, not a hard guarantee — failing the query would be worse).
+    /// single consistent snapshot is used for the whole batch. A storage error
+    /// fails the search: the approximate order would pass for the exact one.
     /// Score a set of object ids against `query_vec` using the index `metric`
     /// and the FULL-PRECISION f32 in the LSM `v:` keyspace. Missing / corrupt /
     /// dimension-mismatched vectors score `f32::INFINITY` (kept, sorted last —
@@ -313,8 +312,7 @@ impl Vectorizer {
     /// Sorted ascending by `(distance, id)`: the id tie-break keeps the order
     /// deterministic across f32 ties (common at low bit-widths) and unordered id
     /// sources (a filter's `HashSet`). One consistent LSM snapshot covers the
-    /// whole batch. Returns `None` ONLY on a storage error, so the caller can
-    /// pick its own fallback (the ANN order, for rerank). Shared by
+    /// whole batch. Shared by
     /// [`Self::rerank_candidates`] and [`Self::brute_force_restricted`].
     pub(super) fn exact_rescore(
         &self,
@@ -323,14 +321,14 @@ impl Vectorizer {
         metric: Metric,
         query_vec: &[f32],
         ids: &[u64],
-    ) -> Option<Vec<(u64, f32)>> {
+    ) -> EngineResult<Vec<(u64, f32)>> {
         let snapshot = self.storage.read_snapshot();
         let keys: Vec<Bytes> = ids
             .iter()
             .map(|id| KeyBuilder::vector(type_id, *id, field_id))
             .collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(|b| b.as_ref()).collect();
-        let vals = self.storage.multi_get_at(&snapshot, &key_refs).ok()?;
+        let vals = self.storage.multi_get_at(&snapshot, &key_refs)?;
 
         let mut scored: Vec<(u64, f32)> = ids
             .iter()
@@ -348,7 +346,7 @@ impl Vectorizer {
         // `total_cmp` is a total order (finite ascending, `INFINITY` last); the
         // `id` tie-break makes the result deterministic.
         scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        Some(scored)
+        Ok(scored)
     }
 
     /// Exact brute-force k-NN over a *restricted* id set (a selective filter).
@@ -357,27 +355,20 @@ impl Vectorizer {
     /// directly. Reuses [`Self::exact_rescore`] (same missing→INFINITY +
     /// `(distance, id)` order as rerank), so a `.filter().similar()` over a small
     /// set returns the TRUE top-k within the filter. Returns the full sorted set
-    /// — the caller trims to k. On a storage error returns the ids unscored, in
-    /// id order (best-effort; never fails the query).
+    /// — the caller trims to k.
     pub(super) fn brute_force_restricted(
         &self,
         index_key: &str,
         index: &QuantizedIndex,
         query_vec: &[f32],
         restrict: &HashSet<u64>,
-    ) -> Vec<(u64, f32)> {
+    ) -> EngineResult<Vec<(u64, f32)>> {
         let (type_id, field_id) = match self.resolve_index_ids(index_key) {
             Some(ids) => ids,
-            None => return Vec::new(),
+            None => return Ok(Vec::new()),
         };
         let ids: Vec<u64> = restrict.iter().copied().collect();
         self.exact_rescore(type_id, field_id, index.metric(), query_vec, &ids)
-            .unwrap_or_else(|| {
-                let mut v: Vec<(u64, f32)> =
-                    ids.into_iter().map(|id| (id, f32::INFINITY)).collect();
-                v.sort_by_key(|(id, _)| *id);
-                v
-            })
     }
 
     pub(super) fn rerank_candidates(
@@ -386,21 +377,16 @@ impl Vectorizer {
         index: &QuantizedIndex,
         query_vec: &[f32],
         candidates: Vec<(u64, f32)>,
-    ) -> Vec<(u64, f32)> {
+    ) -> EngineResult<Vec<(u64, f32)>> {
         if candidates.is_empty() {
-            return candidates;
+            return Ok(candidates);
         }
         let (type_id, field_id) = match self.resolve_index_ids(index_key) {
             Some(ids) => ids,
-            None => return candidates,
+            None => return Ok(candidates),
         };
         let ids: Vec<u64> = candidates.iter().map(|(id, _)| *id).collect();
-        // On a storage error keep the ANN order (best-effort — failing the query
-        // would be worse than returning the approximate distances).
-        let scored = match self.exact_rescore(type_id, field_id, index.metric(), query_vec, &ids) {
-            Some(s) => s,
-            None => return candidates,
-        };
+        let scored = self.exact_rescore(type_id, field_id, index.metric(), query_vec, &ids)?;
         if std::env::var_os("RHYPEDB_DEBUG_RERANK").is_some() {
             let missing = scored.iter().filter(|(_, d)| d.is_infinite()).count();
             let finite: Vec<f32> = scored
@@ -419,7 +405,7 @@ impl Vectorizer {
                 &scored[..scored.len().min(3)]
             );
         }
-        scored
+        Ok(scored)
     }
 
     /// Expected dimension of a Vector field, or an error if the field isn't a

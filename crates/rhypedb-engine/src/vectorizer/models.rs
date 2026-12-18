@@ -25,15 +25,11 @@ impl Vectorizer {
 
     /// Get aggregate indexing status: pending queue depth, indexed count, and
     /// vectors loaded in each HNSW index.
-    pub fn status(&self) -> IndexingStatus {
+    pub fn status(&self) -> EngineResult<IndexingStatus> {
         // Count pending jobs in the queue.
         let snapshot = self.storage.read_snapshot();
         let prefix = KeyBuilder::queue_prefix();
-        let pending = self
-            .storage
-            .scan_prefix_at(&snapshot, &prefix)
-            .map(|e| e.len())
-            .unwrap_or(0);
+        let pending = self.storage.scan_prefix_at(&snapshot, &prefix)?.len();
 
         // Count vectors in each HNSW index.
         let indexes = self.indexes.read();
@@ -45,7 +41,7 @@ impl Vectorizer {
             });
         }
 
-        IndexingStatus {
+        Ok(IndexingStatus {
             pending,
             index_stats,
             model_error: self.model_error(),
@@ -53,7 +49,7 @@ impl Vectorizer {
             reranker_error: self.reranker_error(),
             reranker_loaded: self.reranker_loaded(),
             awaiting_reopen: self.awaiting_reopen.load(Ordering::Relaxed),
-        }
+        })
     }
 
     /// The most recent embedding-model load failure, if one is currently in

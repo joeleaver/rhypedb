@@ -10,7 +10,7 @@ fn scan_prefix_returns_matching_entries() {
 
     // Scan for objects of type 3 only.
     let prefix = KeyBuilder::object_prefix(3);
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert_eq!(results.len(), 100, "should find all 100 objects of type 3");
 
     // Verify all results belong to type 3.
@@ -41,7 +41,7 @@ fn scan_prefix_uses_sparse_index() {
     );
 
     // And it should still return the right results.
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert_eq!(results.len(), 200);
 }
 
@@ -53,7 +53,7 @@ fn scan_prefix_at_start_of_file() {
 
     let reader = SstReader::open(&sst_path).unwrap();
     let prefix = KeyBuilder::object_prefix(1);
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert_eq!(results.len(), 100);
 }
 
@@ -66,7 +66,7 @@ fn scan_prefix_no_match() {
     let reader = SstReader::open(&sst_path).unwrap();
     // Type 99 doesn't exist.
     let prefix = KeyBuilder::object_prefix(99);
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert!(results.is_empty());
 }
 
@@ -87,7 +87,7 @@ fn scan_prefix_before_all_keys() {
     let reader = SstReader::open(&sst_path).unwrap();
     // Looking for type 1 — sorts before everything.
     let prefix = KeyBuilder::object_prefix(1);
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert!(results.is_empty());
 }
 
@@ -100,7 +100,7 @@ fn scan_prefix_empty_sst() {
 
     let reader = SstReader::open(&sst_path).unwrap();
     let prefix = KeyBuilder::object_prefix(1);
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert!(results.is_empty());
 }
 
@@ -122,7 +122,7 @@ fn scan_prefix_only_returns_latest_version_per_key() {
 
     let reader = SstReader::open(&sst_path).unwrap();
     let prefix = KeyBuilder::object_prefix(1);
-    let results = reader.scan_prefix(&prefix, 7);
+    let results = reader.scan_prefix(&prefix, 7).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].1, Some(Bytes::from("v5")));
 }
@@ -158,6 +158,6 @@ fn scan_prefix_speedup_via_sparse_index() {
     );
 
     // And results must be correct.
-    let results = reader.scan_prefix(&prefix, u64::MAX);
+    let results = reader.scan_prefix(&prefix, u64::MAX).unwrap();
     assert_eq!(results.len(), 100);
 }

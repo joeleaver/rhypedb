@@ -1,6 +1,7 @@
 //! Compaction: merging runs of SSTs (size-tiered or all at once) with version
 //! GC, inline or on the background worker.
 
+use std::io::Write as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -229,6 +230,9 @@ pub(super) fn compaction_worker(
     state: Arc<(parking_lot::Mutex<CompactionState>, parking_lot::Condvar)>,
     weak: std::sync::Weak<LsmCore>,
 ) {
+    // The last compaction error logged, so a failure that repeats on every
+    // signal is logged once.
+    let mut last_error: Option<String> = None;
     loop {
         // Phase A: wait for work. Block on the condvar until something
         // sets `pending` or `shutdown`. Coalescing falls out for free —
@@ -256,14 +260,36 @@ pub(super) fn compaction_worker(
                 }
             }
             let _outer_guard = lsm.compaction_mutex.lock();
-            // Errors are logged (best-effort) but don't kill the worker —
-            // an SST write failure on one cycle shouldn't prevent us from
-            // trying again on the next signal.
             // Size-tiered, repeated while a run qualifies (one merge can
-            // complete the next tier). Stop early on shutdown.
+            // complete the next tier). Stop early on shutdown. An error is
+            // logged, once until it changes, and doesn't stop the worker: a
+            // failed write is tried again on the next signal. (A damaged input
+            // fails every time; its file stays, see "A damaged data file" in
+            // the operations docs.)
             let mut merged = false;
-            while let Ok(true) = lsm.compact_inner(CompactionScope::Tiered) {
-                merged = true;
+            loop {
+                match lsm.compact_inner(CompactionScope::Tiered) {
+                    Ok(true) => (merged, last_error) = (true, None),
+                    Ok(false) => {
+                        last_error = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if last_error.as_ref() != Some(&e) {
+                            // Not `eprintln!`: it panics on a closed stderr,
+                            // and the worker must live on to mark itself idle.
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "rhypedb: a compaction in {} failed ({e}); it is retried after \
+                                 the next flush",
+                                lsm.config.data_dir.display()
+                            );
+                            last_error = Some(e);
+                        }
+                        break;
+                    }
+                }
                 if state.0.lock().shutdown {
                     break;
                 }

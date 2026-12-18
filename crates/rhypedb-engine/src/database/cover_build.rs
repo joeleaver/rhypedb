@@ -254,7 +254,7 @@ pub(super) fn build_covering_rev_value(
                 continue;
             };
             let target_key = KeyBuilder::object(target_type_id, *tid);
-            if let Ok(Some(target_data)) = db.storage.get(txn, &target_key) {
+            if let Some(target_data) = db.storage.get(txn, &target_key)? {
                 let nested =
                     with_nested_forward_covers(db, txn, &rel.target_type, target_data, *tid)?;
                 let target_version = db.snapshot_generation(txn, target_type_id, *tid)?;
@@ -332,7 +332,7 @@ fn with_nested_forward_covers(
             continue;
         };
         let next_key = KeyBuilder::object(next_type_id, next_tid);
-        let Ok(Some(next_data)) = db.storage.get(txn, &next_key) else {
+        let Some(next_data) = db.storage.get(txn, &next_key)? else {
             continue;
         };
         wrote_any = true;

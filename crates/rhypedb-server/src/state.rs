@@ -13,6 +13,9 @@ use rhypedb_schema::Schema;
 
 use crate::query_cache::QueryCache;
 
+/// What [`AppState::metering_cache`] holds.
+pub(crate) type MeteringCounts = (std::time::Instant, Result<(u64, u64), String>);
+
 pub(crate) struct AppState {
     /// The live database handle. Wrapped in `ArcSwap` so an in-place hot-reload
     /// (after a `change_field_type` migration cuts over, or via `/admin/reload`)
@@ -79,10 +82,11 @@ pub(crate) struct AppState {
     /// per-instance metering signal exposed in `/status`. Bumped once per query.
     pub(crate) queries_total: Arc<AtomicU64>,
     /// Short-TTL cache of the expensive `/status` count scans (object/edge live
-    /// counts): `(as_of, objects, edges)`. `/status` is open + loopback-only, so
+    /// counts): when they were taken, and `(objects, edges)` or the error
+    /// that stopped the scan. `/status` is open + loopback-only, so
     /// this bounds how often a hammering caller can trigger an O(n) keyspace scan
     /// (self-amplification) — at most once per [`METERING_CACHE_TTL`].
-    pub(crate) metering_cache: std::sync::Mutex<Option<(std::time::Instant, u64, u64)>>,
+    pub(crate) metering_cache: std::sync::Mutex<Option<MeteringCounts>>,
     /// P4 data-plane authz — the compiled default-deny security-rules program, or `None` = **authz
     /// off** (every `ExecContext` gets `rules = None`, so the executor takes its exact pre-P4 path).
     /// Fixed at startup; a schema hot-reload does NOT recompile rules — a stale rule referencing a
