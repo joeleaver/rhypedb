@@ -205,3 +205,54 @@ fn ordered_index_keys_layout() {
     assert_eq!(KeyBuilder::ordered_index_state_ids(&state), Some((7, 9)));
     assert_eq!(KeyBuilder::ordered_index_state_ids(&prefix), None);
 }
+
+/// Feeds `entries` (user key, version), sorted into internal order, through
+/// `TakenKeys` and returns the (key, version) it takes for each key.
+fn taken(entries: &[(&[u8], u64)]) -> Vec<(Vec<u8>, u64)> {
+    let mut walk: Vec<InternalKey> = entries.iter().map(|(k, v)| InternalKey::new(k, *v)).collect();
+    walk.sort();
+    let mut rows: Vec<(Bytes, u64)> = Vec::new();
+    let mut taken = TakenKeys::default();
+    for ik in &walk {
+        if !taken.is_taken(&rows, ik.as_bytes()) {
+            rows.push((Bytes::copy_from_slice(ik.user_key()), ik.version()));
+        }
+    }
+    rows.into_iter().map(|(k, v)| (k.to_vec(), v)).collect()
+}
+
+/// Each key once, at its newest version, sorted.
+fn newest(entries: &[(&[u8], u64)]) -> Vec<(Vec<u8>, u64)> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in entries {
+        let e = map.entry(k.to_vec()).or_insert(*v);
+        *e = (*e).max(*v);
+    }
+    map.into_iter().collect()
+}
+
+fn assert_taken_once(entries: &[(&[u8], u64)]) {
+    let mut got = taken(entries);
+    got.sort();
+    assert_eq!(got, newest(entries), "{entries:x?}");
+}
+
+#[test]
+fn taken_keys_takes_each_key_once_at_its_newest() {
+    // `k`'s versions with extensions of it between them: `k‖FF×7‖FB` sorts
+    // between k@5 and k@3, and `k‖FF×7‖FB‖FF×7‖F0` between that key's own.
+    assert_taken_once(&[
+        (b"k", 5),
+        (b"k", 3),
+        (b"k\xff\xff\xff\xff\xff\xff\xff\xfb", 4),
+        (b"k\xff\xff\xff\xff\xff\xff\xff\xfb", 20),
+        (b"k\xff\xff\xff\xff\xff\xff\xff\xfb\xff\xff\xff\xff\xff\xff\xff\xf0", 1),
+        (b"k1", 9),
+        (b"l", 1),
+    ]);
+    // A shorter key between two versions of a longer one: a@1
+    // (`a‖FF×7‖FE`) sorts between a\xff@512 and a\xff@2.
+    assert_taken_once(&[(b"a", 1), (b"a\xff", 2), (b"a\xff", 512)]);
+    assert_taken_once(&[(b"a", 1), (b"a", 600), (b"a\xff", 2), (b"a\xff", 512), (b"a\xff\xff", 3)]);
+    assert_taken_once(&[(b"", 1), (b"", 2), (b"x", 1), (b"\xff", 300)]);
+}
