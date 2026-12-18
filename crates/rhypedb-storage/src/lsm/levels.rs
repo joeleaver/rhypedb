@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::memtable::MemTable;
+use crate::range_delete::{ReadCover, TombstoneSet};
 use crate::sst::SstReader;
 
 use super::LsmCore;
@@ -35,16 +36,37 @@ pub(crate) struct Levels {
     /// Oldest → newest. `Arc` so a compaction or a reader can hold them for a
     /// long read without holding any lock.
     pub(crate) ssts: Vec<Arc<SstReader>>,
+    /// The range tombstones of the frozen memtables and the SSTs, which no
+    /// longer change: one set per source that has any.
+    tombstones: Vec<Arc<TombstoneSet>>,
 }
 
 impl Levels {
     /// A tree with `active` as its memtable and `ssts` (oldest → newest).
     pub(crate) fn new(active: Arc<MemTable>, ssts: Vec<Arc<SstReader>>) -> Self {
-        Self {
-            active,
-            immutables: Vec::new(),
-            ssts,
+        Self::of(active, Vec::new(), ssts)
+    }
+
+    fn of(
+        active: Arc<MemTable>,
+        immutables: Vec<Arc<MemTable>>,
+        ssts: Vec<Arc<SstReader>>,
+    ) -> Self {
+        let mut tombstones: Vec<_> =
+            ssts.iter().filter_map(|sst| sst.tombstones()).cloned().collect();
+        tombstones.extend(immutables.iter().flat_map(|mt| mt.tombstone_sets()));
+        Self { active, immutables, ssts, tombstones }
+    }
+
+    /// The range tombstones a read at `version` must honour, from every source:
+    /// whichever source one sits in, it may hide entries of any other. `None`
+    /// when there are none, as in every store that never deleted a range.
+    pub(crate) fn read_cover(&self, version: u64) -> Option<ReadCover> {
+        let active = self.active.tombstone_sets();
+        if self.tombstones.is_empty() && active.is_empty() {
+            return None;
         }
+        ReadCover::new(version, self.tombstones.iter().cloned().chain(active))
     }
 
     /// The active memtable frozen onto the end of the frozen list, with a
@@ -52,11 +74,7 @@ impl Levels {
     pub(crate) fn rotated(&self) -> Self {
         let mut immutables = self.immutables.clone();
         immutables.push(Arc::clone(&self.active));
-        Self {
-            active: Arc::new(MemTable::new()),
-            immutables,
-            ssts: self.ssts.clone(),
-        }
+        Self::of(Arc::new(MemTable::new()), immutables, self.ssts.clone())
     }
 
     /// `frozen` replaced by `sst`, the SST it was flushed to: both changes in
@@ -64,16 +82,16 @@ impl Levels {
     pub(crate) fn with_flushed(&self, frozen: &Arc<MemTable>, sst: Arc<SstReader>) -> Self {
         let mut ssts = self.ssts.clone();
         ssts.push(sst);
-        Self {
-            active: Arc::clone(&self.active),
-            immutables: self
-                .immutables
-                .iter()
-                .filter(|mt| !Arc::ptr_eq(mt, frozen))
-                .cloned()
-                .collect(),
-            ssts,
-        }
+        let still_frozen =
+            self.immutables.iter().filter(|mt| !Arc::ptr_eq(mt, frozen)).cloned().collect();
+        Self::of(Arc::clone(&self.active), still_frozen, ssts)
+    }
+
+    /// `sst` added as the newest SST.
+    pub(crate) fn with_sst(&self, sst: Arc<SstReader>) -> Self {
+        let mut ssts = self.ssts.clone();
+        ssts.push(sst);
+        Self::of(Arc::clone(&self.active), self.immutables.clone(), ssts)
     }
 
     /// The SSTs whose paths are in `merged` (one contiguous run) replaced by
@@ -97,11 +115,7 @@ impl Levels {
                 ssts.push(Arc::clone(sst));
             }
         }
-        Self {
-            active: Arc::clone(&self.active),
-            immutables: self.immutables.clone(),
-            ssts,
-        }
+        Self::of(Arc::clone(&self.active), self.immutables.clone(), ssts)
     }
 }
 

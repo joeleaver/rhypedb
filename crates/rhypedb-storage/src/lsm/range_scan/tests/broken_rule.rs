@@ -158,10 +158,27 @@ fn random_bound(rng: &mut StdRng, stored: &[Vec<u8>]) -> Bound<Vec<u8>> {
     if rng.random_bool(0.5) { Included(key) } else { Excluded(key) }
 }
 
-/// Puts and deletes of the keys in `stored`, buffered in `txn` and applied to
-/// `model`.
-fn stage(rng: &mut StdRng, tree: &LsmTree, stored: &[Vec<u8>], txn: &mut Transaction, model: &mut Model) {
+/// Puts and deletes of the keys in `stored`, and range deletes if `ranges`,
+/// buffered in `txn` and applied to `model`.
+fn stage(
+    rng: &mut StdRng,
+    tree: &LsmTree,
+    stored: &[Vec<u8>],
+    ranges: bool,
+    txn: &mut Transaction,
+    model: &mut Model,
+) {
     for _ in 0..rng.random_range(1..4) {
+        if ranges && rng.random_bool(0.25) {
+            let (Included(from) | Excluded(from), Included(to) | Excluded(to)) =
+                (random_bound(rng, stored), random_bound(rng, stored))
+            else {
+                continue;
+            };
+            tree.delete_range(txn, &from, &to).unwrap();
+            model.retain(|key, _| !(from <= *key && *key < to));
+            continue;
+        }
         let key = &stored[rng.random_range(0..stored.len())];
         if rng.random_bool(0.3) {
             tree.delete(txn, key).unwrap();
@@ -196,13 +213,14 @@ fn random_keyspaces_give_the_right_rows_or_panic() {
             .iter()
             .all(|a| stored.iter().all(|b| a == b || !b.starts_with(a)));
         let flushes = [0.0, 0.2][rng.random_range(0..2)];
+        let ranges = seed % 2 == 1;
 
         let tree = in_memory();
         let mut committed = Model::new();
         let mut readers = Vec::new();
         for _ in 0..rng.random_range(1..16) {
             let mut txn = tree.begin_txn();
-            stage(rng, &tree, &stored, &mut txn, &mut committed);
+            stage(rng, &tree, &stored, ranges, &mut txn, &mut committed);
             tree.commit(&mut txn).unwrap();
             if rng.random_bool(flushes) {
                 tree.flush().unwrap();
@@ -214,7 +232,7 @@ fn random_keyspaces_give_the_right_rows_or_panic() {
         readers.push((tree.begin_txn(), committed));
         if rng.random_bool(0.3) {
             let (txn, sees) = readers.last_mut().unwrap();
-            stage(rng, &tree, &stored, txn, sees);
+            stage(rng, &tree, &stored, ranges, txn, sees);
             txn.end_statement();
         }
         if rng.random_bool(0.5) {

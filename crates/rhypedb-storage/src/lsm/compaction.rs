@@ -1,8 +1,9 @@
 //! Compaction: merging runs of SSTs (size-tiered or all at once) with version
 //! GC, inline or on the background worker.
 
+use std::io::Write as _;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,6 +13,10 @@ use crate::sst::{SstReader, SstWriter};
 use crate::{Error, Result};
 
 use super::{CompactionState, LsmCore, discard_sst_tmp};
+
+mod merge_job;
+
+use merge_job::MergeJob;
 
 impl LsmCore {
     /// Compact ALL SST files into a single new SST (a "major" compaction),
@@ -61,79 +66,34 @@ impl LsmCore {
         // inputs. Confirm data-dir ownership before mutating the SST set.
         self.verify_owner()?;
 
-        // Capture the EXACT set of SSTs being merged from one view of the
-        // sources. `flush()` only ever APPENDS to the SST list, so any SST that
-        // appears after this view is a flush that raced the (lock-free) merge
-        // below and carries committed data we must NEITHER merge NOR delete.
-        // The run is CONTIGUOUS in the oldest→newest order, so the merged
-        // output can take its place without reordering shadowing between files.
-        //
-        // The GC horizon is read AFTER the inputs are captured, once, and
-        // decides every drop below. No input can then hold a version newer
-        // than the visible one the horizon starts from (a flush excludes
-        // commits, so an SST holds only published versions), and whatever
-        // snapshot is taken from here on is at least the horizon: no read, in
-        // progress or to come, needs a version this merge drops.
-        let (inputs, bottommost, gc_horizon) = {
-            let levels = self.levels();
-            let ssts = &levels.ssts;
-            let run = match scope {
-                CompactionScope::All if ssts.len() >= 2 => 0..ssts.len(),
-                CompactionScope::All => return Ok(false),
-                CompactionScope::Tiered => {
-                    let sizes: Vec<u64> = ssts.iter().map(|s| s.file_size()).collect();
-                    match pick_tiered_run(&sizes, self.config.compact_trigger_ssts) {
-                        Some(run) => run,
-                        None => return Ok(false),
-                    }
-                }
-            };
-            // No SST older than the run: a tombstone at the run's floor then
-            // shadows nothing and can go.
-            let bottommost = run.start == 0;
-            let inputs: Vec<Arc<SstReader>> = ssts[run].to_vec();
-            (inputs, bottommost, self.txn_manager.gc_horizon())
+        let Some(job) = self.plan_merge(scope)? else {
+            return Ok(false);
         };
-        let merged_paths: Vec<PathBuf> = inputs.iter().map(|s| s.path().to_path_buf()).collect();
         if self.in_memory {
-            return self.compact_in_memory(inputs, merged_paths, bottommost, gc_horizon);
+            return self.compact_in_memory(job);
         }
 
-        let sst_id = self
-            .next_sst_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let sst_path = self
-            .config
-            .data_dir
-            .join("sst")
-            .join(format!("{sst_id:08}.sst"));
+        let sst_path = self.next_sst_path();
 
         // Compaction writes the WHOLE merged SST before unlinking any input, so
         // on a full disk it fails mid-write. Unlink the partial `.sst.tmp` on
         // that error path — otherwise each retry (the background worker
         // re-triggers) strands another one until a restart's open-time sweep.
         let discard_tmp = |_: &Error| discard_sst_tmp(&sst_path);
-        let key_bound: usize = inputs.iter().map(|s| s.max_entry_count()).sum();
         let mut writer = SstWriter::new_with_key_bound(
             &sst_path,
             self.config.zone_extractor.clone(),
             self.config.block_compression,
-            key_bound,
+            job.key_bound(),
         )
-        .inspect_err(discard_tmp)?;
+        .inspect_err(discard_tmp)?
+        .with_ranges(job.output_ranges());
 
         // Fallible walks: a corrupt block ABORTS the compaction (propagated up)
         // BEFORE the merged SST is published and the inputs are deleted —
         // preserving the inputs. A silently-stopping walk would truncate the
         // merge and then the inputs would be unlinked = permanent data loss.
-        let mut merge = KWayMerge::new(&inputs).inspect_err(discard_tmp)?;
-        let mut gc = VersionGc::new(gc_horizon, bottommost);
-        while let Some((key, value)) = merge.next_entry().inspect_err(discard_tmp)? {
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value).inspect_err(discard_tmp)?;
-            }
-        }
-        drop(merge);
+        job.write_entries(&mut writer).inspect_err(discard_tmp)?;
 
         let meta = writer.finish().inspect_err(discard_tmp)?;
         // CRASH BOUNDARY: merged SST published on disk, but the manifest still
@@ -144,11 +104,12 @@ impl LsmCore {
         // Release our handles on the inputs before they can be deleted: once
         // no `Arc` remains, their mappings are unmapped (and on platforms that
         // refuse to delete a mapped file, the delete can succeed).
-        drop(inputs);
+        let keep_empty = job.keeps_empty_output();
+        let merged_paths = job.into_paths();
 
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
         let mut retire = merged_paths.clone();
-        let new_reader = if meta.entry_count == 0 {
+        let new_reader = if meta.entry_count == 0 && !keep_empty {
             // Everything we merged was compacted away: the empty output is
             // never named, and goes with the inputs.
             retire.push(sst_path.clone());
@@ -186,36 +147,24 @@ impl LsmCore {
     }
 
     /// The in-memory body of [`compact_inner`](Self::compact_inner): the same
-    /// k-way merge and version GC, into an SST held as bytes, spliced in where
+    /// merge, into an SST held as bytes, spliced in where
     /// the run was. The inputs are freed when their last reader lets go.
-    fn compact_in_memory(
-        &self,
-        inputs: Vec<Arc<SstReader>>,
-        merged_paths: Vec<PathBuf>,
-        bottommost: bool,
-        gc_horizon: u64,
-    ) -> Result<bool> {
+    fn compact_in_memory(&self, job: MergeJob) -> Result<bool> {
         let sst_id = self
             .next_sst_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let key_bound: usize = inputs.iter().map(|s| s.max_entry_count()).sum();
         let mut writer = SstWriter::new_in_memory(
             format!("{sst_id:08}.sst"),
             self.config.zone_extractor.clone(),
             self.config.block_compression,
-            key_bound,
-        )?;
-        let mut merge = KWayMerge::new(&inputs)?;
-        let mut gc = VersionGc::new(gc_horizon, bottommost);
-        while let Some((key, value)) = merge.next_entry()? {
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value)?;
-            }
-        }
-        drop(merge);
+            job.key_bound(),
+        )?
+        .with_ranges(job.output_ranges());
+        job.write_entries(&mut writer)?;
         let (meta, reader) = writer.finish_in_memory()?;
+        let output = (meta.entry_count > 0 || job.keeps_empty_output()).then(|| Arc::new(reader));
+        let merged_paths = job.into_paths();
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
-        let output = (meta.entry_count > 0).then(|| Arc::new(reader));
         self.publish_levels(|levels| levels.with_run_replaced(&merged, output));
         Ok(true)
     }
@@ -229,6 +178,9 @@ pub(super) fn compaction_worker(
     state: Arc<(parking_lot::Mutex<CompactionState>, parking_lot::Condvar)>,
     weak: std::sync::Weak<LsmCore>,
 ) {
+    // The last compaction error logged, so a failure that repeats on every
+    // signal is logged once.
+    let mut last_error: Option<String> = None;
     loop {
         // Phase A: wait for work. Block on the condvar until something
         // sets `pending` or `shutdown`. Coalescing falls out for free —
@@ -256,14 +208,36 @@ pub(super) fn compaction_worker(
                 }
             }
             let _outer_guard = lsm.compaction_mutex.lock();
-            // Errors are logged (best-effort) but don't kill the worker —
-            // an SST write failure on one cycle shouldn't prevent us from
-            // trying again on the next signal.
             // Size-tiered, repeated while a run qualifies (one merge can
-            // complete the next tier). Stop early on shutdown.
+            // complete the next tier). Stop early on shutdown. An error is
+            // logged, once until it changes, and doesn't stop the worker: a
+            // failed write is tried again on the next signal. (A damaged input
+            // fails every time; its file stays, see "A damaged data file" in
+            // the operations docs.)
             let mut merged = false;
-            while let Ok(true) = lsm.compact_inner(CompactionScope::Tiered) {
-                merged = true;
+            loop {
+                match lsm.compact_inner(CompactionScope::Tiered) {
+                    Ok(true) => (merged, last_error) = (true, None),
+                    Ok(false) => {
+                        last_error = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if last_error.as_ref() != Some(&e) {
+                            // Not `eprintln!`: it panics on a closed stderr,
+                            // and the worker must live on to mark itself idle.
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "rhypedb: a compaction in {} failed ({e}); it is retried after \
+                                 the next flush",
+                                lsm.config.data_dir.display()
+                            );
+                            last_error = Some(e);
+                        }
+                        break;
+                    }
+                }
                 if state.0.lock().shutdown {
                     break;
                 }

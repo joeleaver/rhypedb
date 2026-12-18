@@ -70,7 +70,7 @@ fn scan_prefix_filtered_skips_blocks_that_cant_match() {
         target: 1940,
     };
     let prefix = KeyBuilder::object_prefix(1);
-    let results = reader.scan_prefix_filtered(&prefix, u64::MAX, &predicate);
+    let results = reader.scan_prefix_filtered(&prefix, u64::MAX, &predicate).unwrap();
     // Block 2 entries 32..47 → years 1932..1947, of which 1941..1947 match (>1940 → 7 entries).
     // Block 3 entries 48..63 → years 1948..1963, all 16 match.
     // Caller re-evaluates predicate; for now we just check the candidate
@@ -134,8 +134,8 @@ fn v6_scan_prefix_filtered_matches_v5() {
     ] {
         let pred = FieldPredicate { field_id: YEAR_FIELD_ID, op, target };
         assert_eq!(
-            r5.scan_prefix_filtered(&prefix, u64::MAX, &pred),
-            r6.scan_prefix_filtered(&prefix, u64::MAX, &pred),
+            r5.scan_prefix_filtered(&prefix, u64::MAX, &pred).unwrap(),
+            r6.scan_prefix_filtered(&prefix, u64::MAX, &pred).unwrap(),
             "scan_prefix_filtered mismatch for {op:?} {target}"
         );
     }
@@ -167,6 +167,6 @@ fn scan_prefix_filtered_falls_back_when_no_zone_map() {
     };
     let prefix = KeyBuilder::object_prefix(1);
     // Empty zone map → can't rule out anything → returns everything.
-    let results = reader.scan_prefix_filtered(&prefix, u64::MAX, &predicate);
+    let results = reader.scan_prefix_filtered(&prefix, u64::MAX, &predicate).unwrap();
     assert_eq!(results.len(), 10);
 }

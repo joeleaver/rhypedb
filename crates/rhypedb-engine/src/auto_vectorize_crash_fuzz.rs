@@ -164,8 +164,8 @@ fn assert_recovered(dir: &Path) -> usize {
         passes += 1;
         assert!(passes <= COMMITS, "draining must converge");
     }
-    assert_eq!(vz.status().pending, 0, "nothing left queued");
-    assert_eq!(vz.status().awaiting_reopen, 0);
+    assert_eq!(vz.status().unwrap().pending, 0, "nothing left queued");
+    assert_eq!(vz.status().unwrap().awaiting_reopen, 0);
 
     let type_id = db.type_ids()["Note"];
     let field_id = db.field_ids()["Note.embedding"];

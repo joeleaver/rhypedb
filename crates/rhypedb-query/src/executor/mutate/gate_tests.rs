@@ -409,3 +409,42 @@ fn concurrent_rule_input_changes_never_let_a_denied_write_land() {
     });
     assert!(applied.load(Ordering::Relaxed) >= ROUNDS);
 }
+
+/// Inside the write, the rule needs a row that can't be read: the write fails
+/// with the storage error, not a denial, and changes nothing.
+#[test]
+fn a_damaged_row_fails_the_gated_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let others = |n| (0..n).for_each(|_| _ = user(&db, "other"));
+    others(30);
+    let alice = user(&db, "alice");
+    others(30);
+    let p = post(&db, "owner");
+    db.link("Post", p, "blocked", alice, None).unwrap();
+    db.storage().flush().unwrap();
+    let row = rhypedb_storage::key::KeyBuilder::object(db.type_ids()["User"], alice);
+    drop(db);
+    rhypedb_engine::test_support::damage_row(dir.path(), &row);
+    let db = open(dir.path());
+
+    // The check before the write passes on the title alone; the one inside it
+    // needs the blocked list too, once the title has changed.
+    let rules = r#"match Post {
+        allow update: if resource.title == "t" || !(request.auth.uid in resource.blocked.uid); }"#;
+    let c = ctx(&db, rules, "alice");
+    let fields = strings(&[("ownerUid", "alice")]);
+    for guard in both_guards() {
+        let gate = WriteGate::prepare(&c, Op::Update, "Post", &[p], Some(&fields)).unwrap().unwrap();
+        gate.race_once(|| {
+            db.update("Post", p, strings(&[("title", "changed")])).unwrap();
+        });
+        let r = update_one(&db, (&guard, Some(&gate)), None, "Post", p, &fields);
+        assert!(
+            matches!(r, Err(QueryError::Engine(rhypedb_engine::EngineError::Storage(_)))),
+            "{guard:?}: {r:?}"
+        );
+        assert_eq!(field(&db, "Post", p, "ownerUid"), s("owner"), "{guard:?}: nothing written");
+        db.update("Post", p, strings(&[("title", "t")])).unwrap();
+    }
+}

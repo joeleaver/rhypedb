@@ -261,7 +261,7 @@ fn an_unassigned_pending_state_gets_its_own_job_at_open() {
     reopened.set_embedder_loader(move |_, _| {
         Ok(Box::new(RecordingEmbedder(Arc::clone(&seen))) as Box<dyn Embedder>)
     });
-    assert_eq!(reopened.status().pending, 2, "the queued job plus a new one");
+    assert_eq!(reopened.status().unwrap().pending, 2, "the queued job plus a new one");
     while reopened.process_pending().unwrap() > 0 {}
     assert_eq!(reopened.get_state("Note", id, "embedding").unwrap(), VectorState::Indexed);
     assert_eq!(f.stored_vector(id), Some(vector_of("text")));
@@ -282,8 +282,8 @@ fn a_job_for_a_field_the_vectorizer_lacks_is_deferred_and_counted() {
     )
     .unwrap();
     assert_eq!(stale.process_pending().unwrap(), 0);
-    assert_eq!(stale.status().awaiting_reopen, 1);
-    assert_eq!(stale.status().pending, 0, "taken off the queue");
+    assert_eq!(stale.status().unwrap().awaiting_reopen, 1);
+    assert_eq!(stale.status().unwrap().pending, 0, "taken off the queue");
     let state = f.raw_state(id).unwrap();
     assert_eq!(VectorState::from(state[0]), VectorState::Pending, "still owed");
     drop(stale);

@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use rhypedb_storage::lsm::LsmTree;
 
-use crate::error::{EngineError, EngineResult};
+use crate::error::{CatalogError, EngineError, EngineResult};
 
 use super::DatabaseCore;
 use super::migration_types::{MigrationDriver, MigrationEvent, MigrationEventHub, MigrationSignal};
@@ -346,8 +346,9 @@ fn migration_driver_main(
         Ok(Err(e)) => Some(e),
         _ => None,
     };
-    // Card 5: surface a terminal driver error on the event stream (the plan was
-    // already parked Failed by run_parallel_backfill / run_cutover).
+    // Card 5: surface a terminal driver error on the event stream (unless the
+    // plan itself could not be read, it was already parked Failed by
+    // run_parallel_backfill / run_cutover).
     if let Some(e) = &error {
         events.publish(MigrationEvent::Failed {
             plan_id,
@@ -357,14 +358,27 @@ fn migration_driver_main(
     signal.mark_done(error);
 }
 
+/// The plan, or `None` if there is none (any more). A plan that could not be
+/// read is an error: it is still there, with a migration to finish.
+pub(super) fn plan_if_present(
+    read: EngineResult<crate::catalog::MigrationPlan>,
+) -> EngineResult<Option<crate::catalog::MigrationPlan>> {
+    match read {
+        Ok(plan) => Ok(Some(plan)),
+        Err(EngineError::Catalog(CatalogError::MissingRequiredKey { .. })) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The async driver's drive body: backfill (Converting) then cutover. Storage-
 /// only for the backfill (never needs the `Database`); upgrades the `Weak` just
-/// for the cutover. Returns the terminal error (which `run_parallel_backfill` /
+/// for the cutover. A plan that can't be read is an error too, and stays as it is for
+/// the next open. Otherwise returns the terminal error (which `run_parallel_backfill` /
 /// `run_cutover` have ALREADY parked the plan `Failed` for) so the driver can
 /// surface it to a `wait_for_migration` waiter; a clean completion, a pause, or
 /// a dropped-DB upgrade-`None` all return `Ok(())` (the plan is left for the next
 /// open in the drop case).
-fn drive_async_migration(
+pub(super) fn drive_async_migration(
     weak: &std::sync::Weak<DatabaseCore>,
     storage: &LsmTree,
     converter: &crate::catalog::RegisteredConverter,
@@ -375,9 +389,9 @@ fn drive_async_migration(
 ) -> EngineResult<()> {
     let plan = {
         let txn = storage.begin_txn();
-        match crate::catalog::load_migration_plan(storage, &txn, plan_id) {
-            Ok(p) => p,
-            Err(_) => return Ok(()), // plan vanished — nothing to drive
+        match plan_if_present(crate::catalog::load_migration_plan(storage, &txn, plan_id))? {
+            Some(p) => p,
+            None => return Ok(()), // plan vanished — nothing to drive
         }
     };
     let mut disp_paused = false;
@@ -419,9 +433,9 @@ fn drive_async_migration(
     // is being discarded anyway); cutover never runs on a cancelled plan.
     let post = {
         let txn = storage.begin_txn();
-        match crate::catalog::load_migration_plan(storage, &txn, plan_id) {
-            Ok(p) => p,
-            Err(_) => return Ok(()),
+        match plan_if_present(crate::catalog::load_migration_plan(storage, &txn, plan_id))? {
+            Some(p) => p,
+            None => return Ok(()),
         }
     };
     if post.phase == crate::catalog::MigrationPhase::RollingBack {

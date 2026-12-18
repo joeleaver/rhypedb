@@ -217,8 +217,8 @@ impl ZoneMap {
     }
 
     /// View a serialized zone map held in `data` (e.g. a slice of a mapped
-    /// SST) without copying its bounds. Trailing bytes past the bounds are
-    /// ignored, as `read_from` always did.
+    /// SST) without copying its bounds. `data` must be exactly the zone map:
+    /// a size or count that is damaged would read some bounds for others.
     pub fn from_bytes(data: bytes::Bytes) -> Result<Self> {
         let truncated = || Error::SstCorrupted("zone map truncated".into());
         if data.len() < 8 {
@@ -247,6 +247,11 @@ impl ZoneMap {
             .ok_or_else(truncated)?;
         if data.len() < end {
             return Err(truncated());
+        }
+        // A zone map whose size or counts are damaged would take some bounds
+        // for others, and so rule out blocks that match.
+        if data.len() > end || field_id_to_idx.len() != num_fields {
+            return Err(Error::SstCorrupted("zone map size does not match its counts".into()));
         }
         Ok(Self {
             field_id_to_idx,

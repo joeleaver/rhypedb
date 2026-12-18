@@ -70,12 +70,13 @@ fn meta_block_records_versions_and_legacy_files_still_walk() {
         );
         assert_eq!(r.max_version().unwrap(), 900);
         assert_eq!(r.max_entry_count(), 4);
-        // Copy out of the mmap: `iter` hands back zero-copy slices, and a
+        // Copy out of the mmap: the cursor hands back zero-copy slices, and a
         // live slice keeps the file mapped. Windows refuses to rewrite a
         // mapped file (ERROR_USER_MAPPED_FILE), so nothing may still point
         // into it when `strip_meta_to_legacy` runs.
         let all: Vec<_> = r
-            .iter()
+            .entry_cursor()
+            .map(Result::unwrap)
             .map(|(k, v)| (Bytes::copy_from_slice(&k), v.map(|b| Bytes::copy_from_slice(&b))))
             .collect();
         drop(r);
@@ -85,7 +86,7 @@ fn meta_block_records_versions_and_legacy_files_still_walk() {
         assert!(legacy.version == SST_VERSION_V5 || legacy.version == SST_VERSION_V6_LZ4);
         assert_eq!(legacy.file_meta(), None);
         assert_eq!(legacy.max_version().unwrap(), 900, "legacy walk");
-        assert_eq!(legacy.iter().collect::<Vec<_>>(), all, "legacy data identical");
+        assert_eq!(legacy.entry_cursor().map(Result::unwrap).collect::<Vec<_>>(), all, "legacy data identical");
         assert_eq!(
             legacy.get_versioned(b"b", u64::MAX).unwrap(),
             Some(Some(Bytes::from_static(b"x")))
@@ -213,6 +214,6 @@ fn iterate_all_entries() {
     writer.finish().unwrap();
 
     let reader = SstReader::open(&sst_path).unwrap();
-    let entries: Vec<_> = reader.iter().collect();
+    let entries: Vec<_> = reader.entry_cursor().map(Result::unwrap).collect();
     assert_eq!(entries.len(), 50);
 }

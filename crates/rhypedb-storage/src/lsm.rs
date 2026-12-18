@@ -11,6 +11,7 @@ use crate::wal::{RecordType, Wal};
 
 mod bounded_scan;
 mod compaction;
+mod delete_range;
 mod flush;
 mod levels;
 mod manifest;
@@ -196,6 +197,10 @@ pub struct LsmCore {
     /// open. A commit sets it under `flush_lock.read()` inside the commit
     /// critical section; otherwise it changes only under `flush_lock.write()`.
     flush_unfinished: std::sync::atomic::AtomicBool,
+    /// Whether an SST that releases without range deletes refuse is live, as
+    /// one must be before a range delete reaches the WAL (see [`delete_range`]).
+    /// Set under `flush_lock.write()`, never cleared.
+    range_deletes_marked: std::sync::atomic::AtomicBool,
     next_sst_id: std::sync::atomic::AtomicU64,
     /// Serializes changes to the SST set with the manifest writes that record
     /// them, and holds the superseded SSTs not deleted yet (see [`manifest`]).
@@ -299,11 +304,20 @@ impl LsmTree {
                 // `replay` resolves commit framing internally and never yields a
                 // `Commit` footer — only the data records of completed txns.
                 RecordType::Commit => {}
+                RecordType::RangeDelete => {
+                    let range = (record.key.clone(), record.value.clone());
+                    memtable.delete_ranges(&[range], record.version);
+                }
             }
         }
 
         // Initialize transaction manager at the recovered version.
         let txn_manager = Arc::new(TransactionManager::recover_at_version(max_version));
+        // A store that has used range deletes is ready for the next one.
+        let range_deletes_marked = live.readers.iter().any(|sst| sst.needs_range_deletes());
+        if range_deletes_marked {
+            txn_manager.start_key_log();
+        }
 
         // Drop a torn (un-footered) trailing batch from the WAL FILE so
         // post-recovery appends stay correctly framed. Without this, the next
@@ -341,6 +355,7 @@ impl LsmTree {
             flush_unfinished: std::sync::atomic::AtomicBool::new(
                 wal_was_legacy || settled.is_err(),
             ),
+            range_deletes_marked: std::sync::atomic::AtomicBool::new(range_deletes_marked),
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
             manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
             compaction_mutex: parking_lot::Mutex::new(()),
@@ -406,6 +421,8 @@ impl LsmTree {
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
             flush_unfinished: std::sync::atomic::AtomicBool::new(false),
+            // No release will ever open it: nothing to mark.
+            range_deletes_marked: std::sync::atomic::AtomicBool::new(true),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             manifest: parking_lot::Mutex::new(ManifestState::new(Vec::new(), 0)),
             compaction_mutex: parking_lot::Mutex::new(()),
@@ -455,6 +472,12 @@ impl LsmCore {
     /// files: [`data_dir`](Self::data_dir) names nothing on disk).
     pub fn is_in_memory(&self) -> bool {
         self.in_memory
+    }
+
+    /// The path of the next SST to write.
+    fn next_sst_path(&self) -> PathBuf {
+        let id = self.next_sst_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.config.data_dir.join("sst").join(format!("{id:08}.sst"))
     }
 
     /// The data-dir ownership check at a destructive boundary; nothing to

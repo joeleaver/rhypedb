@@ -2,11 +2,13 @@
 //! compaction writes, and the reader every lookup and scan goes through.
 //!
 //! - `format`: the on-disk layout: versions, frame and footer sizes.
+//! - `ranges`: the section holding a file's range tombstones.
 //! - `writer`: [`SstWriter`], streaming sorted entries into a file.
 //! - `reader`: [`SstReader`], opening a file and answering point lookups,
 //!   prefix scans and whole-file walks.
 
 mod format;
+mod ranges;
 mod reader;
 mod writer;
 
@@ -18,6 +20,7 @@ mod tests;
 
 pub use format::{SstCompression, SstFileMeta};
 pub(crate) use reader::SstRangeCursor;
-pub use reader::{SstEntryCursor, SstIterator, SstReader};
+pub use reader::{SstEntryCursor, SstReader};
+pub(crate) use ranges::SstRanges;
 pub(crate) use writer::tmp_path_for;
 pub use writer::{SstMeta, SstWriter};

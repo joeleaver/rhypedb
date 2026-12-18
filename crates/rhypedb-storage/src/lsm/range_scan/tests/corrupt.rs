@@ -168,19 +168,21 @@ fn a_damaged_index_key_among_the_versions_of_the_bound() {
 
     let dir = tempfile::tempdir().unwrap();
     let tree = LsmTree::open(config(dir.path(), SstCompression::None)).unwrap();
-    // Versions 20 down to 1: the last 4 are in the second and last block.
+    // Versions 20 down to 1: the last 4 are in the second block. The third and
+    // last holds later keys only.
     let key = id_key(7);
     for _ in 0..20 {
         write(&tree, [(key, Some("v"))]);
     }
+    write(&tree, (9..30).map(|id| (id_key(id), Some("v"))));
     tree.flush().unwrap();
     // Windows won't overwrite a file that is still mapped.
     drop(tree);
     let path = crate::lsm::tests::sst_files(dir.path()).pop().unwrap();
     let decide = || {
         let reader = Arc::new(SstReader::open(&path).unwrap());
-        let mut cursor = VisibleCursor::new(SstRangeCursor::new(reader), 3, ScanDirection::Reverse);
-        cursor.next(&KeyRange::new(Unbounded, Bound::Included(&key)))
+        let range = KeyRange::new(Unbounded, Bound::Included(&key));
+        VisibleCursor::new(SstRangeCursor::new(reader), 3, 20, range, ScanDirection::Reverse).next()
     };
     assert_eq!(decide().unwrap().unwrap().version, 3);
 

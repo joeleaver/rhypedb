@@ -175,7 +175,7 @@ fn build_edge_sst(path: &Path, src_count: u64, per_src: u64) -> SstReader {
 fn multi_scan_prefix_versioned_empty_batch() {
     let dir = tempfile::tempdir().unwrap();
     let reader = build_edge_sst(&dir.path().join("e.sst"), 5, 3);
-    let results = reader.multi_scan_prefix_versioned(&[], u64::MAX);
+    let results = reader.multi_scan_prefix_versioned(&[], u64::MAX).unwrap();
     assert!(results.is_empty());
 }
 
@@ -186,8 +186,8 @@ fn multi_scan_prefix_versioned_single_prefix_matches_scan_prefix() {
 
     let p = KeyBuilder::edge_prefix(3, 7);
     let refs: Vec<&[u8]> = vec![p.as_ref()];
-    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX);
-    let single = reader.scan_prefix(&p, u64::MAX);
+    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX).unwrap();
+    let single = reader.scan_prefix(&p, u64::MAX).unwrap();
 
     assert_eq!(batched.len(), 1);
     assert_eq!(batched[0], single);
@@ -205,7 +205,7 @@ fn multi_scan_prefix_versioned_multiple_disjoint_prefixes() {
         .map(|s| KeyBuilder::edge_prefix(s, 7))
         .collect();
     let refs: Vec<&[u8]> = prefixes.iter().map(|p| p.as_ref()).collect();
-    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX);
+    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX).unwrap();
 
     assert_eq!(batched.len(), 3);
     for (idx, src) in [1u64, 3, 7].iter().enumerate() {
@@ -228,7 +228,7 @@ fn multi_scan_prefix_versioned_mixed_present_and_absent() {
         .map(|s| KeyBuilder::edge_prefix(s, 7))
         .collect();
     let refs: Vec<&[u8]> = prefixes.iter().map(|p| p.as_ref()).collect();
-    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX);
+    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX).unwrap();
 
     assert_eq!(batched[0].len(), 3); // src 1
     assert_eq!(batched[1].len(), 3); // src 5
@@ -249,7 +249,7 @@ fn multi_scan_prefix_versioned_scattered_triggers_gallop() {
         .map(|s| KeyBuilder::edge_prefix(s, 7))
         .collect();
     let refs: Vec<&[u8]> = prefixes.iter().map(|p| p.as_ref()).collect();
-    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX);
+    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX).unwrap();
 
     for (idx, src) in [1u64, 50, 150, 199].iter().enumerate() {
         assert_eq!(batched[idx].len(), 2, "src {src}");
@@ -286,7 +286,7 @@ fn multi_scan_prefix_versioned_tombstone_preserved_as_some_none() {
 
     let p = KeyBuilder::edge_prefix(1, 7);
     let refs: Vec<&[u8]> = vec![p.as_ref()];
-    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX);
+    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX).unwrap();
 
     assert_eq!(batched[0].len(), 2);
     // Entries sorted by user_key: (1,7,10) first, then (1,7,20).
@@ -314,13 +314,13 @@ fn multi_scan_prefix_versioned_respects_snapshot_version() {
     let p = KeyBuilder::edge_prefix(1, 7);
     let refs: Vec<&[u8]> = vec![p.as_ref()];
 
-    let r10 = reader.multi_scan_prefix_versioned(&refs, 10);
+    let r10 = reader.multi_scan_prefix_versioned(&refs, 10).unwrap();
     assert_eq!(r10[0][0].1, Some(Bytes::from("v10")));
 
-    let r7 = reader.multi_scan_prefix_versioned(&refs, 7);
+    let r7 = reader.multi_scan_prefix_versioned(&refs, 7).unwrap();
     assert_eq!(r7[0][0].1, Some(Bytes::from("v5")));
 
-    let r3 = reader.multi_scan_prefix_versioned(&refs, 3);
+    let r3 = reader.multi_scan_prefix_versioned(&refs, 3).unwrap();
     assert!(r3[0].is_empty(), "no version <= 3 should be visible");
 }
 
@@ -341,10 +341,10 @@ fn multi_scan_prefix_versioned_matches_scan_prefix_at_scale() {
         .map(|s| KeyBuilder::edge_prefix(*s, 7))
         .collect();
     let refs: Vec<&[u8]> = prefixes.iter().map(|p| p.as_ref()).collect();
-    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX);
+    let batched = reader.multi_scan_prefix_versioned(&refs, u64::MAX).unwrap();
 
     for (idx, p) in prefixes.iter().enumerate() {
-        let single = reader.scan_prefix(p, u64::MAX);
+        let single = reader.scan_prefix(p, u64::MAX).unwrap();
         assert_eq!(
             batched[idx], single,
             "mismatch at prefix idx {idx} (src={})",

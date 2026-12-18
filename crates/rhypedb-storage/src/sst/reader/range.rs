@@ -1,23 +1,18 @@
 //! A bidirectional, owned cursor over one SST, for the range scan.
 //!
-//! It decodes one block at a time, whole, and checks it before handing out any
-//! of its entries: an entry that overruns the block, bytes left over at its
-//! end, keys out of order, or a block that does not start with the key the
-//! sparse index gives for it is an error. It never skips or ends on the word of
+//! It decodes one block at a time, whole, and checks it (see [`super::block`])
+//! before handing out any of its entries. It never skips or ends on the word of
 //! the index alone, so a damaged index key is found too.
-//!
-//! The file format has no checksums, so damage that leaves a block well formed
-//! and in order (a changed value byte, say) can't be seen here.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::Result;
 use crate::range::{InternalCursor, RawEntry, ReadCount, ScanDirection, note_read};
-use crate::sst::format::TOMBSTONE_MARKER;
-use crate::{Error, Result};
 
+use super::block::EntrySpan;
 use super::{SparseIndex, SstReader};
 
 impl SparseIndex {
@@ -35,16 +30,6 @@ impl SparseIndex {
         }
         lo
     }
-}
-
-/// Where one entry lies in its decoded block.
-#[derive(Clone)]
-struct EntrySpan {
-    key_start: usize,
-    /// End of the key and start of the value.
-    key_end: usize,
-    /// End of the value; `None` for a tombstone.
-    value_end: Option<usize>,
 }
 
 /// A decoded, checked block. Never empty.
@@ -72,42 +57,13 @@ impl Block {
 
 impl SstReader {
     fn checked_block(&self, index: usize) -> Result<Block> {
-        let corrupt = |what: &str| Error::SstCorrupted(format!("block {index}: {what}"));
         note_read(ReadCount { blocks: 1, ..ReadCount::default() });
-        let data = self.block(index)?;
-        let end_of = |start: usize, len: u32| {
-            start
-                .checked_add(len as usize)
-                .filter(|&end| end <= data.len())
-                .ok_or_else(|| corrupt("entry extends past its end"))
-        };
-        let u32_at = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().expect("4 bytes"));
+        let mut walk = self.walk_block(index)?;
         let mut entries: Vec<EntrySpan> = Vec::new();
-        let mut pos = 0;
-        while pos < data.len() {
-            let key_start = end_of(pos, 8)?;
-            let key_end = end_of(key_start, u32_at(pos))?;
-            let value_end = match u32_at(pos + 4) {
-                TOMBSTONE_MARKER => None,
-                len => Some(end_of(key_end, len)?),
-            };
-            pos = value_end.unwrap_or(key_end);
-            entries.push(EntrySpan { key_start, key_end, value_end });
+        while let Some(entry) = walk.next()? {
+            entries.push(entry);
         }
-        let block = Block { index, data, entries };
-        if block.entries.is_empty() {
-            return Err(corrupt("holds no entry"));
-        }
-        if block.key(0) != self.index.key(index) {
-            return Err(corrupt("first key differs from the index"));
-        }
-        let last = block.entries.len() - 1;
-        if (0..last).any(|i| block.key(i) > block.key(i + 1))
-            || (index + 1 < self.index.len() && block.key(last) > self.index.key(index + 1))
-        {
-            return Err(corrupt("keys out of order"));
-        }
-        Ok(block)
+        Ok(Block { index, data: walk.into_data(), entries })
     }
 }
 
@@ -177,7 +133,14 @@ impl InternalCursor for SstRangeCursor {
         let Some(index) = blocks.checked_sub(1) else {
             return match direction {
                 ScanDirection::Forward => self.enter_forward(0),
-                ScanDirection::Reverse => Ok(None),
+                ScanDirection::Reverse => {
+                    // Nothing in front of the first block, says its index key.
+                    // Opening the file checked that key, if it could be read.
+                    if self.reader.first_user_key.is_none() && !self.reader.index.is_empty() {
+                        self.load(0)?;
+                    }
+                    Ok(None)
+                }
             };
         };
         // The index alone says where the next block starts. If the answer depends

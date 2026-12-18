@@ -132,9 +132,18 @@ impl LsmCore {
                 self.finish_failed_flush()?;
                 continue;
             }
+            // The store's first range delete: older releases must refuse the
+            // store before its WAL holds one. A transaction bound to fail
+            // anyway must not cost it that.
+            if txn.ranges().is_some() && !self.range_deletes_marked() {
+                drop(fg);
+                self.txn_manager.check_conflicts(txn)?;
+                self.mark_range_deletes()?;
+                continue;
+            }
             let mut wal_went_bad = false;
             let mut failed_bytes = None;
-            let committed = self.txn_manager.commit(txn, |commit_version, writes| {
+            let committed = self.txn_manager.commit(txn, |commit_version, writes, ranges| {
                 if let Some(wal) = &self.wal {
                     // Checked again now that no other commit can run: the one
                     // this waited for may have left the WAL bad.
@@ -144,7 +153,7 @@ impl LsmCore {
                     }
                     let mut wal = wal.lock();
                     let start = wal.end();
-                    let mut logged = wal.append_txn(writes, commit_version);
+                    let mut logged = wal.append_commit(writes, ranges, commit_version);
                     if logged.is_ok() && self.config.sync_on_commit {
                         logged = wal.sync();
                     }
@@ -156,6 +165,7 @@ impl LsmCore {
                 // The active memtable cannot rotate under us: rotating
                 // needs `flush_lock.write()`, and we hold `.read()`.
                 let mt = Arc::clone(&self.levels().active);
+                mt.delete_ranges(ranges, commit_version);
                 for (key, value) in writes {
                     match value {
                         Some(v) => mt.put(key, commit_version, v.clone()),

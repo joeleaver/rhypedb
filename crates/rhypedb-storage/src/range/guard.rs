@@ -34,6 +34,11 @@
 //!   as it is out of turn the merge passes it on at once:
 //!   [`assert_prefix_free_step`] sees the two side by side.
 //!
+//! A walk that skips a deleted range covers several stretches, each within a
+//! range of its own: the scan's, cut off at the far end of what it skipped. What
+//! can go wrong at a skip is the same as at the scan's ends, at the last key
+//! read before it, and is checked there in the same way.
+//!
 //! The two that read take a cursor of their own, so that the scan's is not moved.
 //! They pass quietly over a block that can't be read: an error there must not
 //! show in debug builds only.
