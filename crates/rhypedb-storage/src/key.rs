@@ -123,6 +123,45 @@ pub(crate) fn follows_its_extension(prev: Option<&[u8]>, next: &[u8]) -> bool {
     prev.is_some_and(|p| p.len() > next.len() && p.starts_with(next))
 }
 
+/// Tells a scan that walks entries in internal order whether it has already
+/// taken a user key, so it keeps one row per key: the first visible version
+/// it meets, which is the newest.
+///
+/// A key's versions are usually adjacent, but not always. Another stored key
+/// that EXTENDS the key with bytes that fall among its version suffixes sorts
+/// between two of them: `k‖FF×7‖FB‖…` lands between `k`'s versions 5
+/// (`k‖FF×7‖FA`) and 3 (`k‖FF×7‖FC`). So comparing with the last row taken
+/// would take `k` twice, the second time at an older version. Every entry
+/// between two of `k`'s starts with `k`, though, so the walk comes back to `k`
+/// only past extensions of it. `TakenKeys` keeps the rows that form a chain,
+/// each key a prefix of the next; a key the walk meets again is the end of
+/// that chain once the rows whose keys don't prefix it are dropped. In a
+/// prefix-free keyspace the chain is one row long.
+#[derive(Debug, Default)]
+pub(crate) struct TakenKeys {
+    /// Indexes into the caller's rows, each row's key a prefix of the next's.
+    chain: Vec<usize>,
+}
+
+impl TakenKeys {
+    /// Whether `rows` already holds `user_key`. If not, `user_key` is taken
+    /// to be the next row the caller pushes.
+    pub(crate) fn is_taken<V>(&mut self, rows: &[(Bytes, V)], user_key: &[u8]) -> bool {
+        while let Some(&row) = self.chain.last() {
+            let key = rows[row].0.as_ref();
+            if key == user_key {
+                return true;
+            }
+            if user_key.starts_with(key) {
+                break;
+            }
+            self.chain.pop();
+        }
+        self.chain.push(rows.len());
+        false
+    }
+}
+
 /// Encodes an internal key with a version suffix for MVCC.
 ///
 /// Format: `<user_key><version_u64_be>`

@@ -205,3 +205,28 @@ fn ordered_index_keys_layout() {
     assert_eq!(KeyBuilder::ordered_index_state_ids(&state), Some((7, 9)));
     assert_eq!(KeyBuilder::ordered_index_state_ids(&prefix), None);
 }
+
+/// Feeds `walk` (user keys in internal order, repeats included) through
+/// `TakenKeys` and returns the keys it takes.
+fn taken(walk: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut rows: Vec<(Bytes, ())> = Vec::new();
+    let mut taken = TakenKeys::default();
+    for key in walk {
+        if !taken.is_taken(&rows, key) {
+            rows.push((Bytes::copy_from_slice(key), ()));
+        }
+    }
+    rows.into_iter().map(|(k, _)| k.to_vec()).collect()
+}
+
+#[test]
+fn taken_keys_finds_a_key_again_past_its_extensions() {
+    // `k`'s versions with extensions of it, and of them, in between.
+    let walk: [&[u8]; 9] = [b"a", b"a", b"k1", b"k", b"k\xff", b"k\xff\x01", b"k\xff", b"k", b"l"];
+    assert_eq!(taken(&walk), [&b"a"[..], b"k1", b"k", b"k\xff", b"k\xff\x01", b"l"]);
+    // A key extending one taken before it, then an unrelated key that is
+    // neither: each is taken once.
+    let walk: [&[u8]; 5] = [b"k", b"k1", b"k2", b"k", b"m"];
+    assert_eq!(taken(&walk), [&b"k"[..], b"k1", b"k2", b"m"]);
+    assert_eq!(taken(&[b"", b"", b"x", b""]), [&b""[..], b"x"]);
+}

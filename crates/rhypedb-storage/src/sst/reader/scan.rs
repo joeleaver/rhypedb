@@ -103,6 +103,7 @@ impl SstReader {
             return Ok(Vec::new());
         }
         let mut results: Vec<Row> = Vec::new();
+        let mut taken = crate::key::TakenKeys::default();
 
         for index in self.seek_block(start_user_key, 0)..self.index.len() {
             let mut block = self.walk_block(index)?;
@@ -118,12 +119,12 @@ impl SstReader {
                 if block.version(&entry) > version {
                     continue;
                 }
-                // Versions of a key are adjacent and newest first: only the last
-                // emitted key can repeat (no per-key copy to remember it).
-                let last = results.last().map(|(k, _)| k.as_ref());
-                if last == Some(user_key) {
+                // Newest first, but a key's versions can have its extensions
+                // between them (see `TakenKeys`).
+                if taken.is_taken(&results, user_key) {
                     continue;
                 }
+                let last = results.last().map(|(k, _)| k.as_ref());
                 if cfg!(debug_assertions)
                     && max_distinct != usize::MAX
                     && crate::key::follows_its_extension(last, user_key)
