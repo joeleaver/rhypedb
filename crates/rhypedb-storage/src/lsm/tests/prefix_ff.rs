@@ -313,7 +313,9 @@ fn a_shorter_key_between_two_versions_of_a_longer_one_does_not_bring_back_the_ol
         for placement in PLACEMENTS {
             let dir = tempfile::tempdir().unwrap();
             let tree = tree_with(dir.path(), &writes, placement);
-            assert!(tree.read_snapshot().version() > 512, "versions are commit counts");
+            // One version per commit from 1, so `a` is at 1 and the next
+            // `a\xff` past 512: the order the test is about.
+            assert_eq!(tree.read_snapshot().version(), writes.len() as u64, "versions are commit counts");
             let mut want = model(&writes, b"a");
             if delete {
                 del_k(&tree, b"a\xff");

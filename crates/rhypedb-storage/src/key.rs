@@ -155,8 +155,13 @@ impl TakenKeys {
         let user_key = &internal_key[..internal_key.len() - 8];
         self.open.retain(|&row| {
             let key = rows[row].0.as_ref();
-            // Past `key ‖ FF×8`, the last of `key`'s entries?
-            internal_key.iter().cmp(key.iter().chain(&[0xFF; 8])) != std::cmp::Ordering::Greater
+            // Still at or before `key ‖ FF×8`, the last of `key`'s entries?
+            // The walk has met `key`, so `internal_key` is at or after its
+            // first entry and below it only if it starts with `key`.
+            internal_key.starts_with(key) && {
+                let rest = &internal_key[key.len()..];
+                rest.len() <= 8 || rest[..8] != [0xFF; 8]
+            }
         });
         if self.open.iter().any(|&row| rows[row].0.as_ref() == user_key) {
             return true;
