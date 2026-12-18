@@ -46,8 +46,9 @@ const PREFIX_FREE: [&[u8]; 6] =
     [b"o:", b"o:\0\0\0\0\0\0\0\x01:", b"p:", b"p:\0", b"p:\x01", b"p:\x01\0\0\0\0\0\0\0"];
 /// (Not one ending in FF: a scan of `K ‖ FF` stops short where `K` is stored too.)
 const OTHERS: [&[u8]; 7] = [b"", b"v:", b"v:\0", b"v:\0\0", b"v:a", b"v:ab", b"z"];
-/// What a batch of prefix scans may ask for at once.
-const DISJOINT: [&[u8]; 4] = [b"z", b"o:", b"p:\x01", b"p:\0"];
+/// What a batch of prefix scans may ask for at once. `v:`'s keys prefix one
+/// another, which batched reads take since GH #143.
+const DISJOINT: [&[u8]; 5] = [b"z", b"o:", b"p:\x01", b"p:\0", b"v:"];
 
 fn random_bound(rng: &mut StdRng) -> Key {
     let mut k = random_key(rng);
@@ -223,8 +224,8 @@ fn check_reads(
     for key in model.history.keys().chain([&absent]) {
         assert_eq!(tree.get_at(at, key).unwrap().as_ref(), live.get(key), "get_at {key:?} {ctx}");
     }
-    // Batched reads only support keys that don't prefix one another.
-    let batch = model.history.keys().filter(|k| !k.starts_with(b"v:") && rng.random_bool(0.4));
+    // Keys that prefix one another (`v:`) too, since GH #143.
+    let batch = model.history.keys().filter(|_| rng.random_bool(0.4));
     let batch: Vec<&[u8]> = batch.map(|k| k.as_slice()).collect();
     for (key, got) in batch.iter().zip(tree.multi_get_at(at, &batch).unwrap()) {
         assert_eq!(got.as_ref(), live.get(*key), "multi_get_at {key:?} {ctx}");
@@ -247,10 +248,12 @@ fn check_reads(
             let kept = model.not_range_deleted(at.version(), &k.to_vec(), v);
             assert!(kept, "filtered scan shows {k:?}, range-deleted, {ctx}");
         }
+        // Re-checked, exactly the rows that match: no stale version of a key
+        // whose newest is in a block the zone map skipped (GH #144).
         let passes = |v: &Bytes| u64::from_be_bytes(v[..8].try_into().unwrap()) >= target;
-        for row in want.iter().filter(|(_, v)| passes(v)) {
-            assert!(got.contains(row), "filtered scan misses {row:?} {ctx}");
-        }
+        let got: Vec<_> = got.into_iter().filter(|(_, v)| passes(v)).collect();
+        let want: Vec<_> = want.iter().filter(|(_, v)| passes(v)).cloned().collect();
+        assert_eq!(got, want, "filtered scan {prefix:?} {ctx}");
     }
 
     for prefix in PREFIX_FREE {
