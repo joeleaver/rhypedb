@@ -29,6 +29,13 @@
 //!   writers learn of it. Reads carry on throughout. Once a retry succeeds,
 //!   writes resume without any intervention.
 //!
+//! A WAL that a failed commit left bad (see [`crate::wal`]) is an unfinished
+//! flush too, whether or not any memtable holds rows: flushing is what replaces
+//! the WAL, and until it has been replaced nothing may be appended to it.
+//! Retrying can't make a full disk worse: a failed attempt removes what it
+//! wrote, an attempt that got as far as the SST is not repeated, and each
+//! refused write makes one attempt.
+//!
 //! A commit whose own threshold-triggered flush fails has already been
 //! applied, durably, before that flush ran: it is acknowledged, and the
 //! failure is reported to stderr and to the next writer instead.
@@ -58,9 +65,11 @@ impl LsmCore {
         self.flush_locked()
     }
 
-    /// Whether a flush failed and none has completed since. Read it while
-    /// holding `flush_lock` (either side): a flush changes it only under
-    /// `flush_lock.write()`.
+    /// Whether a flush failed, or a commit left the WAL bad, and no flush has
+    /// completed since. Read it while holding `flush_lock` (either side): a
+    /// flush changes it only under `flush_lock.write()`. A commit may still set
+    /// it under `flush_lock.read()`, inside the commit critical section, so a
+    /// commit checks it again in there.
     pub(super) fn flush_unfinished(&self) -> bool {
         self.flush_unfinished.load(Ordering::Acquire)
     }
@@ -137,6 +146,12 @@ impl LsmCore {
         // Until this pass completes, the flush is unfinished: an error below
         // leaves it so, and the next write retries it (see the module docs).
         self.flush_unfinished.store(true, Ordering::Release);
+
+        // The WAL is replaced below. If a failed commit's bytes are still in
+        // it, they go now if they can: the steps before that may fail.
+        if let Some(wal) = &self.wal {
+            wal.lock().retry_cut();
+        }
 
         // A memtable a failed flush left frozen goes first: it is older than
         // the active one, and its SST must precede the active one's.

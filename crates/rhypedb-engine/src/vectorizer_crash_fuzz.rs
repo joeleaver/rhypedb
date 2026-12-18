@@ -319,10 +319,9 @@ fn run_process_crash_case(dir: &Path, site: crash_inject::Site, after_hits: u64)
             "site {site:?} after {after_hits} hit(s) must crash, got {outcome:?}",
         );
 
-        // Teardown that models a SIGKILL. `discard_for_crash_recovery` forgets the
-        // WAL's un-flushed buffer — a defensive no-op at the Vectorize* sites (the
-        // last commit already fsynced, so the buffer is empty), kept uniform with
-        // the storage harness. What actually matters here: dropping `vz` discards
+        // Teardown that models a SIGKILL. `discard_for_crash_recovery` gives up the
+        // file deletions a normal drop would carry out, kept uniform with the
+        // storage harness. What actually matters here: dropping `vz` discards
         // the in-RAM HNSW a real crash would lose (its Drop persists a snapshot,
         // which `cold_reopen` then clears), and dropping both handles releases the
         // data-dir lock before the reopen.
