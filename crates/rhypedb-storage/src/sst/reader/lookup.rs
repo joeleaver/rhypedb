@@ -19,7 +19,8 @@ impl SstReader {
     /// is checked on its own, which costs a byte comparison or two each,
     /// against the bloom call per needle it saves.
     ///
-    /// An empty SST, or an empty batch, never overlaps.
+    /// An empty SST, or an empty batch, never overlaps. (The name is older
+    /// than this check: the batch need not be sorted.)
     pub fn range_overlaps_sorted(&self, user_keys: &[&[u8]]) -> bool {
         let Some(last) = &self.last_key else {
             return false; // empty SST: nothing to overlap with

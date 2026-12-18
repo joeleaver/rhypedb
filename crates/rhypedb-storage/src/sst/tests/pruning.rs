@@ -263,6 +263,9 @@ fn overlap_checks_with_prefix_keys_at_both_ends() {
         assert!(!reader.prefix_range_overlaps_sorted(&[prefix]), "{prefix:?} has no rows in the file");
     }
     assert!(!reader.prefix_range_overlaps_sorted(&[b"a", b"l"]));
+    // `n:c` would sort between `n:b` and `n`, so the file can't be ruled out.
+    assert!(reader.range_overlaps_sorted(&[b"n:c"]));
+    assert!(reader.prefix_range_overlaps_sorted(&[b"n:c"]));
     // A batch is in play when any one of its members is.
     assert!(reader.range_overlaps_sorted(&[b"a", b"m", b"z"]));
     assert!(reader.prefix_range_overlaps_sorted(&[b"a", b"n:", b"z"]));
@@ -281,4 +284,6 @@ fn overlap_checks_with_the_empty_key() {
     // the empty key's entries, `FF…`, come after every key but `FF…` ones.
     assert!(!reader.range_overlaps_sorted(&[b"a"]));
     assert!(!reader.prefix_range_overlaps_sorted(&[b"a"]));
+    assert!(reader.range_overlaps_sorted(&[b"r"]));
+    assert!(reader.prefix_range_overlaps_sorted(&[b"r"]));
 }

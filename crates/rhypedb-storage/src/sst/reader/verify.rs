@@ -75,7 +75,7 @@ impl SparseIndex {
 
 impl SstReader {
     /// Check the parts of the file against each other, and read the first and
-    /// last user keys.
+    /// last internal keys.
     pub(super) fn verify(&mut self) -> Result<()> {
         let blocks = self.index.len();
         if blocks == 0 && self.data_end != SST_MAGIC.len() + 4 {
