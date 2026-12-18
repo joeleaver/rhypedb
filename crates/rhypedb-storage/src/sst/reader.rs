@@ -22,6 +22,7 @@ mod verify;
 mod walk;
 
 pub(crate) use range::SstRangeCursor;
+pub use scan::FilteredScan;
 pub use walk::SstEntryCursor;
 use verify::{section, section_start};
 

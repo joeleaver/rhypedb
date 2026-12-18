@@ -9,15 +9,37 @@ use super::SstReader;
 /// (`None` for a tombstone).
 type Row = (Bytes, MemValue);
 
+/// What [`SstReader::scan_prefix_filtered`] found: the rows of the blocks it
+/// read, and the blocks its zone map let it skip.
+#[derive(Debug, PartialEq)]
+pub struct FilteredScan {
+    /// The file's newest visible version of each key the scan read, in scan
+    /// order (`None` for a tombstone, or a key a skipped block decides).
+    pub rows: Vec<Row>,
+    /// The blocks skipped, ascending. Every row in them fails the predicate,
+    /// but they still hold versions: a key whose newest visible version in
+    /// this file lies in one is decided by this file (as a row that doesn't
+    /// match), and no older source may supply it. See
+    /// [`SstReader::in_skipped_blocks`].
+    pub skipped: Vec<usize>,
+}
+
 impl SstReader {
     /// Like `scan_prefix`, but additionally accepts a `FieldPredicate` whose
     /// per-block satisfiability is checked against the v4 zone map. Blocks
     /// whose `min..=max` bounds for the predicate field rule out a match are
-    /// skipped wholesale — no entry decode, no value compare.
+    /// skipped wholesale — no entry decode, no value compare — and listed in
+    /// [`FilteredScan::skipped`].
     ///
-    /// Caller is still responsible for re-evaluating the predicate on the
-    /// returned `(user_key, value)` pairs: zone maps are a coarse-grained
-    /// filter and don't guarantee every entry in a candidate block matches.
+    /// A skipped block proves that none of its rows match, not that it holds
+    /// no newer version of a key: a row is never an older version that a
+    /// skipped block's newer one shadows. When a key's versions straddle a
+    /// skipped block and the next, and the skipped one holds its newest
+    /// visible version, the key comes back as a tombstone: this file decides
+    /// it, as no match. The caller is still responsible for re-evaluating the
+    /// predicate on the rows (zone maps don't guarantee every entry in a read
+    /// block matches), and for keeping older sources from supplying keys the
+    /// skipped blocks hold (GH #144).
     ///
     /// For SSTs without a zone map (legacy v1-v4 files), falls back to the
     /// standard `scan_prefix` path.
@@ -26,12 +48,13 @@ impl SstReader {
         prefix: &[u8],
         version: u64,
         predicate: &crate::zone::FieldPredicate,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<FilteredScan> {
         let Some(zone_map) = &self.zone_map else {
-            return self.scan_prefix(prefix, version);
+            return Ok(FilteredScan { rows: self.scan_prefix(prefix, version)?, skipped: Vec::new() });
         };
 
-        let mut results: Vec<Row> = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut skipped: Vec<usize> = Vec::new();
         // The last key emitted, unless a block was skipped since.
         let mut last_user_key: Option<Bytes> = None;
         let start = self.seek_block(prefix, 0);
@@ -47,6 +70,7 @@ impl SstReader {
             );
             if ruled_out {
                 last_user_key = None;
+                skipped.push(index);
                 // Except the first: only its index key says that the rows
                 // sought don't start in the block before it, so check that key.
                 if index == start {
@@ -55,6 +79,10 @@ impl SstReader {
                 continue;
             }
 
+            // Only a block's first key can have versions in the block before
+            // it. If that block was skipped, it may hold the key's newest
+            // version; then the entry read here is an older one.
+            let first_may_straddle = skipped.last() == Some(&(index.wrapping_sub(1)));
             let mut block = self.walk_block(index)?;
             while let Some(entry) = block.next()? {
                 let user_key = block.user_key(&entry);
@@ -68,13 +96,77 @@ impl SstReader {
                 if block.version(&entry) > version || last_user_key.as_deref() == Some(user_key) {
                     continue;
                 }
+                // The skipped block decides the key when it holds a visible
+                // version: its newest, which doesn't match. Its older
+                // versions here must not stand in for it, and neither must an
+                // older source's, so the key is a tombstone for this scan.
+                let shadowed = first_may_straddle
+                    && user_key == self.block_first_user_key(index)
+                    && self.block_holds_visible(index - 1, user_key, version)?;
+                let value = if shadowed { None } else { block.value(&entry) };
                 let user_key = block.user_key_bytes(&entry);
                 last_user_key = Some(user_key.clone());
-                results.push((user_key, block.value(&entry)));
+                rows.push((user_key, value));
             }
         }
 
-        Ok(results)
+        Ok(FilteredScan { rows, skipped })
+    }
+
+    /// Whether block `index` holds a version of `user_key` visible at
+    /// `version`.
+    fn block_holds_visible(&self, index: usize, user_key: &[u8], version: u64) -> Result<bool> {
+        let mut block = self.walk_block(index)?;
+        while let Some(entry) = block.next()? {
+            if block.user_key(&entry) == user_key && block.version(&entry) <= version {
+                block.check_rest()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Those of `keys` (sorted ascending, no repeats), in the same order, that
+    /// may have a version in one of the blocks `skipped` (ascending, as
+    /// [`scan_prefix_filtered`](Self::scan_prefix_filtered) lists them).
+    /// Reads only the sparse index: one forward sweep of the keys over the
+    /// spans of internal keys the skipped blocks cover.
+    pub fn in_skipped_blocks<'k>(&self, keys: &[&'k Bytes], skipped: &[usize]) -> Vec<&'k Bytes> {
+        if skipped.is_empty() || keys.is_empty() {
+            return Vec::new();
+        }
+        // Each run of consecutive skipped blocks covers the internal keys from
+        // its first block's first key up to the next block's first key (that
+        // one too: a file written before 0.2 may repeat an entry across the
+        // boundary), or to the end of the file.
+        let mut spans: Vec<(&[u8], Option<&[u8]>)> = Vec::new();
+        let mut run_start = 0;
+        for (i, &block) in skipped.iter().enumerate() {
+            if skipped.get(i + 1) == Some(&(block + 1)) {
+                continue;
+            }
+            let after = block + 1;
+            let end = (after < self.index.len()).then(|| self.index.key(after));
+            spans.push((self.index.key(skipped[run_start]), end));
+            run_start = i + 1;
+        }
+
+        // A key's versions lie between `key ‖ 00×8` (its newest) and
+        // `key ‖ FF×8` (its oldest). The newest sort as the keys do, even when
+        // one key extends another (`a ‖ 00×8` < `a\0 ‖ 00×8`), so a span that
+        // ends before one key's newest version ends before every later key's.
+        let mut out = Vec::new();
+        let mut spans = spans.into_iter().peekable();
+        for &key in keys {
+            while spans.next_if(|(_, end)| end.is_some_and(|end| extended_cmp(key, 0, end).is_gt())).is_some() {}
+            let Some((start, _)) = spans.peek() else {
+                break;
+            };
+            if extended_cmp(key, 0xFF, start).is_ge() {
+                out.push(key);
+            }
+        }
+        out
     }
 
     /// Scan for entries whose user key starts with `prefix`, returning the latest
@@ -173,9 +265,47 @@ impl SstReader {
         }
     }
 
+    /// The user key of block `index`'s first entry, as the sparse index has it.
+    fn block_first_user_key(&self, index: usize) -> &[u8] {
+        let key = self.index.key(index);
+        &key[..key.len().saturating_sub(crate::sst::format::INTERNAL_KEY_SUFFIX)]
+    }
+
     /// File offset of the block a scan of `prefix` starts in.
     #[cfg(test)]
     pub(in crate::sst) fn prefix_start_offset(&self, prefix: &[u8]) -> usize {
         self.index.offset(self.seek_block(prefix, 0)) as usize
+    }
+}
+
+/// Compare `user_key ‖ [fill; 8]`, an internal key of `user_key`, with the
+/// internal key `other`, without building it.
+fn extended_cmp(user_key: &[u8], fill: u8, other: &[u8]) -> std::cmp::Ordering {
+    let shared = user_key.len().min(other.len());
+    match user_key[..shared].cmp(&other[..shared]) {
+        std::cmp::Ordering::Equal if other.len() <= user_key.len() => std::cmp::Ordering::Greater,
+        std::cmp::Ordering::Equal => [fill; 8][..].cmp(&other[user_key.len()..]),
+        unequal => unequal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extended_cmp;
+
+    #[test]
+    fn extended_cmp_orders_as_the_built_key_does() {
+        let parts: [&[u8]; 9] = [b"", b"a", b"a1", b"a10", b"a1\xff", b"b", b"\x00", b"\xff", b"a1\xff\xff\xff\xff\xff\xff\xff\xff\x00"];
+        for user_key in parts {
+            for fill in [0x00, 0x7F, 0xFF] {
+                let built = [user_key, &[fill; 8]].concat();
+                for other in parts {
+                    for tail in [&b""[..], &[0x00], &[0xFF; 8], &[0xFF; 9], &[0x00; 8]] {
+                        let other = [other, tail].concat();
+                        assert_eq!(extended_cmp(user_key, fill, &other), built.as_slice().cmp(&other), "{user_key:?} {fill} {other:?}");
+                    }
+                }
+            }
+        }
     }
 }
