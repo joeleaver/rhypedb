@@ -34,7 +34,7 @@ impl LsmCore {
     }
 
     /// Run size-tiered compaction until no run qualifies (see
-    /// [`pick_tiered_run`]). What the automatic trigger does — merges new
+    /// [`pick_run`]). What the automatic trigger does — merges new
     /// data with data of similar size instead of rewriting the whole
     /// database every few flushes (GH #28). Synchronous.
     pub fn compact_tiered(&self) -> Result<()> {
@@ -266,7 +266,7 @@ pub(super) fn compaction_worker(
 pub(super) enum CompactionScope {
     /// Every SST into one (explicit `compact()`).
     All,
-    /// A contiguous run of similarly-sized SSTs ([`pick_tiered_run`]).
+    /// A contiguous run of similarly-sized SSTs ([`pick_run`]).
     Tiered,
 }
 
@@ -290,23 +290,41 @@ const MAX_SSTS_FACTOR: usize = 8;
 /// files wins. Merging new data with data of similar size keeps the cost of
 /// a compaction proportional to the data being merged, not to the database
 /// (GH #28: merging everything rewrote a 275 MB file every 16 MB of writes).
-pub(super) fn pick_tiered_run(sizes: &[u64], min_merge: usize) -> Option<std::ops::Range<usize>> {
+///
+/// A bigger older file joins as well when `frees(run, older)`: when merging it
+/// with the run frees at least half of it, which the run's range tombstones
+/// hide. A tombstone is tiny beside the rows it hides; by size alone it would
+/// reach them only once as much new data had been written as it deleted. Such
+/// a run needs no `min_merge` files: two will do, as that merge is how the
+/// deleted rows go. (After a long-held snapshot is released, the tombstones
+/// written meanwhile may all be in one small file, merged by ordinary tiering,
+/// beside the one file holding their rows.) `frees` is asked about a growing
+/// run, for each `end` from the newest down, with `run.start` falling by one
+/// each time.
+pub(super) fn pick_run(
+    sizes: &[u64],
+    min_merge: usize,
+    mut frees: impl FnMut(std::ops::Range<usize>, usize) -> bool,
+) -> Option<std::ops::Range<usize>> {
     let min_merge = min_merge.max(2);
     let n = sizes.len();
-    if n < min_merge {
-        return None;
-    }
     for end in (0..n).rev() {
-        if end + 1 < min_merge {
-            break;
-        }
         let mut start = end;
         let mut sum = sizes[end];
-        while start > 0 && sizes[start - 1] <= sum.saturating_mul(TIER_SIZE_RATIO) {
-            start -= 1;
+        let mut reclaims = false;
+        while start > 0 {
+            let older = start - 1;
+            if sizes[older] > sum.saturating_mul(TIER_SIZE_RATIO) {
+                if !frees(start..end + 1, older) {
+                    break;
+                }
+                reclaims = true;
+            }
+            start = older;
             sum = sum.saturating_add(sizes[start]);
         }
-        if end + 1 - start >= min_merge {
+        let len = end + 1 - start;
+        if len >= min_merge || (reclaims && len >= 2) {
             return Some(start..end + 1);
         }
     }

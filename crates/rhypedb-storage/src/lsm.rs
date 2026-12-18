@@ -37,13 +37,18 @@ pub struct LsmConfig {
     pub data_dir: PathBuf,
     pub memtable_flush_size: usize,
     /// Size-tiered compaction's minimum run: after a flush, merge a run of at
-    /// least this many similarly-sized SSTs (see `pick_tiered_run`). New data
+    /// least this many similarly-sized SSTs (see `pick_run`). New data
     /// is merged with data of similar size, never with the whole database, so
     /// a compaction's cost tracks the data merged rather than the database
     /// size. Reduces read amplification (fewer bloom checks, fewer
     /// cross-layer merges per scan); the SST count grows roughly with
     /// log2(database / memtable size). `LsmTree::compact` still merges
     /// everything on request.
+    ///
+    /// A flush also starts a compaction while any SST has range tombstones,
+    /// so the rows they hide go soon after no reader can see them. `usize::MAX`
+    /// turns automatic compaction off: `compact` and `compact_tiered` then run
+    /// only when called.
     pub compact_trigger_ssts: usize,
     /// Optional closure that pulls zone-mapped integer field values out of
     /// each SST entry's value bytes. Set by the engine at construction time

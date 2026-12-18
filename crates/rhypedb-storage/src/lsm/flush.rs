@@ -114,11 +114,7 @@ impl LsmCore {
             );
             return;
         }
-        // Trigger compaction when SSTs pile up. The cost is per-flush
-        // (rare), but it pays back on every read path that probes blooms
-        // and merges across layers. Keeps the read amplification flat.
-        let sst_count = self.levels().ssts.len();
-        if sst_count >= self.config.compact_trigger_ssts {
+        if self.compaction_due() {
             if self.config.background_compaction {
                 self.signal_compaction();
             } else if let Err(e) = self.compact_tiered() {
@@ -129,6 +125,25 @@ impl LsmCore {
                 );
             }
         }
+    }
+
+    /// Whether a flush should start a size-tiered compaction: when SSTs pile
+    /// up, or when one has range tombstones, which may by now hide rows in
+    /// older files from every reader. The cost is per-flush (rare), but it
+    /// pays back on every read path that probes blooms and merges across
+    /// layers, and keeps the read amplification flat. Whether anything
+    /// merges is [`pick_weighted_run`](super::compaction::pick_weighted_run)'s
+    /// call: under a snapshot older than the tombstones nothing does, and the
+    /// next flush after its release asks again (GH #146).
+    pub(super) fn compaction_due(&self) -> bool {
+        let trigger = self.config.compact_trigger_ssts;
+        if trigger == usize::MAX {
+            // Automatic compaction is off.
+            return false;
+        }
+        let levels = self.levels();
+        let ssts = &levels.ssts;
+        ssts.len() >= trigger || (ssts.len() >= 2 && ssts.iter().any(|s| s.tombstones().is_some()))
     }
 
     /// Flush body, assuming the caller ALREADY holds `flush_lock.write()`.

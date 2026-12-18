@@ -1,7 +1,12 @@
 //! Compaction: merging, version GC, tombstones, size-tiered run selection and a model check.
 
 use super::*;
-use crate::lsm::compaction::pick_tiered_run;
+use crate::lsm::compaction::pick_run;
+
+/// Run selection where no merge frees anything: by size alone.
+fn pick_tiered_run(sizes: &[u64], min_merge: usize) -> Option<std::ops::Range<usize>> {
+    pick_run(sizes, min_merge, |_, _| false)
+}
 
 #[test]
 fn compaction_merges_sst_files() {
@@ -380,6 +385,30 @@ fn pick_tiered_run_merges_similar_sizes_from_the_newest_end() {
     let growing: Vec<u64> = (0..32).map(|i| 1u64 << (32 - i)).collect();
     assert_eq!(pick_tiered_run(&growing[..31], 4), None);
     assert_eq!(pick_tiered_run(&growing, 4), Some(28..32));
+}
+
+/// GH #146: a file too big to join by size joins a run that frees half of it,
+/// and two files are then enough.
+#[test]
+fn pick_run_reaches_a_big_file_only_when_the_merge_frees_it() {
+    // A big file, and a small one whose tombstones hide most of it.
+    let sizes = [1000, 10];
+    assert_eq!(pick_run(&sizes, 4, |_, _| false), None, "nothing to free: too few files");
+    assert_eq!(pick_run(&sizes, 4, |run, older| run == (1..2) && older == 0), Some(0..2));
+    // A run that reaches it by size alone still needs `min_merge` files.
+    assert_eq!(pick_run(&[10, 10], 4, |_, _| true), None);
+    // The run grows past the freed file by size as usual, and `frees` is asked
+    // only where size did not decide.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let frees = |run: std::ops::Range<usize>, older| {
+        asked.borrow_mut().push((run.clone(), older));
+        older == 1
+    };
+    assert_eq!(pick_run(&[500, 1000, 10, 400], 4, frees), Some(0..4));
+    assert_eq!(asked.borrow().as_slice(), [(2..4, 1)], "asked only where size did not decide");
+    // A plain run of the newest files takes in an older file it frees.
+    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |_, _| false), Some(1..5));
+    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |_, older| older == 0), Some(0..5));
 }
 
 fn sst_names(tree: &LsmTree) -> Vec<PathBuf> {

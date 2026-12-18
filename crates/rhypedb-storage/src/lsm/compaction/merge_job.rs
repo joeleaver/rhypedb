@@ -9,7 +9,7 @@ use crate::lsm::{Levels, LsmCore};
 use crate::range_delete::{MergedRanges, RangeUnion};
 use crate::sst::{SstRanges, SstReader, SstWriter};
 
-use super::{CompactionScope, KWayMerge, VersionGc, pick_tiered_run};
+use super::{CompactionScope, KWayMerge, VersionGc, pick_run};
 
 pub(super) struct MergeJob {
     /// Oldest → newest, contiguous in the tree's order.
@@ -43,13 +43,24 @@ impl LsmCore {
         // take its place without reordering shadowing between files.
         let levels = self.levels();
         let ssts = &levels.ssts;
+        // The GC horizon is read AFTER the inputs are captured, once, and decides
+        // which tombstones weigh in picking the run as well as every drop of the
+        // merge, of entries and of range tombstones. No input can then hold a
+        // version newer than the visible one the horizon starts from (a flush
+        // excludes commits, so an SST holds only published versions), and
+        // whatever snapshot is taken from here on is at least the horizon: no
+        // read, in progress or to come, needs what this merge drops.
+        let horizon = self.txn_manager.gc_horizon();
         let run = match scope {
             CompactionScope::All if ssts.len() >= 2 => 0..ssts.len(),
             // Alone, a file can still hold rows its own tombstones hide.
             CompactionScope::All if ssts.iter().any(|s| s.tombstones().is_some()) => 0..1,
             CompactionScope::All => return Ok(None),
             CompactionScope::Tiered => {
-                match pick_tiered_run(&merge_weights(ssts), self.config.compact_trigger_ssts) {
+                let sizes: Vec<u64> = ssts.iter().map(|s| s.file_size()).collect();
+                let mut hidden = Hidden::new(ssts, horizon);
+                let frees = |run, older| hidden.frees(run, older);
+                match pick_run(&sizes, self.config.compact_trigger_ssts, frees) {
                     Some(run) => run,
                     None => return Ok(None),
                 }
@@ -60,13 +71,6 @@ impl LsmCore {
         let bottommost = run.start == 0;
         let newer = run.end;
         let inputs = ssts[run].to_vec();
-        // The GC horizon is read AFTER the inputs are captured, once, and decides
-        // every drop of the merge, of entries and of range tombstones. No input
-        // can then hold a version newer than the visible one the horizon starts
-        // from (a flush excludes commits, so an SST holds only published
-        // versions), and whatever snapshot is taken from here on is at least the
-        // horizon: no read, in progress or to come, needs what this merge drops.
-        let horizon = self.txn_manager.gc_horizon();
 
         let ranges = if inputs.iter().any(|s| s.needs_range_deletes()) {
             let drop_through = if bottommost { lowest_version_outside(&levels, newer) } else { 0 };
@@ -100,27 +104,71 @@ fn lowest_version_outside(levels: &Levels, newer: usize) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// The size of each SST as tiering sees it: its own, plus that of the older data
-/// its range tombstones cover. A tombstone is tiny beside the rows it hides;
-/// weighed by size alone, it would reach them only once as much new data had
-/// been written as it deleted.
-fn merge_weights(ssts: &[Arc<SstReader>]) -> Vec<u64> {
-    let weigh = |(i, sst): (usize, &Arc<SstReader>)| {
-        let mut weight = sst.file_size();
-        if let Some(tombstones) = sst.tombstones() {
-            let mut covered = RangeUnion::default();
-            for t in tombstones.tombstones() {
-                covered.insert(t.from.clone(), t.to.clone());
-            }
-            for (from, to) in covered.iter() {
-                for older in &ssts[..i] {
-                    weight = weight.saturating_add(older.size_between(from, to));
+/// What merging an older SST with a run of newer ones would free: the rows of
+/// it that the run's range tombstones hide from every reader.
+///
+/// Only tombstones at or below the GC horizon count. A reader may still be too
+/// old for a newer one, so a merge must keep every row under it: counting it
+/// would merge the same files again after every such delete, each time
+/// rewriting the covered data whole and freeing nothing, for as long as the
+/// snapshot is held (GH #146). Once the horizon passes it, it counts at the next
+/// compaction (a flush asks for one while any SST has range tombstones).
+///
+/// What a counted tombstone covers in an older SST is hidden from every
+/// reader: that SST was flushed before the tombstone's commit, so its entries
+/// are older than it. So a merge picked for it frees it, and the same files are
+/// not picked again for the same tombstones. (The bytes are estimated from the
+/// block index, by [`SstReader::size_between`]; the estimate only decides the
+/// pick, never what is dropped.)
+struct Hidden<'a> {
+    ssts: &'a [Arc<SstReader>],
+    /// Each SST's tombstones at or below the horizon, as disjoint ranges.
+    settled: Vec<RangeUnion>,
+    /// The run whose ranges `run_ranges` holds.
+    run: std::ops::Range<usize>,
+    run_ranges: RangeUnion,
+}
+
+impl<'a> Hidden<'a> {
+    fn new(ssts: &'a [Arc<SstReader>], horizon: u64) -> Self {
+        let settled = ssts
+            .iter()
+            .map(|sst| {
+                let mut ranges = RangeUnion::default();
+                let tombstones = sst.tombstones().map(|t| t.tombstones()).unwrap_or_default();
+                for t in tombstones.iter().filter(|t| t.version <= horizon) {
+                    ranges.insert(t.from.clone(), t.to.clone());
                 }
+                ranges
+            })
+            .collect();
+        Self { ssts, settled, run: 0..0, run_ranges: RangeUnion::default() }
+    }
+
+    /// Whether merging `ssts[older]` with `ssts[run]` frees at least half of it.
+    fn frees(&mut self, run: std::ops::Range<usize>, older: usize) -> bool {
+        // The picker grows a run one file at a time toward older ones: add the
+        // new files' ranges to those of the run so far.
+        if self.run.end != run.end || self.run.start < run.start {
+            self.run = run.end..run.end;
+            self.run_ranges = RangeUnion::default();
+        }
+        while self.run.start > run.start {
+            self.run.start -= 1;
+            for (from, to) in self.settled[self.run.start].iter() {
+                self.run_ranges.insert(from.clone(), to.clone());
             }
         }
-        weight
-    };
-    ssts.iter().enumerate().map(weigh).collect()
+        if self.run_ranges.is_empty() {
+            return false;
+        }
+        let sst = &self.ssts[older];
+        let mut hidden = 0u64;
+        for (from, to) in self.run_ranges.iter() {
+            hidden = hidden.saturating_add(sst.size_between(from, to));
+        }
+        hidden.saturating_mul(2) >= sst.file_size()
+    }
 }
 
 impl MergeJob {
