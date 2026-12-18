@@ -130,11 +130,19 @@ pub enum Site {
     /// resumes from the new cursor and must reach a clean-build-identical
     /// index.
     FulltextBuildAfterChunkCommit,
+
+    // --- First range delete of a store (`lsm/delete_range.rs`) ---
+    /// The SST that makes older releases refuse the store is on disk; the
+    /// manifest does not name it yet.
+    RangeMarkAfterSstFinish,
+    /// The manifest names it; the range delete that needed it is not in the WAL
+    /// yet.
+    RangeMarkAfterPublish,
 }
 
 /// Number of [`Site`] variants. Kept in sync with the enum by
 /// `tests::site_count_matches_variants` (feature-on build).
-pub const SITE_COUNT: usize = 20;
+pub const SITE_COUNT: usize = 22;
 
 #[cfg(feature = "crash-fuzz")]
 pub use imp::{arm, catch_crash, disarm, hit, Caught, Mode};
@@ -316,6 +324,8 @@ mod tests {
         Site::SnapshotBeforeWalCopy,
         Site::FulltextBuildBeforeChunkCommit,
         Site::FulltextBuildAfterChunkCommit,
+        Site::RangeMarkAfterSstFinish,
+        Site::RangeMarkAfterPublish,
     ];
 
     #[test]

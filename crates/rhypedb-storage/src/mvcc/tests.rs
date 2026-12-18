@@ -2,10 +2,11 @@
 //! snapshot-hold bookkeeping.
 
 use super::*;
+use crate::Error;
 
 // A no-op apply: the manager-level tests exercise version + conflict logic,
 // not the WAL/memtable apply (that is covered at the LsmTree level).
-fn noop_apply(_v: u64, _w: &[(Bytes, Option<Bytes>)]) -> Result<()> {
+fn noop_apply(_v: u64, _w: &[(Bytes, Option<Bytes>)], _r: &[(Bytes, Bytes)]) -> Result<()> {
     Ok(())
 }
 
@@ -242,7 +243,7 @@ fn apply_error_burns_version_but_does_not_publish() {
     let tm = TransactionManager::new();
     let mut t = tm.begin();
     t.record_put(Bytes::from("k"), Bytes::from("v"));
-    let r = tm.commit(&mut t, |_v, _w| Err(Error::WalCorrupted("boom".into())));
+    let r = tm.commit(&mut t, |_v, _w, _r| Err(Error::WalCorrupted("boom".into())));
     assert!(r.is_err());
     // The failed version (1) is NOT published — readers don't see it.
     assert_eq!(tm.current_version(), 0);
@@ -322,7 +323,7 @@ fn conflict_tokens_are_never_applied() {
     let mut txn = tm.begin();
     txn.record_put(Bytes::from("k"), Bytes::from("v"));
     txn.record_conflict_token(Bytes::from("token"));
-    tm.commit(&mut txn, |_v, writes| {
+    tm.commit(&mut txn, |_v, writes, _r| {
         assert_eq!(writes.len(), 1, "a token is not a write");
         assert_eq!(writes[0].0, Bytes::from("k"));
         Ok(())
@@ -355,7 +356,7 @@ fn unchecked_put_never_fails_its_own_commit() {
     // checked put would lose to. The unchecked put commits, and is applied.
     fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
     let mut applied = Vec::new();
-    tm.commit(&mut fg, |_, writes| {
+    tm.commit(&mut fg, |_, writes, _r| {
         applied.extend(writes.iter().cloned());
         Ok(())
     })
@@ -451,7 +452,7 @@ fn a_read_hold_neither_keeps_the_conflict_log_nor_fails_writers() {
     for _ in 0..1000 {
         commit("k");
     }
-    let logged = tm.commit_mu.lock().committed_log.len();
+    let logged = tm.commit_mu.lock().logged_commits();
     assert!(logged <= 2, "the log kept {logged} commits");
     assert_eq!(tm.gc_horizon(), held.version());
 
@@ -477,7 +478,7 @@ fn a_kept_transaction_snapshot_keeps_the_conflict_log() {
         txn.record_put(Bytes::from("k"), Bytes::from("v"));
         tm.commit(&mut txn, noop_apply).unwrap();
     };
-    let logged = || tm.commit_mu.lock().committed_log.len();
+    let logged = || tm.commit_mu.lock().logged_commits();
     let txn = tm.begin();
     let held = Arc::clone(txn.snapshot());
     drop(txn);

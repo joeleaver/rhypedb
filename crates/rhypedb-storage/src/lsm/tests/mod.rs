@@ -12,6 +12,7 @@ mod keys_and_snapshots;
 mod manifest;
 mod prefix_ff;
 mod prefix_keys;
+mod range_delete;
 mod read_holds;
 mod recovery;
 mod rollback;

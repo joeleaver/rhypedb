@@ -24,7 +24,7 @@ use crate::key::{KeyPrefix, SEPARATOR};
 pub(crate) const META_TAG_OBJECT_IDS: u8 = 1;
 
 /// Length of an object user key: `o` `:` type_id `:` object_id.
-const OBJECT_KEY_LEN: usize = 1 + 1 + 8 + 1 + 8;
+pub(crate) const OBJECT_KEY_LEN: usize = 1 + 1 + 8 + 1 + 8;
 
 /// `(type_id, object_id)` if `user_key` is an object key, else `None`.
 pub fn object_key_ids(user_key: &[u8]) -> Option<(u64, u64)> {

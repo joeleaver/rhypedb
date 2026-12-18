@@ -74,6 +74,7 @@ impl OldRelease {
                 RecordType::Put => memtable.put(&record.key, record.version, record.value),
                 RecordType::Delete => memtable.delete(&record.key, record.version),
                 RecordType::Commit => {}
+                RecordType::RangeDelete => unreachable!("that release has none"),
             }
         }
         Self {
