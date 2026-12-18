@@ -320,3 +320,46 @@ fn a_key_through_a_skipped_block_comes_once_from_its_file() {
     assert_eq!(b, vec![&(Bytes::from("k:b"), Some(Bytes::from_static(&[60])))]);
     drop((scan, file, held));
 }
+
+/// `k`'s versions with its extensions between them (`k ‖ FF×7 ‖ x` sorts
+/// among `k`'s version suffixes, GH #149), so its newest version lies in a
+/// skipped block and its older one past another key in a block read.
+#[test]
+fn a_key_whose_versions_have_extensions_between_them_reads_its_newest_through_a_skipped_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = zone_tree(dir.path());
+    put_kv(&tree, b"k", &[50]);
+    let old = tree.read_snapshot();
+    // Room among `k`'s version suffixes for more than a block of extensions.
+    for _ in 0..20 {
+        put_kv(&tree, b"j", &[10]);
+    }
+    let older = old.version();
+    let newer = tree.read_snapshot().version() + 2;
+    assert!(newer < 0xFF, "the versions differ only in their last byte");
+    // Between `k ‖ !newer` and `k ‖ !older`, both `k ‖ FF×7 ‖ _`.
+    let between: Vec<Vec<u8>> = (0xFF - newer as u8 + 1..0xFF - older as u8)
+        .map(|x| [&b"k"[..], &[0xFF; 7], &[x]].concat())
+        .collect();
+    let mut txn = tree.begin_txn();
+    for key in &between {
+        tree.put(&mut txn, key, Bytes::from_static(&[10])).unwrap();
+    }
+    tree.commit(&mut txn).unwrap();
+    put_kv(&tree, b"k", &[10]);
+    assert_eq!(tree.read_snapshot().version(), newer);
+    tree.flush().unwrap();
+
+    // Entries: `j`'s 20 versions, `k = 10`, 21 extensions, `k = 50`. Block 0
+    // is `j`'s, block 1 (skipped) ends `j`'s and holds `k = 10`, and block 2
+    // starts with extensions and holds `k = 50`.
+    let file = crate::sst::SstReader::open(&sst_files(dir.path())[0]).unwrap();
+    let scan = file.scan_prefix_filtered(b"k", u64::MAX, &gt(40)).unwrap();
+    assert_eq!(scan.skipped, vec![1], "the layout this test is about");
+    let k: Vec<_> = scan.rows.iter().filter(|(key, _)| key.as_ref() == b"k").cloned().collect();
+    assert_eq!(k, vec![(Bytes::from_static(b"k"), None)]);
+    let at = tree.read_snapshot();
+    assert_eq!(filtered(&tree, &at, b"k", &gt(40)), vec![]);
+    assert_eq!(filtered(&tree, &old, b"k", &gt(40)), vec![row("k", 50)]);
+    drop((k, scan, file, at, old));
+}

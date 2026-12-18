@@ -33,10 +33,10 @@ impl SstReader {
     ///
     /// A skipped block proves that none of its rows match, not that it holds
     /// no newer version of a key: a row is never an older version that a
-    /// skipped block's newer one shadows. When a key's versions straddle a
-    /// skipped block and the next, and the skipped one holds its newest
-    /// visible version, the key comes back as a tombstone: this file decides
-    /// it, as no match. The caller is still responsible for re-evaluating the
+    /// skipped block's newer one shadows. When a key's versions lie both in a
+    /// skipped block and in a later one read, and a skipped one holds its
+    /// newest visible version, the key comes back as a tombstone: this file
+    /// decides it, as no match. The caller is still responsible for re-evaluating the
     /// predicate on the rows (zone maps don't guarantee every entry in a read
     /// block matches), and for keeping older sources from supplying keys the
     /// skipped blocks hold (GH #144).
@@ -55,9 +55,11 @@ impl SstReader {
 
         let mut rows: Vec<Row> = Vec::new();
         let mut skipped: Vec<usize> = Vec::new();
-        // The last key emitted. A skipped block between doesn't change it: the
-        // key's versions there are older than the one emitted.
-        let mut last_user_key: Option<Bytes> = None;
+        // The keys emitted whose ranges the walk is still in. A skipped block
+        // between leaves them so: the walk only leaves out its entries, which
+        // `TakenKeys` allows, and a key's versions there are older than the
+        // one emitted (GH #149).
+        let mut taken = crate::key::TakenKeys::default();
         let start = self.seek_block(prefix, 0);
 
         'blocks: for index in start..self.index.len() {
@@ -79,10 +81,6 @@ impl SstReader {
                 continue;
             }
 
-            // Only a block's first key can have versions in the block before
-            // it. If that block was skipped, it may hold the key's newest
-            // version; then the entry read here is an older one.
-            let first_may_straddle = skipped.last() == Some(&(index.wrapping_sub(1)));
             let mut block = self.walk_block(index)?;
             while let Some(entry) = block.next()? {
                 let user_key = block.user_key(&entry);
@@ -93,24 +91,50 @@ impl SstReader {
                     block.check_rest()?;
                     break 'blocks;
                 }
-                if block.version(&entry) > version || last_user_key.as_deref() == Some(user_key) {
+                if block.version(&entry) > version {
                     continue;
                 }
-                // The skipped block decides the key when it holds a visible
+                // Newest first, but a key's versions can have its extensions
+                // between them (see `TakenKeys`).
+                if taken.is_taken(&rows, block.key(&entry)) {
+                    continue;
+                }
+                // A skipped block decides the key when it holds a visible
                 // version: its newest, which doesn't match. Its older
                 // versions here must not stand in for it, and neither must an
                 // older source's, so the key is a tombstone for this scan.
-                let shadowed = first_may_straddle
-                    && user_key == self.block_first_user_key(index)
-                    && self.block_holds_visible(index - 1, user_key, version)?;
+                let shadowed = self.skipped_holds_visible(&skipped, user_key, version)?;
                 let value = if shadowed { None } else { block.value(&entry) };
-                let user_key = block.user_key_bytes(&entry);
-                last_user_key = Some(user_key.clone());
-                rows.push((user_key, value));
+                rows.push((block.user_key_bytes(&entry), value));
             }
         }
 
         Ok(FilteredScan { rows, skipped })
+    }
+
+    /// Whether one of the blocks `skipped` (ascending, all before the walk's
+    /// current entry, which is a version of `user_key`) holds a version of
+    /// `user_key` visible at `version`.
+    ///
+    /// A key's versions lie in `[key ‖ 00×8, key ‖ FF×8]`, and usually all in
+    /// one block. Only a skipped block whose span ends at or after
+    /// `key ‖ 00×8` can hold one, and their ends ascend, so the walk back stops
+    /// at the first that ends before it: almost always the last one, read from
+    /// the sparse index alone. Its versions need not be at the start of a
+    /// block, since another key's entries can lie between them (GH #149).
+    fn skipped_holds_visible(&self, skipped: &[usize], user_key: &[u8], version: u64) -> Result<bool> {
+        for &index in skipped.iter().rev() {
+            // A block covers up to the next one's first key (that one too: a
+            // file written before 0.2 may repeat an entry across the
+            // boundary). The current entry lies after `index`, so it has one.
+            if extended_cmp(user_key, 0, self.index.key(index + 1)).is_gt() {
+                break;
+            }
+            if self.block_holds_visible(index, user_key, version)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether block `index` holds a version of `user_key` visible at
@@ -264,12 +288,6 @@ impl SstReader {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         }
-    }
-
-    /// The user key of block `index`'s first entry, as the sparse index has it.
-    fn block_first_user_key(&self, index: usize) -> &[u8] {
-        let key = self.index.key(index);
-        &key[..key.len().saturating_sub(crate::sst::format::INTERNAL_KEY_SUFFIX)]
     }
 
     /// File offset of the block a scan of `prefix` starts in.
