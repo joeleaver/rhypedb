@@ -95,17 +95,23 @@ pub struct SstReader {
     bloom: Option<BloomFilter>,
     /// End of the data block (where the sparse index begins).
     pub(super) data_end: usize,
-    /// First user key in the file (no version suffix), as the first block has
-    /// it. `None` for an empty SST, and when that block can't be read: then
-    /// nothing may be skipped on its account, so that a read which needs the
-    /// block gets the error. Used to skip the whole SST in a batched lookup when every needle is
-    /// below this — avoids ~700 bloom calls per query that would all reject.
-    pub(super) first_user_key: Option<Bytes>,
-    /// Last user key in the file (no version suffix). `None` for empty SST.
-    /// Computed by walking the final data block at `open()` so it's exact —
-    /// the sparse index only records each block's *first* key, not its last.
-    /// A file whose final block can't be read doesn't open.
-    pub(super) last_user_key: Option<Bytes>,
+    /// The file's first internal key (`user_key ‖ !version`), as the first
+    /// block has it. `None` for an empty SST, and when that block can't be
+    /// read: then nothing may be skipped on its account, so that a read which
+    /// needs the block gets the error. A batched lookup skips the whole SST
+    /// when every needle sorts before it, which avoids ~700 bloom calls per
+    /// query that would all reject.
+    ///
+    /// Its user key is NOT the file's smallest user key: a key that is a
+    /// strict prefix of another sorts after it (`a:b‖…` before `a‖FF…`), so
+    /// bounds checks compare in internal-key order (GH #143).
+    pub(super) first_key: Option<Bytes>,
+    /// The file's last internal key. `None` for an empty SST. Computed by
+    /// walking the final data block at `open()` so it's exact; the sparse
+    /// index only records each block's *first* key, not its last. A file whose
+    /// final block can't be read doesn't open. As with `first_key`, its user
+    /// key need not be the file's largest.
+    pub(super) last_key: Option<Bytes>,
     /// Per-block min/max bounds for opted-in integer fields. Empty for v1-v3
     /// files. v4 files always carry one (possibly with `num_fields=0` if no
     /// extractor was configured at write time).
@@ -313,8 +319,8 @@ impl SstReader {
             index,
             bloom,
             data_end: index_offset,
-            first_user_key: None,
-            last_user_key: None,
+            first_key: None,
+            last_key: None,
             zone_map,
             version,
             file_meta,

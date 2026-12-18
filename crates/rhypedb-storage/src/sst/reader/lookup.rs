@@ -2,72 +2,52 @@ use bytes::Bytes;
 
 use crate::Result;
 use crate::memtable::MemValue;
+use crate::sst::format::INTERNAL_KEY_SUFFIX;
 
 use super::SstReader;
 
 impl SstReader {
-    /// Quick batched bounds check: returns `false` when no key in
-    /// `sorted_user_keys` could possibly be in this SST (entirely below the
-    /// first or entirely above the last). Lets `LsmTree::multi_get_at` skip
-    /// the whole SST — and therefore N bloom calls + the cursor walk —
-    /// without per-key work.
+    /// Batched bounds check: returns `false` when no key in `user_keys` can
+    /// have an entry in this SST, so `LsmTree::multi_get_at` skips the whole
+    /// file, and with it one bloom call per needle and the cursor walk.
     ///
-    /// `sorted_user_keys` MUST be sorted ascending. Returns `true` for empty
-    /// SSTs only when the input is non-empty (treated as "unknown" — caller
-    /// will fall through to the existing path, which handles empty SST).
-    pub fn range_overlaps_sorted(&self, sorted_user_keys: &[&[u8]]) -> bool {
-        if sorted_user_keys.is_empty() {
-            return false;
-        }
-        let Some(last) = &self.last_user_key else {
-            return false; // empty SST — nothing to overlap with
+    /// The file's entries lie between its first and last INTERNAL keys, and
+    /// the check compares in that order. Its first and last entries' user keys
+    /// do NOT bound its user keys: a key that is a strict prefix of another
+    /// sorts after it (`a:b‖…` before `a‖FF…`), and one that extends another
+    /// with 0xFF bytes can sort among its versions (GH #143). So every needle
+    /// is checked on its own, which costs a byte comparison or two each,
+    /// against the bloom call per needle it saves.
+    ///
+    /// An empty SST, or an empty batch, never overlaps. (The name is older
+    /// than this check: the batch need not be sorted.)
+    pub fn range_overlaps_sorted(&self, user_keys: &[&[u8]]) -> bool {
+        let Some(last) = &self.last_key else {
+            return false; // empty SST: nothing to overlap with
         };
-        // Smallest needle > our last entry → all needles are above our range.
-        if sorted_user_keys[0] > last.as_ref() {
-            return false;
-        }
-        // Largest needle < our first entry → all needles are below our range.
         // A first entry that couldn't be read rules nothing out.
-        if let Some(first) = &self.first_user_key
-            && *sorted_user_keys.last().unwrap() < first.as_ref()
-        {
-            return false;
-        }
-        true
+        let first = self.first_key.as_deref();
+        user_keys.iter().any(|key| could_hold_key(key, first, last))
     }
 
-    /// Prefix-batched bounds check: skip the SST when no entry's user key
-    /// could possibly start with any of `sorted_prefixes`. Two safe-skip
-    /// conditions:
+    /// Prefix-batched bounds check: returns `false` when no entry's user key
+    /// can start with any of `prefixes`, so `LsmTree::multi_scan_prefix_at`
+    /// skips the whole file.
     ///
-    /// - **Smallest prefix sorts strictly above `last_user_key`**: every
-    ///   prefix is bigger than every entry; no entry can start with one.
-    /// - **Largest prefix is `< first_user_key` AND `first_user_key` does NOT
-    ///   start with that prefix**: even the largest prefix can't reach any
-    ///   entry — any key starting with `largest` would be `< first_user_key`
-    ///   (since their differing byte is smaller), so it can't be in the SST.
-    ///
-    /// Other cases keep the SST in play (conservative — never skip an SST
-    /// that could have a match).
-    pub fn prefix_range_overlaps_sorted(&self, sorted_prefixes: &[&[u8]]) -> bool {
-        if sorted_prefixes.is_empty() {
-            return false;
-        }
-        let Some(last) = &self.last_user_key else {
+    /// A user key that starts with a prefix gives an internal key that starts
+    /// with it too, and the internal keys starting with a prefix are one
+    /// contiguous run. So the file can only hold a match when that run meets
+    /// `[first, last]` in internal-key order: the prefix isn't above `last`,
+    /// and `first` isn't above every key starting with the prefix. As in
+    /// [`range_overlaps_sorted`](Self::range_overlaps_sorted), the user keys of
+    /// the first and last entries are no bounds (GH #143), and each prefix is
+    /// checked on its own, which needs no order or disjointness of the batch.
+    pub fn prefix_range_overlaps_sorted(&self, prefixes: &[&[u8]]) -> bool {
+        let Some(last) = &self.last_key else {
             return false; // empty SST
         };
-        if sorted_prefixes[0] > last.as_ref() {
-            return false;
-        }
-        let largest = *sorted_prefixes.last().unwrap();
-        // As above, a first entry that couldn't be read rules nothing out.
-        if let Some(first) = &self.first_user_key
-            && largest < first.as_ref()
-            && !first.starts_with(largest)
-        {
-            return false;
-        }
-        true
+        let first = self.first_key.as_deref();
+        prefixes.iter().any(|prefix| could_hold_prefix(prefix, first, last))
     }
 
     /// Check whether the SST might contain the given user key.
@@ -332,4 +312,20 @@ impl SstReader {
 
         Ok((None, start))
     }
+}
+
+/// Whether an entry of `user_key` can lie between the internal keys `first`
+/// and `last` (`None`: unknown, rules nothing out). Its entries are
+/// `user_key ‖ !version`, all inside `[user_key ‖ 00×8, user_key ‖ FF×8]`.
+fn could_hold_key(user_key: &[u8], first: Option<&[u8]>, last: &[u8]) -> bool {
+    let with = |fill: u8| user_key.iter().copied().chain(std::iter::repeat_n(fill, INTERNAL_KEY_SUFFIX));
+    with(0x00).le(last.iter().copied()) && first.is_none_or(|first| with(0xFF).ge(first.iter().copied()))
+}
+
+/// Whether a key starting with `prefix` can lie between the internal keys
+/// `first` and `last` (`None`: unknown, rules nothing out). Those keys are all
+/// at or after `prefix` itself, and below `first` exactly when `first` is
+/// above `prefix` without starting with it.
+fn could_hold_prefix(prefix: &[u8], first: Option<&[u8]>, last: &[u8]) -> bool {
+    prefix <= last && first.is_none_or(|first| first <= prefix || first.starts_with(prefix))
 }

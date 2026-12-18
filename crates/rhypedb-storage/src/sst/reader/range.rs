@@ -136,7 +136,7 @@ impl InternalCursor for SstRangeCursor {
                 ScanDirection::Reverse => {
                     // Nothing in front of the first block, says its index key.
                     // Opening the file checked that key, if it could be read.
-                    if self.reader.first_user_key.is_none() && !self.reader.index.is_empty() {
+                    if self.reader.first_key.is_none() && !self.reader.index.is_empty() {
                         self.load(0)?;
                     }
                     Ok(None)
