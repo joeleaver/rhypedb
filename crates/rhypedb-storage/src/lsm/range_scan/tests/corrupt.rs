@@ -181,8 +181,8 @@ fn a_damaged_index_key_among_the_versions_of_the_bound() {
     let path = crate::lsm::tests::sst_files(dir.path()).pop().unwrap();
     let decide = || {
         let reader = Arc::new(SstReader::open(&path).unwrap());
-        let mut cursor = VisibleCursor::new(SstRangeCursor::new(reader), 3, ScanDirection::Reverse);
-        cursor.next(&KeyRange::new(Unbounded, Bound::Included(&key)))
+        let range = KeyRange::new(Unbounded, Bound::Included(&key));
+        VisibleCursor::new(SstRangeCursor::new(reader), 3, 20, range, ScanDirection::Reverse).next()
     };
     assert_eq!(decide().unwrap().unwrap().version, 3);
 

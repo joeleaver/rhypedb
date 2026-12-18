@@ -11,6 +11,7 @@ pub mod mem;
 pub mod error;
 pub mod mvcc;
 mod range;
+mod range_delete;
 pub mod snapshot;
 pub mod zone;
 pub mod time;

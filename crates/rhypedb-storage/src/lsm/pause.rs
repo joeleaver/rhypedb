@@ -1,5 +1,5 @@
 //! Test-only pause points inside the tree's flush and read paths, and fail
-//! points inside its flush path.
+//! points where it writes files.
 //!
 //! A unit test installs a hook on one tree (`LsmCore::set_pause_hook`); the
 //! tree calls it at each [`PausePoint`] it reaches, and the hook may block
@@ -31,7 +31,8 @@ pub(crate) enum PausePoint {
     ReadAfterView,
 }
 
-/// A step in a flush that a test may make fail.
+/// A step in a flush, or in marking a store before its first range delete, that
+/// a test may make fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailPoint {
     /// Writing a frozen memtable's SST, before anything is written.
@@ -44,6 +45,8 @@ pub(crate) enum FailPoint {
     /// Making the fresh WAL's rename durable by syncing its directory, after
     /// the rename has succeeded.
     SyncWalDir,
+    /// Writing the empty SST that marks a store before its first range delete.
+    WriteRangeMark,
 }
 
 /// What a test installs: called with every [`PausePoint`] the tree reaches.

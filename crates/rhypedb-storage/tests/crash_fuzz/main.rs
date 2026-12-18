@@ -29,6 +29,11 @@
 //!   fails. Which of the two is
 //!   exact per site: see `oracle::run_case`.
 //!
+//! Transactions write keys, delete keys and delete ranges of keys; a range delete
+//! is a write like any other to the oracle. `range_mark` covers the first one a
+//! store ever commits, which makes the store unreadable for older releases
+//! before it writes anything.
+//!
 //! Plus: recovery is IDEMPOTENT (a second cold reopen yields the identical
 //! state, catching double-replay), the recovered tree is writable and its
 //! versioning advanced past recovery (a probe commit), and the data-dir lock was
@@ -37,6 +42,7 @@
 
 mod compaction;
 mod oracle;
+mod range_mark;
 mod snapshot;
 mod wal_flush;
 mod workload;

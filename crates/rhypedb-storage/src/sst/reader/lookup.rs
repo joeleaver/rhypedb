@@ -2,6 +2,7 @@ use bytes::Bytes;
 
 use crate::Result;
 use crate::memtable::MemValue;
+use crate::range_delete::{CoverCursor, ReadAt};
 use crate::sst::format::INTERNAL_KEY_SUFFIX;
 
 use super::SstReader;
@@ -110,14 +111,19 @@ impl SstReader {
     /// passes them sorted by user key.
     ///
     /// Returns one entry per input in the same order:
-    /// - `None` — needle is not in this SST (look in older layers).
+    /// - `None` — needle is not in this SST, or a range tombstone hides it here
+    ///   (look in older layers).
     /// - `Some(None)` — tombstone is the latest visible version.
     /// - `Some(Some(bytes))` — put is the latest visible version.
-    pub fn multi_get_versioned(
+    pub fn multi_get_versioned<'a>(
         &self,
         sorted_user_keys: &[&[u8]],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
     ) -> Result<Vec<Option<MemValue>>> {
+        let at = at.into();
+        let version = at.version;
+        let mut cover = at.cursor();
+        let max_entry_version = self.max_entry_version();
         let n = sorted_user_keys.len();
         let mut out: Vec<Option<MemValue>> = vec![None; n];
         if n == 0 || self.index.is_empty() {
@@ -143,11 +149,13 @@ impl SstReader {
         let mut block_floor = 0usize;
         for i in order {
             let needle = sorted_user_keys[i];
-            if !self.might_contain(needle) {
+            if cover.hiding(needle, max_entry_version).is_some() || !self.might_contain(needle) {
                 continue;
             }
             let (found, block_idx) = self.point_lookup_from(needle, version, block_floor)?;
-            out[i] = found;
+            out[i] = found
+                .filter(|(v, _)| cover.hiding(needle, *v).is_none())
+                .map(|(_, value)| value);
             block_floor = block_idx;
         }
         Ok(out)
@@ -166,11 +174,13 @@ impl SstReader {
     /// user key (the newest visible version), tombstones preserved as
     /// `Some(None)` in the returned vector so layer merging can suppress
     /// older puts.
-    pub fn multi_scan_prefix_versioned(
+    pub fn multi_scan_prefix_versioned<'a>(
         &self,
         sorted_prefixes: &[&[u8]],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
     ) -> Result<Vec<Vec<(Bytes, MemValue)>>> {
+        let at = at.into();
+        let version = at.version;
         let n = sorted_prefixes.len();
         let mut out: Vec<Vec<(Bytes, MemValue)>> = (0..n).map(|_| Vec::new()).collect();
         if n == 0 || self.index.is_empty() {
@@ -181,11 +191,15 @@ impl SstReader {
         // disjoint, so the results are the same.
         if self.compressed() {
             for (i, prefix) in sorted_prefixes.iter().enumerate() {
-                out[i] = self.scan_prefix(prefix, version)?;
+                out[i] = self.scan_prefix(prefix, at)?;
             }
             return Ok(out);
         }
 
+        let mut cover = at.cursor();
+        let max_entry_version = self.max_entry_version();
+        // The prefix last tested for being hidden as a whole.
+        let mut tested = usize::MAX;
         let mut i = 0usize;
         // The keys taken for the active prefix (see `TakenKeys`).
         let mut taken = crate::key::TakenKeys::default();
@@ -197,6 +211,14 @@ impl SstReader {
 
         while i < n {
             let prefix = sorted_prefixes[i];
+            if tested != i {
+                tested = i;
+                if cover.hides_prefix(prefix, max_entry_version) {
+                    i += 1;
+                    taken = crate::key::TakenKeys::default();
+                    continue;
+                }
+            }
             let Some(entry) = &current else {
                 // The block is done. Threshold gallop: while still before the
                 // active prefix, re-seek over the blocks that end before it.
@@ -219,11 +241,14 @@ impl SstReader {
                 taken = crate::key::TakenKeys::default();
                 continue;
             }
-            // In range: match per scan_prefix's rules.
+            // In range: match per scan_prefix's rules. A row a range tombstone
+            // hides is left out, and an older version of its key is looked at.
             // A key's versions can have its extensions between them, so a
-            // key is taken once by `TakenKeys`, not by comparing with the last.
+            // key is taken once by `TakenKeys`, not by comparing with the last;
+            // `is_taken` is asked last, as it takes the key for the row pushed.
             if in_range
                 && block.version(entry) <= version
+                && cover.hiding(user_key, block.version(entry)).is_none()
                 && !taken.is_taken(&out[i], block.key(entry))
             {
                 out[i].push((block.user_key_bytes(entry), block.value(entry)));
@@ -238,7 +263,18 @@ impl SstReader {
     /// Find the latest visible version of a user key at the given snapshot version.
     /// Scans through versioned entries to find the newest version <= snapshot.
     pub fn get_versioned(&self, user_key: &[u8], version: u64) -> Result<Option<MemValue>> {
-        if self.index.is_empty() {
+        self.get_under(user_key, version, &mut CoverCursor::none())
+    }
+
+    /// [`get_versioned`](Self::get_versioned) that finds nothing where a range
+    /// tombstone of `cover` hides what the file holds for the key.
+    pub(crate) fn get_under(
+        &self,
+        user_key: &[u8],
+        version: u64,
+        cover: &mut CoverCursor<'_>,
+    ) -> Result<Option<MemValue>> {
+        if self.index.is_empty() || cover.hiding(user_key, self.max_entry_version()).is_some() {
             return Ok(None);
         }
 
@@ -247,10 +283,12 @@ impl SstReader {
         if !self.might_contain(user_key) {
             return Ok(None);
         }
-        Ok(self.point_lookup_from(user_key, version, 0)?.0)
+        let (found, _) = self.point_lookup_from(user_key, version, 0)?;
+        Ok(found.filter(|(v, _)| cover.hiding(user_key, *v).is_none()).map(|(_, value)| value))
     }
 
-    /// The newest entry of `user_key` with version `<= version`, searching
+    /// The newest entry of `user_key` with version `<= version`, as its version
+    /// and value, searching
     /// sparse-index blocks from `block_floor` on. Also returns the block the
     /// search started in, so a batch caller probing needles in seek-key order
     /// can pass it as the next needle's floor.
@@ -274,7 +312,7 @@ impl SstReader {
         user_key: &[u8],
         version: u64,
         block_floor: usize,
-    ) -> Result<(Option<MemValue>, usize)> {
+    ) -> Result<(Option<(u64, MemValue)>, usize)> {
         let lo = [user_key, &(!version).to_be_bytes()].concat();
         let lo = lo.as_slice();
         // Whether `key` is past `user_key ‖ FF×8`, user_key's largest internal key.
@@ -304,8 +342,9 @@ impl SstReader {
                 if key.len() == own_len {
                     // In range and exactly user_key's length: one of its own
                     // entries, and the newest with version <= `version`.
+                    let found = block.version(&entry);
                     block.check_next()?;
-                    return Ok((Some(block.into_value(&entry)), start));
+                    return Ok((Some((found, block.into_value(&entry))), start));
                 }
             }
         }

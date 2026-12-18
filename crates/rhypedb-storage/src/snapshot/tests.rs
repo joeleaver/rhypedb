@@ -12,7 +12,7 @@ fn commit(tm: &TransactionManager, key: &str) -> u64 {
         Bytes::copy_from_slice(key.as_bytes()),
         Bytes::from_static(b"v"),
     );
-    tm.commit(&mut txn, |_, _| Ok(())).unwrap()
+    tm.commit(&mut txn, |_, _, _| Ok(())).unwrap()
 }
 
 #[test]
