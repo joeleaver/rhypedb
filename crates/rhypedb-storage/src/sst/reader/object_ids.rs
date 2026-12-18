@@ -41,8 +41,9 @@ impl SstReader {
             // The bounds are internal keys (GH #143), where a key can follow
             // its own extensions. So the smallest user key may be a prefix of
             // the first entry's (an object key is `OBJECT_KEY_LEN` long). Every
-            // user key is at most the last internal key, which a user key that
-            // extends it with 0x00 exceeds.
+            // user key is at most the last internal key; `last ‖ 00`, just above
+            // it, bounds them whether the check takes its end as inclusive or
+            // not.
             let first = match &self.first_key {
                 Some(first) => {
                     let user_key = &first[..first.len().saturating_sub(INTERNAL_KEY_SUFFIX)];
