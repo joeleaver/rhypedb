@@ -211,7 +211,7 @@ impl LsmCore {
         if own.is_empty() {
             return self.scan_prefix_at(txn.snapshot(), prefix);
         }
-        let mut layers = self.scan_prefix_layers(txn.snapshot().version(), prefix);
+        let mut layers = self.scan_prefix_layers(txn.snapshot().version(), prefix)?;
         layers.push(own);
         Ok(merge_layers_newest_wins(layers))
     }
@@ -261,7 +261,7 @@ impl LsmCore {
             if !sst.prefix_range_overlaps_sorted(&sorted_prefixes) {
                 continue;
             }
-            let layer = sst.multi_scan_prefix_versioned(&sorted_prefixes, version);
+            let layer = sst.multi_scan_prefix_versioned(&sorted_prefixes, version)?;
             for (sp_idx, entries) in layer.into_iter().enumerate() {
                 if !entries.is_empty() {
                     layers[sp_idx].push(entries);
@@ -320,7 +320,7 @@ impl LsmCore {
 
         // SSTs first (oldest).
         for sst in view.ssts.iter() {
-            layers.push(sst.scan_prefix_filtered(prefix, version, predicate));
+            layers.push(sst.scan_prefix_filtered(prefix, version, predicate)?);
         }
 
         // Immutable memtables (oldest first). No zone map — full scan_prefix.
@@ -337,23 +337,23 @@ impl LsmCore {
     /// Scan for all keys with the given prefix, visible at `snapshot`,
     /// without requiring a `Transaction`.
     pub fn scan_prefix_at(&self, snapshot: &ReadSnapshot, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
-        Ok(merge_layers_newest_wins(self.scan_prefix_layers(snapshot.version(), prefix)))
+        Ok(merge_layers_newest_wins(self.scan_prefix_layers(snapshot.version(), prefix)?))
     }
 
     /// The runs a prefix scan at `version` merges: one sorted run per source,
     /// oldest first (SSTs, then immutable memtables, then the active
     /// memtable), tombstones still in.
-    fn scan_prefix_layers(&self, version: u64, prefix: &[u8]) -> Vec<Vec<(Bytes, Option<Bytes>)>> {
+    fn scan_prefix_layers(&self, version: u64, prefix: &[u8]) -> Result<Vec<Run>> {
         let view = self.read_view();
-        let mut layers: Vec<Vec<(Bytes, Option<Bytes>)>> = Vec::new();
+        let mut layers: Vec<Run> = Vec::new();
         for sst in view.ssts.iter() {
-            layers.push(sst.scan_prefix(prefix, version));
+            layers.push(sst.scan_prefix(prefix, version)?);
         }
         for mt in view.immutables.iter() {
             layers.push(mt.scan_prefix(prefix, version));
         }
         layers.push(view.active.scan_prefix(prefix, version));
-        layers
+        Ok(layers)
     }
 
     /// Count live user keys under `prefix` at `snapshot` — tombstone-correct across
@@ -374,7 +374,7 @@ impl LsmCore {
         let view = self.read_view();
         let mut layers: Vec<Run> = Vec::new();
         for sst in view.ssts.iter() {
-            layers.push(marker(sst.scan_prefix(prefix, version)));
+            layers.push(marker(sst.scan_prefix(prefix, version)?));
         }
         for mt in view.immutables.iter() {
             layers.push(marker(mt.scan_prefix(prefix, version)));

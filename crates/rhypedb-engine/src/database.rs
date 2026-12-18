@@ -121,6 +121,8 @@ mod cover_tests;
 #[cfg(test)]
 mod cover_opt_out_tests;
 #[cfg(test)]
+mod damaged_file_tests;
+#[cfg(test)]
 mod export_tests;
 #[cfg(test)]
 mod generation_tests;

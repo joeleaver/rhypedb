@@ -284,3 +284,84 @@ async fn ordered_page_carries_next_cursor_on_json_and_page_frame_on_tcp() {
     drop(client);
     let _ = handler.await;
 }
+
+/// A count that can't be taken is `null`, with the reason, never 0.
+#[tokio::test]
+async fn status_reports_a_damaged_file() {
+    const SDL: &str = "type User { name: String }";
+    let state = test_state_full(SDL, None);
+    let Json(healthy) = handle_status(State(Arc::clone(&state))).await;
+    assert_eq!(healthy["objects"], 0);
+    assert!(healthy.get("storage_error").is_none(), "{healthy}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Database::open(parse_schema(SDL).unwrap(), dir.path()).unwrap();
+    let db = open();
+    let ids: Vec<u64> = (0..60)
+        .map(|_| {
+            let name = ("name".to_string(), Value::String("ann".into()));
+            db.create("User", std::iter::once(name).collect()).unwrap().id
+        })
+        .collect();
+    db.storage().flush().unwrap();
+    let row = rhypedb_storage::key::KeyBuilder::object(db.type_ids()["User"], ids[30]);
+    drop(db);
+    rhypedb_engine::test_support::damage_row(dir.path(), &row);
+
+    let state = test_state_full(SDL, None);
+    state.db.store(open());
+    // The error reaches clients without a token, and the data directory's
+    // path can say whose data it is: it names the file alone.
+    let names_the_file_alone = |error: &str| {
+        let dir = dir.path().to_str().unwrap();
+        assert!(error.contains("corrupt"), "{error}");
+        assert!(error.contains(".sst, block "), "{error}");
+        assert!(!error.contains(dir) && !error.contains("sst/") && !error.contains("sst\\"), "{error}");
+    };
+    // The second answer comes from the cache.
+    for _ in 0..2 {
+        let Json(status) = handle_status(State(Arc::clone(&state))).await;
+        assert!(status["objects"].is_null() && status["edges"].is_null(), "{status}");
+        names_the_file_alone(status["storage_error"].as_str().unwrap());
+    }
+    let (code, Json(resp)) =
+        handle_query(State(Arc::clone(&state)), axum::http::HeaderMap::new(), Json(QueryRequest::text("User"))).await;
+    assert_ne!(code, StatusCode::OK);
+    names_the_file_alone(resp.error.as_deref().unwrap());
+}
+
+/// When the vectorizer's counts can't be read, they are `null`, and the
+/// models' load state, which needs no storage, is still given.
+#[test]
+fn status_keeps_the_model_state_when_vector_counts_fail() {
+    use rhypedb_engine::vectorizer::{IndexStat, IndexingStatus, Vectorizer};
+    const SDL: &str = r#"type Doc { body: String  embedding: Vector<4> @vectorize(source: "body", model: "mock") }"#;
+    let dir = tempfile::tempdir().unwrap();
+    let schema = parse_schema(SDL).unwrap();
+    let db = Database::open(schema.clone(), dir.path()).unwrap();
+    let vectorizer =
+        Vectorizer::new(Arc::clone(db.storage()), schema, db.type_ids().clone(), db.field_ids().clone()).unwrap();
+
+    let healthy = IndexingStatus {
+        pending: 2,
+        index_stats: vec![IndexStat { name: "Doc.embedding".into(), vectors: 5 }],
+        model_error: None,
+        model_loaded: false,
+        reranker_error: None,
+        reranker_loaded: false,
+        awaiting_reopen: 0,
+    };
+    let (vectors, block, error) = crate::http::vectorizer_status(&vectorizer, Ok(healthy));
+    assert_eq!(vectors, 5);
+    assert_eq!(block["pending"], 2);
+    assert_eq!(block["indexes"][0]["vectors"], 5);
+    assert!(error.is_none());
+
+    let damaged = rhypedb_engine::EngineError::Storage(rhypedb_storage::Error::SstCorrupted("00000001.sst, block 2: x".into()));
+    let (vectors, block, error) = crate::http::vectorizer_status(&vectorizer, Err(damaged));
+    assert!(vectors.is_null() && block["pending"].is_null() && block["indexes"].is_null(), "{block}");
+    assert_eq!(block["model_loaded"], false, "{block}");
+    assert!(block["model_error"].is_null() && block["reranker_error"].is_null(), "{block}");
+    assert_eq!(block["reranker_loaded"], false, "{block}");
+    assert!(error.unwrap().contains("00000001.sst"));
+}

@@ -11,17 +11,19 @@ use crate::{Error, Result};
 use super::format::{
     BLOCK_FLAG_LZ4, BLOCK_FLAG_RAW, BLOCK_FRAME_HEADER, ENTRIES_PER_BLOCK, FOOTER_V1_SIZE,
     FOOTER_V2_SIZE, FOOTER_V4_SIZE, MAX_BLOCK_UNCOMP_LEN, META_BLOCK_MIN_SIZE, META_PTR_SIZE,
-    SST_MAGIC, SST_VERSION_MAX, SstFileMeta, TOMBSTONE_MARKER, version_has_meta,
-    version_is_compressed,
+    SST_MAGIC, SST_VERSION_MAX, SstFileMeta, version_has_meta, version_is_compressed,
 };
 
+mod block;
 mod lookup;
 mod range;
 mod scan;
+mod verify;
 mod walk;
 
 pub(crate) use range::SstRangeCursor;
-pub use walk::{SstEntryCursor, SstIterator};
+pub use walk::SstEntryCursor;
+use verify::{section, section_start};
 
 /// A reader's sparse index, read in place from the mapped file. Entry `i` is
 /// `[key_len u32][key][block_offset u64]` at `data[pos[i]..]`; only those
@@ -92,13 +94,16 @@ pub struct SstReader {
     bloom: Option<BloomFilter>,
     /// End of the data block (where the sparse index begins).
     pub(super) data_end: usize,
-    /// First user key in the file (no version suffix). `None` for empty SST.
-    /// Used to skip the whole SST in a batched lookup when every needle is
+    /// First user key in the file (no version suffix), as the first block has
+    /// it. `None` for an empty SST, and when that block can't be read: then
+    /// nothing may be skipped on its account, so that a read which needs the
+    /// block gets the error. Used to skip the whole SST in a batched lookup when every needle is
     /// below this — avoids ~700 bloom calls per query that would all reject.
     pub(super) first_user_key: Option<Bytes>,
     /// Last user key in the file (no version suffix). `None` for empty SST.
     /// Computed by walking the final data block at `open()` so it's exact —
     /// the sparse index only records each block's *first* key, not its last.
+    /// A file whose final block can't be read doesn't open.
     pub(super) last_user_key: Option<Bytes>,
     /// Per-block min/max bounds for opted-in integer fields. Empty for v1-v3
     /// files. v4 files always carry one (possibly with `num_fields=0` if no
@@ -175,6 +180,13 @@ impl SstReader {
         // the data region differs (v6 is per-block LZ4-framed), which the reader
         // handles in `block()`, so the footer parsing below is version-agnostic
         // across 4/5/6.
+        let index_location = |field: usize, limit: usize| -> Result<(usize, usize)> {
+            let count = u32::from_be_bytes(data[field + 8..field + 12].try_into().unwrap());
+            let offset = section_start(&data, field, limit, "index")?;
+            Ok((offset, count as usize))
+        };
+        // Where the index must end, for a file that says.
+        let mut index_end = None;
         let (index_offset, index_count, bloom, zone_map) = if version >= 4 {
             if data.len() < SST_MAGIC.len() + 4 + FOOTER_V4_SIZE {
                 return Err(Error::SstCorrupted("v4/v5/v6 footer truncated".into()));
@@ -184,28 +196,12 @@ impl SstReader {
             if &data[footer_start + 36..] != SST_MAGIC {
                 return Err(Error::SstCorrupted("bad v4/v5 footer magic".into()));
             }
-            let zonemap_offset = u64::from_be_bytes(
-                data[footer_start..footer_start + 8].try_into().unwrap(),
-            ) as usize;
-            let zonemap_size = u32::from_be_bytes(
-                data[footer_start + 8..footer_start + 12].try_into().unwrap(),
-            ) as usize;
-            let bloom_offset = u64::from_be_bytes(
-                data[footer_start + 12..footer_start + 20].try_into().unwrap(),
-            ) as usize;
-            let bloom_size = u32::from_be_bytes(
-                data[footer_start + 20..footer_start + 24].try_into().unwrap(),
-            ) as usize;
-            let index_offset = u64::from_be_bytes(
-                data[footer_start + 24..footer_start + 32].try_into().unwrap(),
-            ) as usize;
-            let index_count = u32::from_be_bytes(
-                data[footer_start + 32..footer_start + 36].try_into().unwrap(),
-            ) as usize;
+            let zonemap = section(&data, footer_start, footer_start, "zone map")?;
+            let bloom_range = section(&data, footer_start + 12, footer_start, "bloom filter")?;
+            let (index_offset, index_count) = index_location(footer_start + 24, footer_start)?;
+            // The writer has always put the zone map right after the index.
+            index_end = Some(zonemap.start);
 
-            if zonemap_offset + zonemap_size > footer_start {
-                return Err(Error::SstCorrupted("zonemap extends past footer".into()));
-            }
             // v5/v6 columns are keyed by stable field_id; v4 columns are keyed
             // by FNV-1a(field_name) and would be miskeyed under the new
             // convention (zero pruning hits, or worse, false matches if a
@@ -214,22 +210,19 @@ impl SstReader {
             // wired into the reader for v5/v6. v4 SSTs serve correct results
             // without block pruning until natural compaction rewrites them.
             let zone_map = if version >= 5 {
-                Some(ZoneMap::from_bytes(data.slice(zonemap_offset..zonemap_offset + zonemap_size))?)
+                Some(ZoneMap::from_bytes(data.slice(zonemap))?)
             } else {
                 None
             };
 
-            if bloom_offset + bloom_size > footer_start {
-                return Err(Error::SstCorrupted("bloom block extends past footer".into()));
-            }
-            let bloom_slice = &data[bloom_offset..bloom_offset + bloom_size];
+            let bloom_slice = &data[bloom_range.clone()];
             if bloom_slice.is_empty() {
                 return Err(Error::SstCorrupted("v4/v5 bloom missing algo byte".into()));
             }
             let algo = HashAlgo::from_byte(bloom_slice[0]).ok_or_else(|| {
                 Error::SstCorrupted(format!("unknown bloom algo byte: {}", bloom_slice[0]))
             })?;
-            let bloom = BloomFilter::from_bytes(&data.slice(bloom_offset + 1..bloom_offset + bloom_size), algo)
+            let bloom = BloomFilter::from_bytes(&data.slice(bloom_range.start + 1..bloom_range.end), algo)
                 .map_err(|e| Error::SstCorrupted(format!("bloom: {e}")))?;
 
             (index_offset, index_count, Some(bloom), zone_map)
@@ -241,25 +234,12 @@ impl SstReader {
             if &data[footer_start + 24..] != SST_MAGIC {
                 return Err(Error::SstCorrupted("bad footer magic".into()));
             }
-            let bloom_offset = u64::from_be_bytes(
-                data[footer_start..footer_start + 8].try_into().unwrap(),
-            ) as usize;
-            let bloom_size = u32::from_be_bytes(
-                data[footer_start + 8..footer_start + 12].try_into().unwrap(),
-            ) as usize;
-            let index_offset = u64::from_be_bytes(
-                data[footer_start + 12..footer_start + 20].try_into().unwrap(),
-            ) as usize;
-            let index_count = u32::from_be_bytes(
-                data[footer_start + 20..footer_start + 24].try_into().unwrap(),
-            ) as usize;
+            let bloom_range = section(&data, footer_start, footer_start, "bloom filter")?;
+            let (index_offset, index_count) = index_location(footer_start + 12, footer_start)?;
 
             // Parse bloom filter. v2: no algo byte, assume FNV-1a. v3: read
             // the leading algo byte, then parse the bloom payload.
-            if bloom_offset + bloom_size > footer_start {
-                return Err(Error::SstCorrupted("bloom block extends past footer".into()));
-            }
-            let bloom_slice = &data[bloom_offset..bloom_offset + bloom_size];
+            let bloom_slice = &data[bloom_range.clone()];
             let bloom = if version == 3 {
                 if bloom_slice.is_empty() {
                     return Err(Error::SstCorrupted("v3 bloom missing algo byte".into()));
@@ -267,10 +247,10 @@ impl SstReader {
                 let algo = HashAlgo::from_byte(bloom_slice[0]).ok_or_else(|| {
                     Error::SstCorrupted(format!("unknown bloom algo byte: {}", bloom_slice[0]))
                 })?;
-                BloomFilter::read_from(&mut &bloom_slice[1..], algo)
+                BloomFilter::from_bytes(&data.slice(bloom_range.start + 1..bloom_range.end), algo)
                     .map_err(|e| Error::SstCorrupted(format!("bloom: {e}")))?
             } else {
-                BloomFilter::read_from(&mut &bloom_slice[..], HashAlgo::Fnv1a)
+                BloomFilter::from_bytes(&data.slice(bloom_range), HashAlgo::Fnv1a)
                     .map_err(|e| Error::SstCorrupted(format!("bloom: {e}")))?
             };
 
@@ -281,12 +261,7 @@ impl SstReader {
             if &data[footer_start + 12..] != SST_MAGIC {
                 return Err(Error::SstCorrupted("bad footer magic".into()));
             }
-            let index_offset = u64::from_be_bytes(
-                data[footer_start..footer_start + 8].try_into().unwrap(),
-            ) as usize;
-            let index_count = u32::from_be_bytes(
-                data[footer_start + 8..footer_start + 12].try_into().unwrap(),
-            ) as usize;
+            let (index_offset, index_count) = index_location(footer_start, footer_start)?;
             (index_offset, index_count, None, None)
         };
 
@@ -298,19 +273,17 @@ impl SstReader {
                 return Err(Error::SstCorrupted("v7/v8 meta pointer truncated".into()));
             }
             let ptr = footer_start - META_PTR_SIZE;
-            let meta_offset =
-                u64::from_be_bytes(data[ptr..ptr + 8].try_into().unwrap()) as usize;
-            let meta_size =
-                u32::from_be_bytes(data[ptr + 8..ptr + 12].try_into().unwrap()) as usize;
-            if meta_size < META_BLOCK_MIN_SIZE
-                || meta_offset.checked_add(meta_size).is_none_or(|end| end > ptr)
-            {
-                return Err(Error::SstCorrupted("v7/v8 meta block out of range".into()));
+            let meta = section(&data, ptr, ptr, "meta block")?;
+            if meta.len() < META_BLOCK_MIN_SIZE {
+                return Err(Error::SstCorrupted("v7/v8 meta block too short".into()));
             }
-            let m = &data[meta_offset..meta_offset + meta_size];
+            let m = &data[meta.clone()];
             // Tagged sections after the fixed fields.
             let mut pos = META_BLOCK_MIN_SIZE;
-            while pos + 5 <= m.len() {
+            while pos < m.len() {
+                if m.len() - pos < 5 {
+                    return Err(Error::SstCorrupted("meta section header truncated".into()));
+                }
                 let tag = m[pos];
                 let len = u32::from_be_bytes(m[pos + 1..pos + 5].try_into().unwrap()) as usize;
                 let start = pos + 5;
@@ -318,7 +291,7 @@ impl SstReader {
                     return Err(Error::SstCorrupted("meta section out of range".into()));
                 };
                 if tag == META_TAG_OBJECT_IDS {
-                    object_ids_range = Some(meta_offset + start..meta_offset + end);
+                    object_ids_range = Some(meta.start + start..meta.start + end);
                 }
                 pos = end;
             }
@@ -332,41 +305,14 @@ impl SstReader {
         };
 
         // Locate the index entries (validated once here; read in place later).
-        let mut positions = Vec::with_capacity(index_count);
-        let mut pos = index_offset;
-        for _ in 0..index_count {
-            if pos + 4 > data.len() {
-                return Err(Error::SstCorrupted("index truncated".into()));
-            }
-            let key_len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-            if pos + 4 + key_len + 8 > data.len() {
-                return Err(Error::SstCorrupted("index truncated".into()));
-            }
-            positions.push(pos as u64);
-            pos += 4 + key_len + 8;
-        }
-        let index = SparseIndex { data: data.clone(), pos: positions };
+        let index = SparseIndex::locate(&data, index_offset, index_count, index_end)?;
 
-        let data_end = index_offset;
-
-        // First user key: strip the 8-byte version suffix off the first
-        // sparse-index entry (which is the first entry's full internal key).
-        let first_user_key = (!index.is_empty()).then(|| index.key_bytes(0)).and_then(|k| {
-            if k.len() >= 8 {
-                Some(k.slice(..k.len() - 8))
-            } else {
-                None
-            }
-        });
-
-        // Last user key is computed after construction (it walks the final
-        // data block, which for v6 must go through `block()` to decompress).
         let mut reader = Self {
             data,
             index,
             bloom,
-            data_end,
-            first_user_key,
+            data_end: index_offset,
+            first_user_key: None,
             last_user_key: None,
             zone_map,
             version,
@@ -375,7 +321,7 @@ impl SstReader {
             object_ids_range,
             path,
         };
-        reader.last_user_key = reader.compute_last_user_key()?;
+        reader.verify()?;
         Ok(reader)
     }
 
@@ -392,7 +338,7 @@ impl SstReader {
         let mut summary = ObjectIdSummary::default();
         let mut start = prefix.to_vec();
         loop {
-            let rows = self.scan_from_max(&prefix, &start, u64::MAX, 4096);
+            let rows = self.scan_from_max(&prefix, &start, u64::MAX, 4096)?;
             let more = rows.len() == 4096;
             for (key, value) in &rows {
                 if let Some((type_id, object_id)) = object_key_ids(key) {
@@ -418,38 +364,6 @@ impl SstReader {
     /// Whether the writer recorded an object-id summary in this file.
     pub fn has_object_id_summary(&self) -> bool {
         self.object_ids_range.is_some()
-    }
-
-    /// Walk the FINAL data block (the sparse index only records each block's
-    /// first key, not its last) to find the largest user key. One-time cost at
-    /// `open()`; gives an exact upper bound for the per-batch range-pruning
-    /// check. Goes through `block()` so it decompresses for v6.
-    fn compute_last_user_key(&self) -> Result<Option<Bytes>> {
-        if self.index.is_empty() {
-            return Ok(None);
-        }
-        let blk = self.block(self.index.len() - 1)?;
-        let mut pos = 0usize;
-        let mut last_uk: Option<Bytes> = None;
-        while pos + 8 <= blk.len() {
-            let key_len = u32::from_be_bytes(blk[pos..pos + 4].try_into().unwrap()) as usize;
-            let value_len_raw = u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
-            let key_start = pos + 8;
-            let key_end = key_start + key_len;
-            if key_end > blk.len() {
-                break;
-            }
-            if key_len >= 8 {
-                last_uk = Some(blk.slice(key_start..key_end - 8));
-            }
-            let val_len = if value_len_raw == TOMBSTONE_MARKER {
-                0
-            } else {
-                value_len_raw as usize
-            };
-            pos = key_end + val_len;
-        }
-        Ok(last_uk)
     }
 
     /// Decompressed bytes for sparse-index block `block_idx`. For v1-v5 this is
@@ -479,7 +393,7 @@ impl SstReader {
     /// `self.data[start..end]`. Fully bounds-checked: corruption returns
     /// `SstCorrupted` rather than panicking or allocating unboundedly.
     fn decompress_frame(&self, start: usize, end: usize) -> Result<Bytes> {
-        if start + BLOCK_FRAME_HEADER > end {
+        if end - start < BLOCK_FRAME_HEADER {
             return Err(Error::SstCorrupted("v6 block frame header truncated".into()));
         }
         let flag = self.data[start];
@@ -488,8 +402,8 @@ impl SstReader {
         let payload_len =
             u32::from_be_bytes(self.data[start + 5..start + 9].try_into().unwrap()) as usize;
         let payload_start = start + BLOCK_FRAME_HEADER;
-        if payload_start + payload_len > end {
-            return Err(Error::SstCorrupted("v6 block payload past frame end".into()));
+        if payload_len != end - payload_start {
+            return Err(Error::SstCorrupted("v6 block payload does not fill its frame".into()));
         }
         if uncomp_len > MAX_BLOCK_UNCOMP_LEN {
             return Err(Error::SstCorrupted(format!(
@@ -519,27 +433,8 @@ impl SstReader {
         }
     }
 
-    /// Block index containing `offset`. Linear in the worst case but cheap —
-    /// only called when seeding a filtered scan (typically once per call).
-    fn block_idx_for_offset(&self, offset: usize) -> usize {
-        // First block starting after `offset`, minus one (offsets ascend).
-        let (mut lo, mut hi) = (0, self.index.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.index.offset(mid) as usize > offset {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        if lo == self.index.len() {
-            return self.index.len().saturating_sub(1);
-        }
-        lo.saturating_sub(1)
-    }
-
     /// First-byte offset of the block AFTER `block_idx` (or `data_end` if
-    /// `block_idx` is the last block). Used to jump past zone-excluded blocks.
+    /// `block_idx` is the last block).
     fn block_end_offset(&self, block_idx: usize) -> usize {
         if block_idx + 1 < self.index.len() {
             self.index.offset(block_idx + 1) as usize

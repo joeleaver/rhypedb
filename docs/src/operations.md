@@ -345,6 +345,14 @@ curl -s -X POST http://127.0.0.1:4200/admin/compact \
 { "flush_ok": true, "flush_ms": 50, "compact_ok": true, "compact_ms": 200 }
 ```
 
+**A damaged data file.** A read that meets a damaged block of an SST returns an error naming the file in `sst/` and the block (`SST corrupted: 00000042.sst, block 3: …`; the path is left out because clients can see the error), never a result with rows missing. Compaction reads all of its input files, so it stops at a damaged one, keeps every input, and fails the same way on every retry. The server logs the failure once (`rhypedb: a compaction in … failed`), and `POST /admin/compact` answers `"compact_ok": false` with the error in `compact_error`. Because nothing is merged while that file is an input, the number of files in `sst/` keeps growing with each flush, and reads slow down as it does. To recover:
+
+1. Read the file's name from the error.
+2. Stop the server, and restore the data directory from a backup taken before the damage (see [Backup & Recovery](backup-recovery.md)). Checksums for SST files are planned (#135), so today the damage is found when a read meets it, not when the file is written or opened.
+3. If there is no backup, keep a copy of the whole data directory before you change anything, and don't delete the damaged file: it holds rows that no other file has. Report the error to the maintainers.
+
+A damage found when the file is opened (its footer, index, filter, zone map, or last block) stops the server from starting, with the same kind of error.
+
 **Opening a large database.** Each data file records which object ids it holds, so startup rebuilds its set of live objects from those small records without reading object data. Files written by versions before 2026-11 lack the record. For those files, startup walks their object keys instead, which pages in roughly half of their object bytes on every open. A compaction rewrites them in the current format, after which opens stay fast; one `POST /admin/compact` (or `compact()` when embedding) converts an older data directory in one go.
 
 ## Upgrading relation copies
@@ -367,7 +375,7 @@ The pass runs in small batches alongside normal traffic and is safe to interrupt
 ## Monitoring
 
 - **`GET /health`** — liveness. Returns `200 OK` with a short status string.
-- **`GET /status`** — operational snapshot: active subscriptions, pending embeddings, per-index vector counts, the embedding model's load state (`model_loaded`, `model_error`) and the [cross-encoder](vectors.md#cross-encoder-reranking)'s own load state (`reranker_loaded`, `reranker_error` — always present; both stay `false`/`null` while the cross-encoder is off) — see [Embedding pipeline settings](vectors.md#embedding-pipeline-settings) — and — when the schema has `@fulltext` fields — a `fulltext` block: `building` (fields whose index is still being backfilled), `failed` (background index tasks that hit an error — the next restart retries them), and per-field `indexes` entries with `state` (`building` / `built`, or `dropping` for a field whose directive was removed and whose rows are still being swept), `generation`, `documents` (indexed documents), and backfill progress `indexed` / `total`.
+- **`GET /status`** — operational snapshot: active subscriptions, pending embeddings, per-index vector counts, the embedding model's load state (`model_loaded`, `model_error`) and the [cross-encoder](vectors.md#cross-encoder-reranking)'s own load state (`reranker_loaded`, `reranker_error` — always present; both stay `false`/`null` while the cross-encoder is off) — see [Embedding pipeline settings](vectors.md#embedding-pipeline-settings) — and — when the schema has `@fulltext` fields — a `fulltext` block: `building` (fields whose index is still being backfilled), `failed` (background index tasks that hit an error — the next restart retries them), and per-field `indexes` entries with `state` (`building` / `built`, or `dropping` for a field whose directive was removed and whose rows are still being swept), `generation`, `documents` (indexed documents), and backfill progress `indexed` / `total`. If the storage could not be read (a damaged data file, for example), `storage_error` says why, and the numbers that needed it are `null`: alert on it.
 - **`GET /schema`** — live schema introspection (JSON + canonical SDL) for tooling and typed-client codegen. See the [API reference](api-reference.md#get-schema).
 
 ```bash
