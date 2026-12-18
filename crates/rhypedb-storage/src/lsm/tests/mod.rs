@@ -10,6 +10,7 @@ mod failed_flush;
 mod filtered_scan;
 mod keys_and_snapshots;
 mod manifest;
+mod prefix_ff;
 mod read_holds;
 mod recovery;
 mod rollback;

@@ -207,7 +207,8 @@ impl SstReader {
         }
 
         let mut i = 0usize;
-        let mut last_user_key: Option<Bytes> = None;
+        // The keys taken for the active prefix (see `TakenKeys`).
+        let mut taken = crate::key::TakenKeys::default();
         // Whether the walk has come to the active prefix's rows.
         let mut in_range = false;
         // Start at the first prefix's block.
@@ -235,17 +236,17 @@ impl SstReader {
                 // Done with this prefix. The same entry is looked at again for
                 // the next one.
                 i += 1;
-                last_user_key = None;
+                taken = crate::key::TakenKeys::default();
                 continue;
             }
             // In range: match per scan_prefix's rules.
+            // A key's versions can have its extensions between them, so a
+            // key is taken once by `TakenKeys`, not by comparing with the last.
             if in_range
                 && block.version(entry) <= version
-                && last_user_key.as_deref() != Some(user_key)
+                && !taken.is_taken(&out[i], block.key(entry))
             {
-                let user_key = block.user_key_bytes(entry);
-                last_user_key = Some(user_key.clone());
-                out[i].push((user_key, block.value(entry)));
+                out[i].push((block.user_key_bytes(entry), block.value(entry)));
             }
             current = block.next()?;
         }
