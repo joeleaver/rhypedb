@@ -343,26 +343,17 @@ fn compacting_one_file_drops_the_rows_its_own_tombstone_hides() {
     assert_eq!((sst_entries(&tree), sst_tombstones(&tree)), (0, 0));
 }
 
-/// A merge with range deletes meets a damaged key too short to hold a version.
+/// A merge drops what range tombstones hide by the version in each key, so
+/// it relies on every key read having one: a file with a key too short for
+/// it is refused before any merge can read it.
 #[test]
-fn a_merge_does_not_panic_on_a_key_too_short_for_a_version() {
-    let tree = LsmTree::open_in_memory(manual_config(Path::new(""))).unwrap();
-    put_kv(&tree, b"a", b"1");
-    del_range(&tree, b"k", b"l");
-    tree.flush().unwrap();
+fn a_key_too_short_for_a_version_is_refused_before_a_merge_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("damaged.sst");
     let mut writer = SstWriter::new(&path).unwrap();
     writer.add(b"k", &Some(Bytes::from("v"))).unwrap();
     writer.finish().unwrap();
-    let damaged = Arc::new(SstReader::open(&path).unwrap());
-    tree.publish_levels(|levels| levels.with_sst(Arc::clone(&damaged)));
-
-    match tree.compact() {
-        Ok(_) | Err(Error::SstCorrupted(_)) => {}
-        Err(e) => panic!("{e}"),
-    }
-    assert_eq!(rows(&tree, b"a"), pairs(&[("a", "1")]));
+    assert!(matches!(SstReader::open(&path), Err(Error::SstCorrupted(_))));
 }
 
 #[test]

@@ -121,18 +121,23 @@ fn a_range_delete_in_the_wal_survives_the_copy_at_open_and_its_failure() {
             del_range(&tree, b"kb", b"kc");
         }
         let want = pairs(&[("ka", "1"), ("kc", "1")]);
-        let reached = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&reached);
+        let (reached, replaced) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (counted, fresh) = (Arc::clone(&reached), Arc::clone(&replaced));
         let faults = inject(&dir.path().join("wal.log"), move |step| {
+            // `SettleWrite` comes once a buffer: this WAL fits in one.
             STEPS.contains(&step).then(|| counted.fetch_add(1, Ordering::SeqCst));
+            (step == Step::FreshWrite).then(|| fresh.fetch_add(1, Ordering::SeqCst));
             (Some(step) == failing).then_some(full_after(20)?)
         });
         let tree = LsmTree::open(manual_config(dir.path())).unwrap();
-        drop(faults);
         let upto = failing.map_or(STEPS.len(), |f| STEPS.iter().position(|s| *s == f).unwrap() + 1);
         assert_eq!(reached.load(Ordering::SeqCst), upto, "{failing:?}");
         assert_eq!(rows(&tree, b"k"), want, "{failing:?}");
         put_kv(&tree, b"kd", b"1");
+        // A failed copy leaves the WAL to be replaced, by the first write.
+        let replacements = usize::from(failing.is_some());
+        assert_eq!(replaced.load(Ordering::SeqCst), replacements, "{failing:?}");
+        drop(faults);
         drop(tree);
         let want = pairs(&[("ka", "1"), ("kc", "1"), ("kd", "1")]);
         assert_eq!(reopened(dir.path()), want, "{failing:?}");

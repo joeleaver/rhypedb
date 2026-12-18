@@ -33,7 +33,8 @@ impl SstReader {
         cover: Option<&ReadCover>,
     ) -> Result<ObjectIdSummary> {
         // No last key: the file has no entries, and nothing to walk. No first
-        // key: its first block is damaged, which the walk reports.
+        // key: its first block is damaged. The walk then reports it if the
+        // object keys start there, and is right without it if they don't.
         if let (Some(cover), Some(last)) = (cover, &self.last_user_key) {
             let end = prefix_end(&OBJECTS).expect("not all FF");
             // In raw order a key can follow its own extensions, or precede them

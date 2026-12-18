@@ -149,10 +149,9 @@ impl MergeJob {
         let mut gc = VersionGc::new(self.horizon, self.bottommost);
         let mut dropped = self.ranges.as_ref().and_then(|r| r.merged.dropped());
         while let Some((key, value)) = merge.next_entry()? {
-            // (A damaged key too short to have a version is dropped below.)
-            if let Some(dropped) = &mut dropped
-                && key.len() >= 8
-            {
+            // Every key read has a version: a block holding one too short for
+            // it is refused (see `crate::sst::reader::block`).
+            if let Some(dropped) = &mut dropped {
                 let (user_key, version) = crate::key::split_internal_key(&key);
                 // Older versions of the key are below this one, so the same
                 // tombstone drops them too: the version GC need not know.
