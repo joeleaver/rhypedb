@@ -89,11 +89,14 @@ fn recovery_keeps_states_whose_object_it_cannot_read() {
 fn a_damaged_queue_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     closed_store(dir.path(), false);
-    let queued = {
+    // A scanned key points into the file's mapping, which Windows won't let
+    // `damage_row` overwrite: copy it out before closing.
+    let job = {
         let (storage, ..) = vectorize_setup(dir.path());
-        storage.scan_prefix_at(&storage.read_snapshot(), &KeyBuilder::queue_prefix()).unwrap()
+        let queued = storage.scan_prefix_at(&storage.read_snapshot(), &KeyBuilder::queue_prefix()).unwrap();
+        queued[20].0.to_vec()
     };
-    damage_row(dir.path(), &queued[20].0);
+    damage_row(dir.path(), &job);
     assert!(is_damage(open(dir.path())));
 }
 
