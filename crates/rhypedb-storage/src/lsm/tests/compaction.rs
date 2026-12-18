@@ -5,7 +5,7 @@ use crate::lsm::compaction::pick_run;
 
 /// Run selection where no merge frees anything: by size alone.
 fn pick_tiered_run(sizes: &[u64], min_merge: usize) -> Option<std::ops::Range<usize>> {
-    pick_run(sizes, min_merge, |_, _| false)
+    pick_run(sizes, min_merge, |_| None)
 }
 
 #[test]
@@ -387,28 +387,28 @@ fn pick_tiered_run_merges_similar_sizes_from_the_newest_end() {
     assert_eq!(pick_tiered_run(&growing, 4), Some(28..32));
 }
 
-/// GH #146: a file too big to join by size joins a run that frees half of it,
-/// and two files are then enough.
+/// GH #146: files too big to join by size join a run whose tombstones hide at
+/// least half of them, and two files are then enough.
 #[test]
-fn pick_run_reaches_a_big_file_only_when_the_merge_frees_it() {
+fn pick_run_reaches_big_files_only_when_the_merge_frees_them() {
     // A big file, and a small one whose tombstones hide most of it.
     let sizes = [1000, 10];
-    assert_eq!(pick_run(&sizes, 4, |_, _| false), None, "nothing to free: too few files");
-    assert_eq!(pick_run(&sizes, 4, |run, older| run == (1..2) && older == 0), Some(0..2));
-    // A run that reaches it by size alone still needs `min_merge` files.
-    assert_eq!(pick_run(&[10, 10], 4, |_, _| true), None);
-    // The run grows past the freed file by size as usual, and `frees` is asked
-    // only where size did not decide.
+    assert_eq!(pick_run(&sizes, 4, |_| None), None, "nothing to free: too few files");
+    assert_eq!(pick_run(&sizes, 4, |run| (run == (1..2)).then_some(0)), Some(0..2));
+    // A run that grows by size alone still needs `min_merge` files.
+    assert_eq!(pick_run(&[10, 10], 4, |_| Some(0)), None);
+    // The rows may be further back than the next file: the run jumps there, and
+    // `reaches` is asked only where size did not decide.
     let asked = std::cell::RefCell::new(Vec::new());
-    let frees = |run: std::ops::Range<usize>, older| {
-        asked.borrow_mut().push((run.clone(), older));
-        older == 1
+    let reaches = |run: std::ops::Range<usize>| {
+        asked.borrow_mut().push((run.start, run.end));
+        (run.start == 3).then_some(1)
     };
-    assert_eq!(pick_run(&[500, 1000, 10, 400], 4, frees), Some(0..4));
-    assert_eq!(asked.borrow().as_slice(), [(2..4, 1)], "asked only where size did not decide");
+    assert_eq!(pick_run(&[500, 1000, 200, 10, 10], 4, reaches), Some(0..5));
+    assert_eq!(*asked.borrow(), vec![(3, 5)], "size took in the oldest file");
     // A plain run of the newest files takes in an older file it frees.
-    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |_, _| false), Some(1..5));
-    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |_, older| older == 0), Some(0..5));
+    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |_| None), Some(1..5));
+    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |run| (run.start == 1).then_some(0)), Some(0..5));
 }
 
 fn sst_names(tree: &LsmTree) -> Vec<PathBuf> {

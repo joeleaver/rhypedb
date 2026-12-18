@@ -115,15 +115,7 @@ impl LsmCore {
             return;
         }
         if self.compaction_due() {
-            if self.config.background_compaction {
-                self.signal_compaction();
-            } else if let Err(e) = self.compact_tiered() {
-                eprintln!(
-                    "rhypedb: a compaction in {} failed ({e}); it is retried after \
-                     the next flush",
-                    self.config.data_dir.display()
-                );
-            }
+            self.start_compaction();
         }
     }
 
@@ -132,9 +124,9 @@ impl LsmCore {
     /// older files from every reader. The cost is per-flush (rare), but it
     /// pays back on every read path that probes blooms and merges across
     /// layers, and keeps the read amplification flat. Whether anything
-    /// merges is [`pick_weighted_run`](super::compaction::pick_weighted_run)'s
-    /// call: under a snapshot older than the tombstones nothing does, and the
-    /// next flush after its release asks again (GH #146).
+    /// merges is [`pick_run`](super::compaction::pick_run)'s call: under a
+    /// snapshot older than the tombstones nothing does, and its release starts
+    /// another (see [`reclaim`](super::reclaim)).
     pub(super) fn compaction_due(&self) -> bool {
         let trigger = self.config.compact_trigger_ssts;
         if trigger == usize::MAX {

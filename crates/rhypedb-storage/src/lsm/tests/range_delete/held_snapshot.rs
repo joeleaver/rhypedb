@@ -180,3 +180,104 @@ fn ordinary_compaction_runs_while_the_snapshot_is_held() {
     want.sort();
     assert_eq!(scanned(&tree, &tree.begin_txn()), want);
 }
+
+/// Under time-ordered keys a purge hides rows of the oldest file only, with
+/// newer files of newer keys between it and the tombstone. The run must reach
+/// past them.
+#[test]
+fn a_purge_reaches_rows_behind_newer_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = tree_with_big_file(dir.path());
+    for (prefix, rows) in [("n", 600), ("o", 20)] {
+        let mut txn = tree.begin_txn();
+        for id in 0..rows {
+            put(&tree, &mut txn, format!("{prefix}:{id:05}").as_bytes(), &[1; 100]);
+        }
+        tree.commit(&mut txn).unwrap();
+        tree.flush().unwrap();
+    }
+    let last = *CUTOFFS.last().unwrap();
+    purge(&tree, last);
+    flush_and_compact(&tree, u64::MAX, &mut Written::default());
+    assert_eq!(sst_entries(&tree), ROWS - last + 620, "the purged rows were dropped");
+    let mut txn = tree.begin_txn();
+    assert_eq!(tree.scan_prefix(&txn, b"m:").unwrap(), rows_from(last));
+    tree.abort(&mut txn);
+}
+
+/// Hold a snapshot over the purges, compacting as flushes do; it is then
+/// released by the caller, with nothing written after.
+fn purge_under(tree: &LsmTree, held: ReadSnapshot) {
+    for cutoff in CUTOFFS {
+        purge(tree, cutoff);
+        flush_and_compact(tree, u64::MAX, &mut Written::default());
+    }
+    assert_eq!(sst_entries(tree), ROWS, "the held snapshot keeps every row");
+    drop(held);
+}
+
+/// Waits for the background worker to give the purged rows back.
+fn reclaimed_in_background(tree: &LsmTree) -> bool {
+    let rows = ROWS - CUTOFFS.last().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        tree.wait_for_compaction();
+        if sst_entries(tree) == rows {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// Releasing a read snapshot has no hook: the background worker notices.
+#[test]
+fn releasing_a_read_snapshot_reclaims_with_nothing_written_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = tree_with_big_file(dir.path());
+    drop(tree);
+    let tree = LsmTree::open(LsmConfig {
+        compact_trigger_ssts: TRIGGER,
+        block_compression: SstCompression::None,
+        background_compaction: true,
+        ..manual_config(dir.path())
+    })
+    .unwrap();
+    purge_under(&tree, tree.read_snapshot());
+    assert!(reclaimed_in_background(&tree), "{} entries left", sst_entries(&tree));
+}
+
+/// The end of a transaction that held the horizon back starts the compaction.
+#[test]
+fn ending_the_holding_transaction_reclaims_with_nothing_written_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = tree_with_big_file(dir.path());
+    let mut held = tree.begin_txn();
+    let snapshot_of_another_read = tree.read_snapshot();
+    purge_under(&tree, snapshot_of_another_read);
+    assert_eq!(sst_entries(&tree), ROWS, "the transaction still holds them");
+    tree.abort(&mut held);
+    assert_eq!(sst_entries(&tree), ROWS - CUTOFFS.last().unwrap());
+}
+
+/// A store closed while a snapshot pinned its tombstones reclaims after a
+/// reopen, with nothing written.
+#[test]
+fn a_reopen_reclaims_what_a_snapshot_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = tree_with_big_file(dir.path());
+    let held = tree.read_snapshot();
+    for cutoff in CUTOFFS {
+        purge(&tree, cutoff);
+        flush_and_compact(&tree, u64::MAX, &mut Written::default());
+    }
+    drop(held);
+    drop(tree);
+    let tree = LsmTree::open(LsmConfig {
+        compact_trigger_ssts: TRIGGER,
+        background_compaction: true,
+        ..manual_config(dir.path())
+    })
+    .unwrap();
+    assert!(reclaimed_in_background(&tree), "{} entries left", sst_entries(&tree));
+}

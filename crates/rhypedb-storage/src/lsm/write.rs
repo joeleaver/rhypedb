@@ -187,6 +187,7 @@ impl LsmCore {
         };
         // Applied and published: the commit stands whatever the flush does.
         self.maybe_flush();
+        self.reclaim_if_due();
         Ok(version)
     }
 
@@ -235,6 +236,7 @@ impl LsmCore {
     /// Abort a transaction.
     pub fn abort(&self, txn: &mut Transaction) {
         self.txn_manager.abort(txn);
+        self.reclaim_if_due();
     }
 
     /// Mark a compaction as pending and wake the worker. Cheap: a mutex

@@ -19,6 +19,7 @@ mod merge;
 mod pause;
 mod range_scan;
 mod read;
+mod reclaim;
 mod write;
 
 use compaction::compaction_worker;
@@ -215,6 +216,9 @@ pub struct LsmCore {
     /// at most one merge is reading SSTs / writing the temp SST / racing
     /// for the final swap of the SST list.
     compaction_mutex: parking_lot::Mutex<()>,
+    /// The oldest range tombstone in an SST that a reader may still be too old
+    /// for, as of the last compaction plan, or `reclaim::NONE` (see [`reclaim`]).
+    pinned_tombstones: std::sync::atomic::AtomicU64,
     /// Worker coordination. Wrapped in `Arc` so the worker thread holds a
     /// clone independent of LsmTree's lifetime (it's the channel through
     /// which `Drop` signals shutdown).
@@ -364,6 +368,7 @@ impl LsmTree {
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
             manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
             compaction_mutex: parking_lot::Mutex::new(()),
+            pinned_tombstones: std::sync::atomic::AtomicU64::new(reclaim::NONE),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
                 parking_lot::Condvar::new(),
@@ -385,6 +390,7 @@ impl LsmTree {
             core.flush()?;
         }
 
+        core.note_tombstones_at_open();
         let mut compaction_handle = None;
         if background_compaction {
             let weak = Arc::downgrade(&core);
@@ -431,6 +437,7 @@ impl LsmTree {
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             manifest: parking_lot::Mutex::new(ManifestState::new(Vec::new(), 0)),
             compaction_mutex: parking_lot::Mutex::new(()),
+            pinned_tombstones: std::sync::atomic::AtomicU64::new(reclaim::NONE),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
                 parking_lot::Condvar::new(),

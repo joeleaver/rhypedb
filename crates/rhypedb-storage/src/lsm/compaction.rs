@@ -188,7 +188,16 @@ pub(super) fn compaction_worker(
         // collapse to one `pending = true`.
         let mut guard = state.0.lock();
         while !guard.pending && !guard.shutdown {
-            state.1.wait(&mut guard);
+            // While a range tombstone is pinned by a snapshot, check now and
+            // then whether a release has freed it (see `super::reclaim`).
+            let pinned = weak.upgrade().is_some_and(|lsm| lsm.tombstones_pinned());
+            if !pinned {
+                state.1.wait(&mut guard);
+            } else if state.1.wait_for(&mut guard, super::reclaim::RECHECK).timed_out()
+                && weak.upgrade().is_some_and(|lsm| lsm.take_due_reclaim())
+            {
+                guard.pending = true;
+            }
         }
         if guard.shutdown {
             break;
@@ -291,20 +300,22 @@ const MAX_SSTS_FACTOR: usize = 8;
 /// a compaction proportional to the data being merged, not to the database
 /// (GH #28: merging everything rewrote a 275 MB file every 16 MB of writes).
 ///
-/// A bigger older file joins as well when `frees(run, older)`: when merging it
-/// with the run frees at least half of it, which the run's range tombstones
-/// hide. A tombstone is tiny beside the rows it hides; by size alone it would
-/// reach them only once as much new data had been written as it deleted. Such
-/// a run needs no `min_merge` files: two will do, as that merge is how the
-/// deleted rows go. (After a long-held snapshot is released, the tombstones
-/// written meanwhile may all be in one small file, merged by ordinary tiering,
-/// beside the one file holding their rows.) `frees` is asked about a growing
-/// run, for each `end` from the newest down, with `run.start` falling by one
-/// each time.
+/// Where the next older file is too big, `reaches(run)` may still take the run
+/// further back: to the start of the nearest older files that the run's range
+/// tombstones hide at least half of, so that the merge frees at least half of
+/// what it adds. A tombstone is tiny beside the rows it hides; by size alone
+/// it would reach them only once as much new data had been written as it
+/// deleted. The hidden rows need not be next to the tombstones: under time-
+/// ordered keys, a purge of the oldest keys hides rows of the oldest file only.
+/// Such a run needs no `min_merge` files: two will do, as that merge is how
+/// the deleted rows go. (After a long-held snapshot is released, the
+/// tombstones written meanwhile may all be in one small file, merged by
+/// ordinary tiering, beside the one file holding their rows.) `reaches` is
+/// asked about a growing run, for each `end` from the newest down.
 pub(super) fn pick_run(
     sizes: &[u64],
     min_merge: usize,
-    mut frees: impl FnMut(std::ops::Range<usize>, usize) -> bool,
+    mut reaches: impl FnMut(std::ops::Range<usize>) -> Option<usize>,
 ) -> Option<std::ops::Range<usize>> {
     let min_merge = min_merge.max(2);
     let n = sizes.len();
@@ -314,14 +325,17 @@ pub(super) fn pick_run(
         let mut reclaims = false;
         while start > 0 {
             let older = start - 1;
-            if sizes[older] > sum.saturating_mul(TIER_SIZE_RATIO) {
-                if !frees(start..end + 1, older) {
-                    break;
-                }
+            let next = if sizes[older] <= sum.saturating_mul(TIER_SIZE_RATIO) {
+                older
+            } else if let Some(to) = reaches(start..end + 1) {
+                debug_assert!(to < start);
                 reclaims = true;
-            }
-            start = older;
-            sum = sum.saturating_add(sizes[start]);
+                to
+            } else {
+                break;
+            };
+            sum = sizes[next..start].iter().fold(sum, |sum, &s| sum.saturating_add(s));
+            start = next;
         }
         let len = end + 1 - start;
         if len >= min_merge || (reclaims && len >= 2) {

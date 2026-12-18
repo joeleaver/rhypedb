@@ -51,6 +51,7 @@ impl LsmCore {
         // whatever snapshot is taken from here on is at least the horizon: no
         // read, in progress or to come, needs what this merge drops.
         let horizon = self.txn_manager.gc_horizon();
+        self.note_pinned_tombstones(ssts, horizon);
         let run = match scope {
             CompactionScope::All if ssts.len() >= 2 => 0..ssts.len(),
             // Alone, a file can still hold rows its own tombstones hide.
@@ -59,8 +60,8 @@ impl LsmCore {
             CompactionScope::Tiered => {
                 let sizes: Vec<u64> = ssts.iter().map(|s| s.file_size()).collect();
                 let mut hidden = Hidden::new(ssts, horizon);
-                let frees = |run, older| hidden.frees(run, older);
-                match pick_run(&sizes, self.config.compact_trigger_ssts, frees) {
+                let reaches = |run| hidden.reaches(run);
+                match pick_run(&sizes, self.config.compact_trigger_ssts, reaches) {
                     Some(run) => run,
                     None => return Ok(None),
                 }
@@ -104,15 +105,15 @@ fn lowest_version_outside(levels: &Levels, newer: usize) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// What merging an older SST with a run of newer ones would free: the rows of
-/// it that the run's range tombstones hide from every reader.
+/// What merging older SSTs with a run of newer ones would free: their rows
+/// that the run's range tombstones hide from every reader.
 ///
 /// Only tombstones at or below the GC horizon count. A reader may still be too
 /// old for a newer one, so a merge must keep every row under it: counting it
 /// would merge the same files again after every such delete, each time
 /// rewriting the covered data whole and freeing nothing, for as long as the
 /// snapshot is held (GH #146). Once the horizon passes it, it counts at the next
-/// compaction (a flush asks for one while any SST has range tombstones).
+/// compaction, which the horizon's move starts (see `lsm::reclaim`).
 ///
 /// What a counted tombstone covers in an older SST is hidden from every
 /// reader: that SST was flushed before the tombstone's commit, so its entries
@@ -145,10 +146,12 @@ impl<'a> Hidden<'a> {
         Self { ssts, settled, run: 0..0, run_ranges: RangeUnion::default() }
     }
 
-    /// Whether merging `ssts[older]` with `ssts[run]` frees at least half of it.
-    fn frees(&mut self, run: std::ops::Range<usize>, older: usize) -> bool {
-        // The picker grows a run one file at a time toward older ones: add the
-        // new files' ranges to those of the run so far.
+    /// The start of the nearest older files, `ssts[start..run.start]`, that
+    /// the tombstones of `ssts[run]` hide at least half of; `None` if there are
+    /// none.
+    fn reaches(&mut self, run: std::ops::Range<usize>) -> Option<usize> {
+        // The picker grows a run toward older files: add the new files' ranges
+        // to those of the run so far.
         if self.run.end != run.end || self.run.start < run.start {
             self.run = run.end..run.end;
             self.run_ranges = RangeUnion::default();
@@ -160,14 +163,20 @@ impl<'a> Hidden<'a> {
             }
         }
         if self.run_ranges.is_empty() {
-            return false;
+            return None;
         }
-        let sst = &self.ssts[older];
-        let mut hidden = 0u64;
-        for (from, to) in self.run_ranges.iter() {
-            hidden = hidden.saturating_add(sst.size_between(from, to));
+        let (mut hidden, mut size) = (0u64, 0u64);
+        for start in (0..run.start).rev() {
+            let sst = &self.ssts[start];
+            for (from, to) in self.run_ranges.iter() {
+                hidden = hidden.saturating_add(sst.size_between(from, to));
+            }
+            size = size.saturating_add(sst.file_size());
+            if hidden.saturating_mul(2) >= size {
+                return Some(start);
+            }
         }
-        hidden.saturating_mul(2) >= sst.file_size()
+        None
     }
 }
 
