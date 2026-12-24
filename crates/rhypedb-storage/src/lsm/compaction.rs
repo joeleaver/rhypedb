@@ -14,6 +14,7 @@ use crate::{Error, Result};
 
 use super::{CompactionState, LsmCore, discard_sst_tmp};
 
+mod high_water;
 mod merge_job;
 
 use merge_job::MergeJob;
@@ -354,7 +355,8 @@ pub(super) fn pick_run(
 /// Streaming k-way merge of SSTs' entries in internal-key order, holding one
 /// block per input. An internal key present in more than one input (left by a
 /// compaction that crashed before unlinking its inputs) is yielded once — its
-/// copies are identical. (Visible to `lsm::tests`, whose model of a release
+/// copies are identical, or a range tombstone hides them all and the older one
+/// is what a merge kept to record the key's id (see [`high_water`]). (Visible to `lsm::tests`, whose model of a release
 /// before the SST manifest compacts with it.)
 pub(super) struct KWayMerge<'a> {
     cursors: Vec<crate::sst::SstEntryCursor<'a>>,
@@ -415,7 +417,10 @@ impl<'a> KWayMerge<'a> {
 /// version and this collapses to "keep only the latest".
 ///
 /// When the merge is bottommost (no older SST outside it), a floor that is a
-/// TOMBSTONE shadows nothing any reader can see, so it is dropped too.
+/// TOMBSTONE shadows nothing any reader can see, so it is dropped too
+/// ([`Verdict::DropErased`]). The merge still keeps one such tombstone per
+/// object type, the highest id's, so the store never forgets an object id it
+/// handed out (see [`high_water`]).
 ///
 /// A key's entries are NOT always adjacent: internal keys are compared as raw
 /// bytes, so a key extending `K` with 0xFF bytes can sort between two of K's
@@ -434,6 +439,22 @@ pub(super) struct VersionGc {
 struct OpenKey {
     user_key: Vec<u8>,
     floor_kept: bool,
+    /// Some entry of this key was kept (written to the output).
+    kept_any: bool,
+}
+
+/// What [`VersionGc::verdict`] decides for one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Write the entry.
+    Keep,
+    /// Drop it: a version no reader can see, below a kept one or below the
+    /// floor.
+    Drop,
+    /// Drop it: the floor of a bottommost merge is a tombstone, and no newer
+    /// version of its key was kept, so the key leaves the output entirely.
+    /// The merge gives the same verdict for an entry a range tombstone hides.
+    DropErased,
 }
 
 impl VersionGc {
@@ -447,9 +468,19 @@ impl VersionGc {
     }
 
     /// Whether to write `internal_key` (`is_tombstone`: its value is a delete).
+    /// The merge itself goes through [`verdict`](Self::verdict); this is the
+    /// plain GC an older release's compaction applies, for the tests that
+    /// replay one.
+    #[cfg(test)]
     pub(super) fn keep(&mut self, internal_key: &[u8], is_tombstone: bool) -> bool {
+        self.verdict(internal_key, is_tombstone) == Verdict::Keep
+    }
+
+    /// [`keep`](Self::keep), telling apart the drop that erases a key (see
+    /// [`Verdict::DropErased`]).
+    pub(super) fn verdict(&mut self, internal_key: &[u8], is_tombstone: bool) -> Verdict {
         if internal_key.len() < 8 {
-            return false;
+            return Verdict::Drop;
         }
         let user_key = &internal_key[..internal_key.len() - 8];
         let version =
@@ -478,20 +509,26 @@ impl VersionGc {
                 self.open.push(OpenKey {
                     user_key: buf,
                     floor_kept: false,
+                    kept_any: false,
                 });
                 self.open.len() - 1
             }
         };
         let key = &mut self.open[idx];
         if key.floor_kept {
-            return false;
+            return Verdict::Drop;
         }
         if version <= self.gc_horizon {
             key.floor_kept = true;
             if is_tombstone && self.bottommost {
-                return false;
+                return if key.kept_any {
+                    Verdict::Drop
+                } else {
+                    Verdict::DropErased
+                };
             }
         }
-        true
+        key.kept_any = true;
+        Verdict::Keep
     }
 }

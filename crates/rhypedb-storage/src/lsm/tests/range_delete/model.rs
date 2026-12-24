@@ -167,6 +167,9 @@ pub(in crate::lsm::tests) struct Model {
     /// key it found.
     history: BTreeMap<Key, Vec<(u64, Option<Bytes>)>>,
     pub(in crate::lsm::tests) commits: Vec<Commit>,
+    /// The highest object id any committed transaction wrote, put or delete,
+    /// even if it range-deleted the object itself afterwards.
+    highest_object: Option<u64>,
 }
 
 impl Model {
@@ -183,6 +186,12 @@ impl Model {
 
     pub(in crate::lsm::tests) fn commit(&mut self, version: u64, txn: &OpenTxn) {
         let (writes, ranges) = (txn.final_writes(), txn.ranges());
+        for op in &txn.ops {
+            if let Op::Write { key, .. } = op {
+                let id = crate::idsum::object_key_ids(key).map(|(_, id)| id);
+                self.highest_object = self.highest_object.max(id);
+            }
+        }
         for (key, versions) in &mut self.history {
             if !writes.contains_key(key) && ranges.iter().any(|r| holds(r, key)) {
                 versions.push((version, None));
@@ -333,7 +342,10 @@ fn check_object_ids(tree: &LsmTree, model: &Model, ctx: &str) {
             want.entry(ty).or_default().push(id);
         }
     }
-    let got = tree.live_object_ids().unwrap();
+    let census = tree.object_id_census().unwrap();
+    assert_eq!(census.high_water, model.highest_object, "the highest object id {ctx}");
+    let got = census.live;
+    assert_eq!(got, tree.live_object_ids().unwrap(), "{ctx}");
     let got: BTreeMap<u64, Vec<u64>> = got
         .into_iter()
         .map(|(ty, ids)| (ty, ids.iter().collect::<Vec<_>>()))
@@ -483,6 +495,8 @@ fn run(seed: u64, dir: Option<&Path>) -> Outcomes {
                     tree.snapshot_to(&copy).unwrap();
                     let copied = LsmTree::open(config(&copy)).unwrap();
                     check_reads(&copied, &model, &copied.read_snapshot(), &mut rng, &ctx);
+                    check_object_ids(&tree, &model, &ctx);
+                    check_object_ids(&copied, &model, &ctx);
                 }
             }
             _ => {

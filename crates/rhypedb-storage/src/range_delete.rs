@@ -36,7 +36,8 @@
 //! 3. after `end_statement`, its own reads see the range as missing, and a later
 //!    write in the range shows after the next `end_statement`.
 //!
-//! `record_delete_range` removes the buffered writes the range holds and adds
+//! `record_delete_range` removes the buffered writes the range holds (all but
+//! the highest object id's, which becomes a deletion: see "Object ids") and adds
 //! the range to the transaction's set of ranges. All its ranges commit at one
 //! version, so the set is kept as a union of disjoint ranges ([`RangeUnion`]).
 //! Removing needs the buffered keys in order: an ordered set of them is built
@@ -114,7 +115,8 @@
 //!   versions. A source that some range tombstone in the view could affect (it
 //!   reaches both the object keyspace and the source's own keys) is summarised
 //!   by walking its object keys with the cover instead. Other sources use their
-//!   summary.
+//!   summary. The highest id (`object_id_census`) is taken from the summary in
+//!   either case, because the walk seeks past hidden ids.
 //!
 //! ## Seeking past a run
 //!
@@ -219,6 +221,13 @@
 //!   source knows its lowest version. One committed to later is above `r`;
 //! - the output's highest version is the inputs', even if the entry or tombstone
 //!   that had it is dropped, so a reopen never issues a version twice.
+//!
+//! **Object ids.** The engine never hands out an object id twice: at open it
+//! continues past the highest id any stored entry names. A range tombstone names
+//! none, so wherever a range delete makes entries go, the highest object id among
+//! them stays as a point tombstone: in a merge, one per type (see
+//! `lsm::compaction::high_water`), and in a transaction that takes back its own
+//! writes.
 //!
 //! A merge is discarded as empty only if it has neither entries nor tombstones,
 //! and then only if it need not keep the mark described next.

@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use crate::Result;
 use crate::lsm::{Levels, LsmCore};
+use crate::memtable::MemValue;
 use crate::range_delete::{MergedRanges, RangeUnion};
 use crate::sst::{SstRanges, SstReader, SstWriter};
 
-use super::{CompactionScope, KWayMerge, VersionGc, pick_run};
+use super::high_water::HighWaterKeeper;
+use super::{CompactionScope, KWayMerge, Verdict, VersionGc, pick_run};
 
 pub(super) struct MergeJob {
     /// Oldest → newest, contiguous in the tree's order.
@@ -118,7 +120,10 @@ fn lowest_version_outside(levels: &Levels, newer: usize) -> u64 {
 /// What a counted tombstone covers in an older SST is hidden from every
 /// reader: that SST was flushed before the tombstone's commit, so its entries
 /// are older than it. So a merge picked for it frees it, and the same files are
-/// not picked again for the same tombstones. (The bytes are estimated from the
+/// not picked again for the same tombstones. (One entry per object type may
+/// stay, to record its highest id; see [`super::high_water`]. A file of little
+/// else can count as hidden again under a later delete, but it is tiny, and
+/// every merge leaves fewer files.) (The bytes are estimated from the
 /// block index, by [`SstReader::size_between`]; the estimate only decides the
 /// pick, never what is dropped.)
 struct Hidden<'a> {
@@ -210,27 +215,31 @@ impl MergeJob {
     }
 
     /// Merge the inputs' entries into `writer`, leaving out those no reader can
-    /// see, now or later.
+    /// see, now or later, but keeping a record of each type's highest object id
+    /// (see [`super::high_water`]).
     pub(super) fn write_entries(&self, writer: &mut SstWriter) -> Result<()> {
         let mut merge = KWayMerge::new(&self.inputs)?;
         let mut gc = VersionGc::new(self.horizon, self.bottommost);
         let mut dropped = self.ranges.as_ref().and_then(|r| r.merged.dropped());
+        let mut keeper = HighWaterKeeper::default();
+        let mut add = |key: &[u8], value: &MemValue| writer.add(key, value);
         while let Some((key, value)) = merge.next_entry()? {
             // Every key read has a version: a block holding one too short for
             // it is refused (see `crate::sst::reader::block`).
-            if let Some(dropped) = &mut dropped {
+            let hidden = dropped.as_mut().is_some_and(|dropped| {
                 let (user_key, version) = crate::key::split_internal_key(&key);
+                dropped.hiding(user_key, version).is_some()
+            });
+            let verdict = if hidden {
                 // Older versions of the key are below this one, so the same
                 // tombstone drops them too: the version GC need not know.
-                if dropped.hiding(user_key, version).is_some() {
-                    continue;
-                }
-            }
-            if gc.keep(&key, value.is_none()) {
-                writer.add(&key, &value)?;
-            }
+                Verdict::DropErased
+            } else {
+                gc.verdict(&key, value.is_none())
+            };
+            keeper.admit(key, &value, verdict, &mut add)?;
         }
-        Ok(())
+        keeper.finish(&mut add)
     }
 
     /// Let go of the inputs; their paths.

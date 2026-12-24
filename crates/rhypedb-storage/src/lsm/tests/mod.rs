@@ -9,6 +9,7 @@ mod corrupt_reads;
 mod failed_flush;
 mod filtered_scan;
 mod group_commit;
+mod high_water;
 mod keys_and_snapshots;
 mod manifest;
 mod prefix_ff;
