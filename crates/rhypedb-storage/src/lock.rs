@@ -10,13 +10,13 @@
 //! 1. **OS file lock (same-host guard).** [`DataDirGuard::acquire`] takes a
 //!    non-blocking exclusive lock on `<data_dir>/LOCK` with
 //!    [`File::try_lock`] — `flock(2)` on unix, `LockFileEx` on Windows — held
-//!    for the life of the guard, unlocked when it drops, and released by the OS
-//!    when the process exits, so a crash drops it automatically and there is no
-//!    stale-lock problem (unlike a bare pid-file). This is correct and complete for a second
-//!    opener on the SAME host, including another container sharing the host
-//!    kernel. On Windows the lock is mandatory: no other handle can read or
-//!    write the file while it is held, which is why the guard reads its own
-//!    token back through the handle it holds.
+//!    for the life of the guard, unlocked when it drops, and released by the
+//!    OS when the process exits, so a crash drops it automatically and there
+//!    is no stale-lock problem (unlike a bare pid-file). This is correct and
+//!    complete for a second opener on the SAME host, including another
+//!    container sharing the host kernel. On Windows the lock is mandatory: no
+//!    other handle can read or write the file while it is held, which is why
+//!    the guard reads its own token back through the handle it holds.
 //!
 //! 2. **Owner-fence token (defence in depth).** File locks are unreliable — and
 //!    sometimes a silent no-op — on network/overlay filesystems (NFS &c.),
@@ -188,10 +188,12 @@ impl Drop for DataDirGuard {
     ///
     /// An unlock through any copy releases the lock for all of them, so a
     /// forked child that drops its copy of the guard must leave the lock to
-    /// the process that took it.
+    /// the process that took it. For the same reason a forked child must not
+    /// go on using the store: once the parent closes it, nothing keeps
+    /// another opener out.
     fn drop(&mut self) {
         if std::process::id() == self.pid {
-            // On failure, closing the file still releases the lock.
+            // On failure, the lock goes when the last copy closes.
             let _ = self.file.unlock();
         }
     }
