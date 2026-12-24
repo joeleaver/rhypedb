@@ -99,6 +99,7 @@ pub fn run_import(
     let report = {
         let db = Database::open(schema, &staging)
             .map_err(|e| format!("open staging dir: {e}"))?;
+        reserve_source_ids(&db, &validated)?;
         // Offline: fresh staging dir, so ids never collide (reject_existing=false);
         // vectors restore to LSM only and the HNSW rebuilds on first open.
         let mut report = import_pass(src, &db, opts, false, None)?;
@@ -108,7 +109,6 @@ pub fn run_import(
         // checks vector totals only in Raw mode, so it runs BEFORE the reembed
         // pass adds regenerated vectors.
         verify_counts(&report, &validated, opts)?;
-        reserve_source_ids(&db, &validated)?;
         // Reembed mode: regenerate every @vectorize field's vectors from source
         // text (the dump omitted them). Done before the swap so an unavailable
         // model fails the whole import with the target dir untouched.
@@ -161,11 +161,13 @@ pub fn run_online_import(
 ) -> Result<ImportReport, String> {
     let validated = validate_file(src)?;
     let opts = ImportOptions { force: false, vectors };
+    // Before any data: the live server goes on creating objects while the import
+    // runs, and after it fails half-way.
+    reserve_source_ids(db, &validated)?;
     // Online: additive into the live DB — refuse an id that already exists, and
     // write vectors through the live index (when a vectorizer is present).
     let mut report = import_pass(src, db, &opts, true, vectorizer)?;
     verify_counts(&report, &validated, &opts)?;
-    reserve_source_ids(db, &validated)?;
     if vectors == VectorImportMode::Reembed {
         report.reembed_enqueued = enqueue_reembed(src, db, vectorizer)?;
     }
@@ -332,6 +334,8 @@ mod tests {
         let live_dir = tempfile::tempdir().unwrap();
         let live = Database::open(parse_schema(sdl).unwrap(), live_dir.path()).unwrap();
         run_online_import(&file, &live, VectorImportMode::Raw, None).unwrap();
+        drop(live);
+        let live = Database::open(parse_schema(sdl).unwrap(), live_dir.path()).unwrap();
         assert!(live.create("T", f.clone()).unwrap().id > deleted);
 
         // An export from before the header carried `next_object_id`.
@@ -352,6 +356,47 @@ mod tests {
         run_import(&file, old_target.path(), &opts).unwrap();
         let db3 = Database::open(parse_schema(sdl).unwrap(), old_target.path()).unwrap();
         assert!(db3.create("T", f).unwrap().id > kept);
+    }
+
+    /// The live server creates objects while an online import runs, and after
+    /// one failed half-way: the source's ids must be out of reach from the
+    /// import's first write on.
+    #[test]
+    fn a_failed_online_import_leaves_the_source_ids_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdl = "type T { n: u32 } type Z { n: u32 }";
+        let db = Database::open(parse_schema(sdl).unwrap(), dir.path()).unwrap();
+        let mut f = FieldMap::new();
+        f.insert("n".into(), Value::U32(1));
+        db.create("T", f.clone()).unwrap();
+        db.create("Z", f.clone()).unwrap();
+        let deleted = db.create("T", f.clone()).unwrap().id;
+        db.delete("T", deleted).unwrap();
+        let file = dir.path().join("dump.ndjson");
+        std::fs::write(&file, export_to_string(&db)).unwrap();
+
+        // The live schema has no `Z`, so the import fails after `T`'s objects.
+        let live_dir = tempfile::tempdir().unwrap();
+        let live =
+            Database::open(parse_schema("type T { n: u32 }").unwrap(), live_dir.path()).unwrap();
+        run_online_import(&file, &live, VectorImportMode::Raw, None).unwrap_err();
+        assert_eq!(live.count_type("T").unwrap(), 1, "it failed after its first write");
+        let next = live.create("T", f).unwrap().id;
+        assert!(next > deleted, "id {next} is one the source used, up to {deleted}");
+    }
+
+    #[test]
+    fn import_refuses_an_absurd_id_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(parse_schema("type T { n: u32 }").unwrap(), dir.path()).unwrap();
+        let full = export_to_string(&db);
+        let file = dir.path().join("dump.ndjson");
+        let field = format!("\"next_object_id\":{}", db.next_object_id());
+        assert!(full.contains(&field), "{full}");
+        std::fs::write(&file, full.replace(&field, &format!("\"next_object_id\":{}", u64::MAX)))
+            .unwrap();
+        let err = validate_file(&file).err().expect("refused");
+        assert!(err.contains("next_object_id"), "{err}");
     }
 
     #[test]

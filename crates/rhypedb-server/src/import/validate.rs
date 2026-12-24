@@ -68,7 +68,13 @@ pub(super) fn validate_file(path: &Path) -> Result<Validated, String> {
     }
     let next_object_id = match header.get("next_object_id") {
         None => None,
-        Some(v) => Some(v.as_u64().ok_or("header next_object_id is not an unsigned integer")?),
+        // Half the id space is out of any real store's reach; near its end, the
+        // importing store's counter would soon wrap around to used ids.
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&next| next <= u64::MAX / 2)
+                .ok_or_else(|| format!("header next_object_id is not a usable id: {v}"))?,
+        ),
     };
 
     let mut sdl: Option<String> = None;

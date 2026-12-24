@@ -355,7 +355,8 @@ pub(super) fn pick_run(
 /// Streaming k-way merge of SSTs' entries in internal-key order, holding one
 /// block per input. An internal key present in more than one input (left by a
 /// compaction that crashed before unlinking its inputs) is yielded once — its
-/// copies are identical. (Visible to `lsm::tests`, whose model of a release
+/// copies are identical, or a range tombstone hides them all and the older one
+/// is what a merge kept to record the key's id (see [`high_water`]). (Visible to `lsm::tests`, whose model of a release
 /// before the SST manifest compacts with it.)
 pub(super) struct KWayMerge<'a> {
     cursors: Vec<crate::sst::SstEntryCursor<'a>>,

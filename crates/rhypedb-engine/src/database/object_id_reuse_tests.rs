@@ -149,6 +149,25 @@ fn ids_of_a_type_the_schema_dropped_are_not_reused() {
     assert!(next > gone, "id {next} reuses the retired type's object {gone}");
 }
 
+/// Imports of one source's types, run side by side, reserve the same ids.
+#[test]
+fn concurrent_reservations_of_the_same_ids_all_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    for round in 1..=20u64 {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    db.reserve_object_ids(round * 100).unwrap();
+                });
+            }
+        });
+        assert_eq!(db.next_object_id(), round * 100);
+    }
+}
+
 #[test]
 fn reserved_ids_stay_reserved_across_reopen_and_compaction() {
     let dir = tempfile::tempdir().unwrap();

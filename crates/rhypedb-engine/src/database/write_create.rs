@@ -510,7 +510,8 @@ impl DatabaseCore {
             // Additive (online) restore: refuse an id that already exists rather
             // than overwriting it — restore_objects is an insert path and would
             // leave the prior object's unique/index/edge/fulltext entries stale.
-            // A deleted id reads as absent here, so it is reusable.
+            // A deleted id reads as absent here, so the dump may bring it back:
+            // ids are never reused by creates, but a restore names its own.
             if reject_existing {
                 let key = KeyBuilder::object(type_id, *object_id);
                 if self.storage.get(&cx.txn, &key)?.is_some() {
@@ -557,16 +558,29 @@ impl DatabaseCore {
         let _migration_guard = self.migration_lock.read();
         let _maintenance_guard = self.maintenance_lock.read();
         self.next_object_id.fetch_max(next, Ordering::SeqCst);
-        let mut txn = self.storage.begin_txn();
-        let committed = self
-            .storage
-            .delete(&mut txn, &KeyBuilder::object(RESERVATION_TYPE_ID, last))
-            .and_then(|()| self.storage.commit(&mut txn));
-        if committed.is_err() {
-            self.storage.abort(&mut txn);
+        // Conflicts only with another reservation of the same id (or a trimmed
+        // conflict log), which a fresh attempt gets past.
+        const MAX_CONFLICT_RETRIES: usize = 8;
+        let mut attempt = 0;
+        loop {
+            let mut txn = self.storage.begin_txn();
+            let committed = self
+                .storage
+                .delete(&mut txn, &KeyBuilder::object(RESERVATION_TYPE_ID, last))
+                .and_then(|()| self.storage.commit(&mut txn));
+            match committed {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    self.storage.abort(&mut txn);
+                    if !matches!(e, rhypedb_storage::Error::WriteConflict)
+                        || attempt == MAX_CONFLICT_RETRIES
+                    {
+                        return Err(e.into());
+                    }
+                    attempt += 1;
+                }
+            }
         }
-        committed?;
-        Ok(())
     }
 }
 
