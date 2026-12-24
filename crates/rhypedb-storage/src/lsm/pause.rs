@@ -29,6 +29,12 @@ pub(crate) enum PausePoint {
     /// In a read, just after the reader has taken its view of the tree's
     /// sources and before it reads any of them.
     ReadAfterView,
+    /// In a commit that leads a group, holding every lock the group needs, just
+    /// before it takes the queued commits.
+    GroupBeforeGather,
+    /// In the same, once the group is written, applied and visible, and before
+    /// anyone is answered.
+    GroupBeforeAnswer,
 }
 
 /// A step in a flush, or in marking a store before its first range delete, that

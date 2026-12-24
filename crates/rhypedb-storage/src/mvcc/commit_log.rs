@@ -242,23 +242,24 @@ impl CommitState {
 
     /// Log the commit of `txn` at `commit_version`, then trim the logs:
     /// entries older than `min_active`, the oldest snapshot a TRANSACTION holds,
-    /// are no longer needed; those beyond the capacity go even so.
+    /// are no longer needed; those beyond the capacity go even so. What the log
+    /// keeps of `claims` is taken out of them.
     pub(super) fn record(
         &mut self,
         commit_version: u64,
         txn: &Transaction,
-        claims: Claims,
+        claims: &mut Claims,
         min_active: u64,
         caps: &LogCaps,
     ) {
         if let Some(log) = &mut self.key_log {
             claims.key_buf(txn, caps.key_bytes);
-            log.push(commit_version, claims.logged_keys.into_inner().flatten(), caps.key_bytes);
+            log.push(commit_version, claims.logged_keys.take().flatten(), caps.key_bytes);
             log.trim_below(min_active);
         }
         let committed = CommittedTxn {
             commit_version,
-            write_set: claims.write_set.into_boxed_slice(),
+            write_set: std::mem::take(&mut claims.write_set).into_boxed_slice(),
             ranges: txn.ranges().cloned().unwrap_or_default(),
         };
         self.logged_keys += committed.weight();

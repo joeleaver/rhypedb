@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use parking_lot::MutexGuard;
+use smallvec::SmallVec;
 
 use super::commit_log::{Claims, CommitState};
 use super::{Transaction, TransactionManager};
@@ -28,19 +29,22 @@ use crate::Result;
 pub(crate) struct Group<'m> {
     manager: &'m TransactionManager,
     state: MutexGuard<'m, CommitState>,
-    commits: Vec<GroupCommit<'m>>,
+    /// Room for one without a heap allocation: that is every group where
+    /// commits don't fsync, and it would be made with the commit lock held.
+    commits: SmallVec<[GroupCommit<'m>; 1]>,
 }
 
 /// A transaction that commits in a [`Group`].
 pub(crate) struct GroupCommit<'m> {
     pub(crate) version: u64,
     txn: &'m Transaction,
-    claims: Claims,
+    claims: &'m mut Claims,
     /// The `[from, to)` ranges it deletes, which hide only LOWER versions.
     pub(crate) ranges: Vec<(Bytes, Bytes)>,
 }
 
 impl GroupCommit<'_> {
+    #[inline]
     pub(crate) fn writes(&self) -> &[(Bytes, Option<Bytes>)] {
         &self.txn.writes
     }
@@ -48,8 +52,9 @@ impl GroupCommit<'_> {
 
 impl TransactionManager {
     /// Take the commit lock and start an empty group.
+    #[inline]
     pub(crate) fn start_group(&self) -> Group<'_> {
-        Group { manager: self, state: self.commit_mu.lock(), commits: Vec::new() }
+        Group { manager: self, state: self.commit_mu.lock(), commits: SmallVec::new() }
     }
 }
 
@@ -64,6 +69,7 @@ impl<'m> Group<'m> {
     }
 
     /// Fail with `WriteConflict` if `txn` loses to a commit already published.
+    #[inline]
     pub(crate) fn check(&self, txn: &Transaction, claims: &Claims) -> Result<()> {
         self.state.check(txn, claims)
     }
@@ -72,10 +78,12 @@ impl<'m> Group<'m> {
     /// return the version it commits at; `None`, without adding it, if it loses
     /// to an earlier member.
     ///
-    /// The version is consumed here, whatever becomes of the group.
-    pub(crate) fn add(&mut self, txn: &'m Transaction, claims: Claims) -> Option<u64> {
+    /// The version is consumed here, whatever becomes of the group. `claims`
+    /// are used up by the publish.
+    #[inline]
+    pub(crate) fn add(&mut self, txn: &'m Transaction, claims: &'m mut Claims) -> Option<u64> {
         // No member's snapshot includes another member: none is published.
-        if self.commits.iter().any(|c| claims.lose_to_unlogged(txn, c.txn, &c.claims)) {
+        if self.commits.iter().any(|c| claims.lose_to_unlogged(txn, c.txn, c.claims)) {
             return None;
         }
         let version = self.state.next_version;
@@ -90,22 +98,24 @@ impl<'m> Group<'m> {
     }
 
     /// The members added, in commit order.
+    #[inline]
     pub(crate) fn commits(&self) -> &[GroupCommit<'m>] {
         &self.commits
     }
 
     /// Make every member visible at once. Call it only once all of them are as
-    /// durable as they are to be, and applied.
+    /// durable as they are to be, and applied, and only once.
+    #[inline]
     pub(crate) fn publish(&mut self) {
         let Some(last) = self.commits.last().map(|c| c.version) else { return };
+        debug_assert!(self.manager.visible_version.load(Ordering::Relaxed) < last, "once");
         // Only transactions need the logs, so read holds do not count here. No
         // member's own entry goes: each holds a snapshot older than them all.
         let holds = self.manager.active_snapshots.read();
         let oldest_txn = holds.keys().copied().min().unwrap_or(u64::MAX);
         drop(holds);
-        for commit in self.commits.drain(..) {
-            let GroupCommit { version, txn, claims, .. } = commit;
-            self.state.record(version, txn, claims, oldest_txn, &self.manager.log_caps);
+        for c in &mut self.commits {
+            self.state.record(c.version, c.txn, c.claims, oldest_txn, &self.manager.log_caps);
         }
         // PUBLISH last (Release): the data is now in the memtable, so making the
         // versions visible can never expose a hole.

@@ -17,6 +17,7 @@ mod txn_ranges;
 
 pub(crate) use commit_log::Claims;
 use commit_log::{CommitState, LogCaps, MAX_LOGGED_KEYS, MAX_LOGGED_TXNS};
+pub(crate) use group::{Group, GroupCommit};
 pub(crate) use key_log::MAX_KEY_LOG_BYTES;
 use range::StatementWrites;
 use txn_ranges::TxnRanges;
@@ -147,17 +148,7 @@ impl TransactionManager {
     /// which keeps the trim from dropping that commit's own entry.
     pub fn begin(&self) -> Transaction {
         let snapshot = ReadSnapshot::register_shared(&self.active_snapshots, &self.visible_version);
-        Transaction {
-            version: snapshot.version(),
-            snapshot: Some(Arc::new(snapshot)),
-            writes: Vec::new(),
-            index: HashMap::default(),
-            read_guards: Vec::new(),
-            conflict_tokens: Vec::new(),
-            unchecked: HashSet::default(),
-            statements: None,
-            ranges: None,
-        }
+        Transaction::empty(snapshot.version(), Some(Arc::new(snapshot)))
     }
 
     /// Take a snapshot of the latest committed state for a read-only operation.
@@ -198,7 +189,7 @@ impl TransactionManager {
         }
 
         // Fingerprint our keys once, outside the lock.
-        let claims = self.claims(txn);
+        let mut claims = self.claims(txn);
         let mut group = self.start_group();
         if txn.ranges().is_some() {
             // Normally started long ago, by `LsmCore::delete_range`.
@@ -207,7 +198,7 @@ impl TransactionManager {
         // The lock is held continuously through publish — no relock window. On
         // a conflict, return WITHOUT applying or consuming a version.
         group.check(txn, &claims)?;
-        let version = group.add(txn, claims).expect("the first of a group loses to nobody in it");
+        let version = group.add(txn, &mut claims).expect("the first of a group loses to nobody in it");
         let commit = &group.commits()[0];
         apply(version, commit.writes(), &commit.ranges)?;
         group.publish();
@@ -330,6 +321,28 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    #[inline]
+    fn empty(version: u64, snapshot: Option<Arc<ReadSnapshot>>) -> Self {
+        Self {
+            version,
+            snapshot,
+            writes: Vec::new(),
+            index: HashMap::default(),
+            read_guards: Vec::new(),
+            conflict_tokens: Vec::new(),
+            unchecked: HashSet::default(),
+            statements: None,
+            ranges: None,
+        }
+    }
+
+    /// Move the whole transaction out, its snapshot included, leaving one that
+    /// is finished and empty.
+    pub(crate) fn take(&mut self) -> Self {
+        let finished = Self::empty(self.version, None);
+        std::mem::replace(self, finished)
+    }
+
     /// The snapshot this transaction reads at, for the tree's `*_at` reads.
     /// Clone the `Arc` to keep reading at it while writing to the transaction;
     /// the hold then lasts until the clone is dropped too.
@@ -359,7 +372,7 @@ impl Transaction {
 
     /// Give up this txn's snapshot (idempotent: commit/abort followed by drop
     /// releases once).
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.snapshot = None;
     }
 

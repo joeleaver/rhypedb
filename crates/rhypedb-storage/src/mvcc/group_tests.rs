@@ -66,7 +66,7 @@ fn txn_of(tm: &TransactionManager, ops: &[Op]) -> Transaction {
 /// Commit `txns` as one group and return the version of each, `None` for one
 /// that lost.
 fn commit_group(tm: &TransactionManager, txns: &mut [Transaction]) -> Vec<Option<u64>> {
-    let claims: Vec<Claims> = txns.iter().map(|t| tm.claims(t)).collect();
+    let mut claims: Vec<Claims> = txns.iter().map(|t| tm.claims(t)).collect();
     let mut group = tm.start_group();
     if txns.iter().any(|t| t.ranges().is_some()) {
         group.start_key_log();
@@ -74,8 +74,8 @@ fn commit_group(tm: &TransactionManager, txns: &mut [Transaction]) -> Vec<Option
     let visible = tm.current_version();
     let versions = txns
         .iter()
-        .zip(claims)
-        .map(|(t, c)| group.check(t, &c).ok().and_then(|()| group.add(t, c)))
+        .zip(&mut claims)
+        .map(|(t, c)| group.check(t, c).ok().and_then(|()| group.add(t, c)))
         .collect();
     assert_eq!(tm.current_version(), visible, "nothing shows before the publish");
     group.publish();
@@ -152,10 +152,10 @@ fn a_group_keeps_the_log_entries_an_open_transaction_needs() {
     drop(old);
 
     let txns = [txn_of(&tm, &[Op::Put(3)]), txn_of(&tm, &[Op::Put(4)])];
-    let claims = txns.each_ref().map(|t| tm.claims(t));
+    let mut claims = txns.each_ref().map(|t| tm.claims(t));
     let mut group = tm.start_group();
-    for (txn, claims) in txns.iter().zip(claims) {
-        group.check(txn, &claims).unwrap();
+    for (txn, claims) in txns.iter().zip(&mut claims) {
+        group.check(txn, claims).unwrap();
         group.add(txn, claims).unwrap();
     }
     let mut during = txn_of(&tm, &[Op::DeleteRange(3, 4)]);
@@ -179,8 +179,10 @@ fn an_abandoned_group_only_burns_its_versions() {
         txn_of(&tm, &[Op::Put(1)]),
     ];
     {
+        let mut claims = txns.each_ref().map(|t| tm.claims(t));
         let mut group = tm.start_group();
-        let versions = txns.each_ref().map(|t| group.add(t, tm.claims(t)));
+        let versions: Vec<_> =
+            txns.iter().zip(&mut claims).map(|(t, c)| group.add(t, c)).collect();
         assert_eq!(versions, [Some(1), Some(2), None]);
     }
     assert_eq!(tm.current_version(), 0);

@@ -8,6 +8,7 @@ mod concurrency;
 mod corrupt_reads;
 mod failed_flush;
 mod filtered_scan;
+mod group_commit;
 mod keys_and_snapshots;
 mod manifest;
 mod prefix_ff;
