@@ -2759,6 +2759,7 @@ dependencies = [
  "parking_lot",
  "rand",
  "roaring",
+ "smallvec",
  "tempfile",
  "thiserror",
  "web-time",

@@ -153,6 +153,48 @@ impl WalRecord {
     }
 }
 
+/// A commit to append to the WAL.
+#[derive(Clone, Copy)]
+pub(crate) struct LoggedCommit<'a> {
+    pub(crate) version: u64,
+    /// `None` = a tombstone.
+    pub(crate) writes: &'a [(Bytes, Option<Bytes>)],
+    /// The `[from, to)` ranges it deletes. Their records go first, and count in
+    /// the footer like any other.
+    pub(crate) ranges: &'a [(Bytes, Bytes)],
+}
+
+impl LoggedCommit<'_> {
+    /// The bytes it takes in the WAL.
+    pub(crate) fn encoded_len(&self) -> usize {
+        if self.writes.is_empty() && self.ranges.is_empty() {
+            return 0;
+        }
+        let writes = self.writes.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, Bytes::len));
+        let ranges = self.ranges.iter().map(|(from, to)| from.len() + to.len());
+        writes.chain(ranges).map(|data| HEADER_SIZE + data).sum::<usize>() + HEADER_SIZE + 8
+    }
+
+    fn encode_into(&self, buf: &mut Vec<u8>) {
+        if self.writes.is_empty() && self.ranges.is_empty() {
+            return;
+        }
+        for (from, to) in self.ranges {
+            encode_record_into(buf, RecordType::RangeDelete, self.version, from, to);
+        }
+        for (key, value) in self.writes {
+            let (record_type, val): (RecordType, &[u8]) = match value {
+                Some(v) => (RecordType::Put, v),
+                None => (RecordType::Delete, &[]),
+            };
+            encode_record_into(buf, record_type, self.version, key, val);
+        }
+        // Footer LAST: version = the commit's, empty key, value = data count.
+        let count = ((self.writes.len() + self.ranges.len()) as u64).to_be_bytes();
+        encode_record_into(buf, RecordType::Commit, self.version, &[], &count);
+    }
+}
+
 /// Magic + format byte written at the START of every WAL file created by this
 /// binary. Its PRESENCE is what tells `replay` the file is commit-framed (so a
 /// trailing un-footered batch is a torn transaction to DISCARD, not a legacy
@@ -252,66 +294,52 @@ impl Wal {
         }
     }
 
-    /// Append a whole transaction's writes as ONE framed batch: the data
-    /// records (`Put` for `Some`, `Delete` for `None`), all stamped with
-    /// `commit_version`, followed by a `Commit` FOOTER record. One
-    /// `write_all` for the entire transaction.
-    ///
-    /// Replay applies the batch all-or-nothing (see [`Wal::replay`]): the footer
-    /// is written LAST, so a crash mid-`write_all` necessarily loses (or tears)
-    /// the footer, and replay then discards the whole unterminated batch instead
-    /// of resurrecting a partial transaction (primary row without its
-    /// secondary-index/cover rows, etc.).
-    ///
-    /// On an error any part of the batch may be in the file. The WAL is then
-    /// bad, and refuses appends, until it is repaired (see [`repair`]).
+    /// Append a whole transaction's writes as ONE framed batch, as
+    /// [`append_commits`](Self::append_commits) does for several.
     pub fn append_txn(
         &mut self,
         writes: &[(Bytes, Option<Bytes>)],
         commit_version: u64,
     ) -> Result<()> {
-        self.append_commit(writes, &[], commit_version)
+        self.append_commits([LoggedCommit { version: commit_version, writes, ranges: &[] }])
     }
 
-    /// [`append_txn`](Self::append_txn) for a transaction that may also delete
-    /// ranges (`[from, to)` pairs): their records go first and count in the
-    /// footer like any other.
-    pub(crate) fn append_commit(
+    /// Append commits, in version order, each as ONE framed batch: a
+    /// `RangeDelete` record per range, a `Put` or `Delete` per write, all
+    /// stamped with the commit's version, and a `Commit` FOOTER record. One
+    /// `write_all` for all of them.
+    ///
+    /// Replay applies a batch all-or-nothing (see [`Wal::replay`]): the footer
+    /// is written LAST, so a crash mid-`write_all` necessarily loses (or tears)
+    /// the footer, and replay then discards the whole unterminated batch instead
+    /// of resurrecting a partial transaction (primary row without its
+    /// secondary-index/cover rows, etc.). The batches before it, whole already,
+    /// are applied.
+    ///
+    /// On an error any part of the bytes may be in the file. The WAL is then
+    /// bad, and refuses appends, until it is repaired (see [`repair`]).
+    pub(crate) fn append_commits<'a>(
         &mut self,
-        writes: &[(Bytes, Option<Bytes>)],
-        ranges: &[(Bytes, Bytes)],
-        commit_version: u64,
+        commits: impl IntoIterator<Item = LoggedCommit<'a>, IntoIter: Clone>,
     ) -> Result<()> {
         self.refuse_if_bad()?;
-        if writes.is_empty() && ranges.is_empty() {
+        let commits = commits.into_iter();
+        let mut buf = Vec::with_capacity(commits.clone().map(|c| c.encoded_len()).sum());
+        for commit in commits {
+            commit.encode_into(&mut buf);
+        }
+        if buf.is_empty() {
             return Ok(());
         }
-        let mut buf = Vec::with_capacity(
-            writes
-                .iter()
-                .map(|(k, v)| HEADER_SIZE + k.len() + v.as_ref().map_or(0, |v| v.len()))
-                .sum::<usize>()
-                + ranges.iter().map(|(f, t)| HEADER_SIZE + f.len() + t.len()).sum::<usize>()
-                + HEADER_SIZE
-                + 8,
-        );
-        for (from, to) in ranges {
-            encode_record_into(&mut buf, RecordType::RangeDelete, commit_version, from, to);
-        }
-        for (key, value) in writes {
-            let (record_type, val): (RecordType, &[u8]) = match value {
-                Some(v) => (RecordType::Put, v),
-                None => (RecordType::Delete, &[]),
-            };
-            encode_record_into(&mut buf, record_type, commit_version, key, val);
-        }
-        // Footer LAST: version = commit_version, empty key, value = data count.
-        let count = ((writes.len() + ranges.len()) as u64).to_be_bytes();
-        encode_record_into(&mut buf, RecordType::Commit, commit_version, &[], &count);
 
-        // CRASH BOUNDARY: nothing of the batch has left this process, so a
-        // crash here loses the whole transaction.
+        // CRASH BOUNDARY: nothing of the batches has left this process, so a
+        // crash here loses every one of them.
         crash_inject::hit(Site::WalBeforeWrite);
+        if crash_inject::fires_next(Site::WalMidWrite) {
+            self.file.write_all(&buf[..buf.len() / 2])?;
+        }
+        // CRASH BOUNDARY: a torn write (the half above is there only for this).
+        crash_inject::hit(Site::WalMidWrite);
         if let Err(e) = faults::write_all(&mut self.file, &self.path, Step::Append, &buf) {
             // The tree always calls `cut_back` next, which marks the WAL bad
             // too; this keeps any other caller, and one that skips the cut

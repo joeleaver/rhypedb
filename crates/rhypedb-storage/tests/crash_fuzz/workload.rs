@@ -2,6 +2,7 @@ use bytes::Bytes;
 use rhypedb_storage::crash_inject::Site;
 use rhypedb_storage::lsm::{LsmConfig, LsmTree};
 use rhypedb_storage::SstCompression;
+use rhypedb_storage::mvcc::Transaction;
 use std::path::Path;
 
 /// Keys are `k0000`..`k0031` — a small bounded keyspace so the oracle can read
@@ -26,7 +27,7 @@ pub(crate) fn harness_config(dir: &Path) -> LsmConfig {
     }
 }
 
-fn key(i: u64) -> Vec<u8> {
+pub(crate) fn key(i: u64) -> Vec<u8> {
     format!("k{i:04}").into_bytes()
 }
 
@@ -100,7 +101,8 @@ pub(crate) fn gen_range(rng: &mut Rng) -> Write {
     Write::DeleteRange(from, from + 1 + rng.below(KEYSPACE / 3))
 }
 
-pub(crate) fn apply_writes(db: &LsmTree, writes: &Writes) {
+/// An open transaction with `writes` made in it.
+pub(crate) fn begin_writes(db: &LsmTree, writes: &Writes) -> Transaction {
     let mut txn = db.begin_txn();
     for write in writes {
         match write {
@@ -111,7 +113,11 @@ pub(crate) fn apply_writes(db: &LsmTree, writes: &Writes) {
             }
         }
     }
-    db.commit(&mut txn).unwrap();
+    txn
+}
+
+pub(crate) fn apply_writes(db: &LsmTree, writes: &Writes) {
+    db.commit(&mut begin_writes(db, writes)).unwrap();
 }
 
 /// Apply a committed transaction's writes to the shadow, in order (the last

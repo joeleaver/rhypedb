@@ -138,14 +138,25 @@ pub enum Site {
     /// The manifest names it; the range delete that needed it is not in the WAL
     /// yet.
     RangeMarkAfterPublish,
+
+    // --- Group commit (`lsm/commit.rs`) ---
+    /// `Wal::append_commits`: the first half of the bytes of a group is written,
+    /// the rest is not. What was written whole survives, member by member.
+    WalMidWrite,
+    /// `LsmTree::commit`: the group is durable, and a member has just been
+    /// applied to the memtable (hit once per member). None is visible yet.
+    GroupMidApply,
+    /// `LsmTree::commit`: the whole group is visible, and no member's caller has
+    /// been answered.
+    GroupAfterPublish,
 }
 
 /// Number of [`Site`] variants. Kept in sync with the enum by
 /// `tests::site_count_matches_variants` (feature-on build).
-pub const SITE_COUNT: usize = 22;
+pub const SITE_COUNT: usize = 25;
 
 #[cfg(feature = "crash-fuzz")]
-pub use imp::{arm, catch_crash, disarm, hit, Caught, Mode};
+pub use imp::{arm, catch_crash, disarm, fires_next, hit, Caught, Mode};
 
 /// No-op when the feature is off: monomorphizes to nothing. Keeps every
 /// injection call site (`crash_inject::hit(Site::X)`) compiling and free in the
@@ -153,6 +164,14 @@ pub use imp::{arm, catch_crash, disarm, hit, Caught, Mode};
 #[cfg(not(feature = "crash-fuzz"))]
 #[inline(always)]
 pub fn hit(_site: Site) {}
+
+/// Whether the next [`hit`] at this site fires, for a site that has to leave
+/// something half done before it does. Never, when the feature is off.
+#[cfg(not(feature = "crash-fuzz"))]
+#[inline(always)]
+pub fn fires_next(_site: Site) -> bool {
+    false
+}
 
 #[cfg(feature = "crash-fuzz")]
 mod imp {
@@ -242,6 +261,13 @@ mod imp {
         }
     }
 
+    /// Whether the next [`hit`] at `site` on this thread fires.
+    pub fn fires_next(site: Site) -> bool {
+        ARMED.with(|a| *a.borrow()).is_some_and(|armed| {
+            armed.site == site && COUNTERS.with(|c| c.borrow()[site as usize]) + 1 == armed.after
+        })
+    }
+
     fn fire(site: Site, mode: Mode) -> ! {
         match mode {
             Mode::Crash => std::panic::panic_any(CrashMarker { site }),
@@ -326,6 +352,9 @@ mod tests {
         Site::FulltextBuildAfterChunkCommit,
         Site::RangeMarkAfterSstFinish,
         Site::RangeMarkAfterPublish,
+        Site::WalMidWrite,
+        Site::GroupMidApply,
+        Site::GroupAfterPublish,
     ];
 
     #[test]

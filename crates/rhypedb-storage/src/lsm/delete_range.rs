@@ -57,6 +57,7 @@ impl LsmCore {
         if self.range_deletes_marked() {
             return Ok(());
         }
+        self.refuse_if_dead()?;
         // As in a flush: never write beside another owner.
         self.verify_owner()?;
         let sst_path = self.next_sst_path();
