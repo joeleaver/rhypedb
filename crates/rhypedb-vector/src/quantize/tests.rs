@@ -3,7 +3,7 @@ use rand::Rng;
 use super::*;
 use super::bitpack::{bit_pack, bit_unpack};
 use super::fused::decode8_indices;
-use super::linalg::{dot, dot_scalar};
+use super::linalg::{dot, dot_scalar, orthonormalize_rows};
 use crate::distance;
 
 #[test]
@@ -319,6 +319,35 @@ fn decode8_indices_matches_bit_unpack() {
     }
 }
 
+/// Largest entry of `|R·Rᵀ - I|`.
+fn orthonormality_error(r: &[f32], dims: usize) -> f64 {
+    let mut worst = 0.0f64;
+    for i in 0..dims {
+        for j in 0..=i {
+            let dot: f64 = (0..dims)
+                .map(|k| f64::from(r[i * dims + k]) * f64::from(r[j * dims + k]))
+                .sum();
+            worst = worst.max((dot - if i == j { 1.0 } else { 0.0 }).abs());
+        }
+    }
+    worst
+}
+
+/// A badly conditioned matrix must still give an orthonormal rotation. Rows 0
+/// and 1 differ by 1e-5 in one place, so nearly all of row 1 cancels; done in
+/// `f32`, what is left of it is mostly rounding error.
+#[test]
+fn nearly_parallel_rows_still_give_an_orthonormal_matrix() {
+    let dims = 16;
+    let mut m: Vec<f64> = (0..dims * dims).map(|i| ((i * i + 1) as f64).sin()).collect();
+    for k in 0..dims {
+        m[dims + k] = m[k];
+    }
+    m[dims + 3] += 1e-5;
+    let error = orthonormality_error(&orthonormalize_rows(m, dims), dims);
+    assert!(error < 1e-6, "off by {error:e}");
+}
+
 /// The fast `prepare_stored` (direct scaled-centroid decode) must match the
 /// original `prepare_query(&decompress(cv))` path (inverse rotation) to within
 /// the floating-point deviation of R·Rᵀ from identity. We assert on
@@ -350,18 +379,14 @@ fn prepare_stored_matches_decompress_path() {
                         q.distance_estimate_prepared(&old_prepared, &b, metric);
                     let new_d =
                         q.distance_estimate_prepared(&new_prepared, &b, metric);
-                    // `prepare_stored` equals `prepare_query(decompress)` only up
-                    // to R's f32 orthonormality residual (R·Rᵀ ≈ I), which is an
-                    // ABSOLUTE error on the inner product — it does NOT shrink when
-                    // a DotProduct/Cosine distance happens to land near zero. A
-                    // purely relative tolerance therefore false-fails on those
-                    // near-zero ties (~3% of runs; reproduces identically on the
-                    // pre-SIMD code). Require 2% relative agreement OR a small
-                    // absolute floor (~10× the observed residual); a genuinely
-                    // a wrong prepare_stored diverges by O(distance), far above the floor.
+                    // The two differ only by rounding, which is an ABSOLUTE
+                    // error on the inner product: it does not shrink when a
+                    // DotProduct or Cosine distance lands near zero. So allow
+                    // a small floor beside the relative tolerance. A wrong
+                    // `prepare_stored` diverges by O(distance), far above it.
                     let diff = (old_d - new_d).abs();
                     assert!(
-                        diff <= 0.02 * old_d.abs() + 5e-3,
+                        diff <= 1e-3 * old_d.abs() + 1e-3,
                         "prepare_stored diverged: dims={dims} bits={bits} \
                          metric={metric:?} old={old_d} new={new_d} diff={diff}"
                     );

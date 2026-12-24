@@ -13,20 +13,25 @@ fn sample_normal(rng: &mut impl Rng) -> f32 {
 /// Generate random orthogonal matrix via QR decomposition of Gaussian matrix.
 pub(super) fn generate_rotation_matrix(dims: usize) -> Vec<f32> {
     let mut rng = rand::rng();
-    let mut matrix = vec![0.0f32; dims * dims];
-
     // Fill with i.i.d. N(0,1).
-    for val in &mut matrix {
-        *val = sample_normal(&mut rng);
-    }
+    let gaussian = (0..dims * dims).map(|_| f64::from(sample_normal(&mut rng))).collect();
+    orthonormalize_rows(gaussian, dims)
+}
 
-    // QR decomposition via modified Gram-Schmidt (numerically stable variant).
-    // For each column, orthogonalize against all previous columns.
-    // We work in row-major but treat rows as our vectors to orthogonalize.
+/// Orthonormalize the rows of a row-major `dims×dims` matrix by modified
+/// Gram-Schmidt.
+///
+/// Works in `f64`, because what one pass leaves of `R·Rᵀ - I` is the rounding
+/// error times the matrix's condition number, and a square Gaussian matrix is
+/// now and then badly conditioned. In `f32` about 1 rotation in 100 was off by
+/// 5e-4 or more, and the worst of 4,000 by 0.4; in `f64` what is left is the
+/// rounding of the result to `f32`.
+pub(super) fn orthonormalize_rows(mut matrix: Vec<f64>, dims: usize) -> Vec<f32> {
+    debug_assert_eq!(matrix.len(), dims * dims);
     for i in 0..dims {
         // Orthogonalize row i against rows 0..i
         for j in 0..i {
-            let dot: f32 = (0..dims)
+            let dot: f64 = (0..dims)
                 .map(|k| matrix[i * dims + k] * matrix[j * dims + k])
                 .sum();
             for k in 0..dims {
@@ -35,9 +40,9 @@ pub(super) fn generate_rotation_matrix(dims: usize) -> Vec<f32> {
         }
 
         // Normalize row i.
-        let norm: f32 = (0..dims)
+        let norm: f64 = (0..dims)
             .map(|k| matrix[i * dims + k] * matrix[i * dims + k])
-            .sum::<f32>()
+            .sum::<f64>()
             .sqrt();
         if norm > 1e-10 {
             for k in 0..dims {
@@ -46,7 +51,7 @@ pub(super) fn generate_rotation_matrix(dims: usize) -> Vec<f32> {
         }
     }
 
-    matrix
+    matrix.into_iter().map(|x| x as f32).collect()
 }
 
 /// Matrix–vector product `out[i] = Σ_j matrix[i*dims + j] · vector[j]` for a
