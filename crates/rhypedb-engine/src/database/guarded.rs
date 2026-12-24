@@ -60,7 +60,7 @@ pub(super) const MAX_GUARDED_ATTEMPTS: usize = 64;
 pub(super) const TRIES_AMONG_OTHERS: usize = 16;
 
 /// The longest a write waits at the [`RetryGate`] before it goes on without.
-pub(super) const MAX_WAIT_AT_GATE: Duration = Duration::from_secs(1);
+const MAX_WAIT_AT_GATE: Duration = Duration::from_secs(1);
 
 /// Lets a write that keeps losing have an attempt to itself. Every attempt of a
 /// retrying write goes through it with others, and one that has lost
@@ -73,12 +73,20 @@ pub(super) const MAX_WAIT_AT_GATE: Duration = Duration::from_secs(1);
 /// out of attempts while others never lose.
 ///
 /// This is a matter of fairness: nothing's correctness rests on it. So the wait
-/// is bounded, and cannot deadlock. The write that goes alone may need a lock
-/// that waits for one it keeps waiting (a [`WriteTxn`](super::WriteTxn) keeps
-/// the maintenance lock across its attempts). Writes that never retry don't
-/// pass here.
-#[derive(Default)]
-pub(super) struct RetryGate(RwLock<()>);
+/// is bounded, and cannot deadlock: a guard may do anything, wait for another
+/// thread's write included. Writes that never retry don't pass here.
+///
+/// Lock order: the gate, then the migration and the maintenance lock.
+pub(super) struct RetryGate {
+    pub(super) lock: RwLock<()>,
+    pub(super) max_wait: Duration,
+}
+
+impl Default for RetryGate {
+    fn default() -> Self {
+        Self { lock: RwLock::new(()), max_wait: MAX_WAIT_AT_GATE }
+    }
+}
 
 thread_local! {
     /// Whether this thread is in an attempt: a write that a guard makes, inside
@@ -92,7 +100,8 @@ struct InAttempt;
 impl InAttempt {
     /// `None` if this thread is in an attempt already.
     fn enter() -> Option<Self> {
-        (!IN_ATTEMPT.replace(true)).then_some(Self)
+        // (`then_some` would make one, and drop it, even if it is in one.)
+        (!IN_ATTEMPT.replace(true)).then(|| Self)
     }
 }
 
@@ -114,14 +123,15 @@ pub(super) fn retry_on_conflict<T>(
     let mut tries = 1;
     loop {
         let mut among_others = None;
-        if patient && alone.is_none() {
-            if tries <= TRIES_AMONG_OTHERS {
-                among_others = gate.0.try_read_for(MAX_WAIT_AT_GATE);
-            } else {
-                alone = gate.0.try_write_for(MAX_WAIT_AT_GATE);
+        if tries <= TRIES_AMONG_OTHERS {
+            // Having waited in vain once, it does not wait again until it is to
+            // go alone.
+            if patient {
+                among_others = gate.lock.try_read_for(gate.max_wait);
+                patient = among_others.is_some();
             }
-            // Having waited in vain once, it does not wait again.
-            patient = among_others.is_some() || alone.is_some();
+        } else if tries == TRIES_AMONG_OTHERS + 1 && outermost.is_some() {
+            alone = gate.lock.try_write_for(gate.max_wait);
         }
         let outcome = attempt();
         drop(among_others);
@@ -129,7 +139,10 @@ pub(super) fn retry_on_conflict<T>(
             // The competing commit has already landed (that is what the
             // conflict reports), so the retry can re-read at once.
             Err(EngineError::WriteConflict) if tries < MAX_GUARDED_ATTEMPTS => tries += 1,
-            other => return other,
+            other => {
+                drop(alone);
+                return other;
+            }
         }
     }
 }

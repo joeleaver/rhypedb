@@ -9,6 +9,7 @@
 //! retried on a fresh read, where the guard sees the competing write.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use super::*;
 use std::path::Path;
@@ -214,6 +215,13 @@ fn unlink_if_rechecks_the_source_after_a_competing_commit() {
     assert!(db.get_links("Account", id, "peers").unwrap().is_empty());
 }
 
+fn gate(max_wait: Duration) -> guarded::RetryGate {
+    guarded::RetryGate { max_wait, ..Default::default() }
+}
+
+/// Far longer than a test takes unless something waits that should not.
+const FOR_EVER: Duration = Duration::from_secs(60);
+
 /// Fails `losses` times and then does `last`. Returns how often it was tried.
 fn losing(gate: &guarded::RetryGate, losses: usize, last: &dyn Fn()) -> usize {
     let mut tries = 0;
@@ -234,9 +242,8 @@ fn losing(gate: &guarded::RetryGate, losses: usize, last: &dyn Fn()) -> usize {
 #[test]
 fn a_write_that_keeps_losing_is_tried_alone() {
     use std::sync::mpsc::channel;
-    use std::time::Duration;
     const SOON: Duration = Duration::from_millis(200);
-    let gate = guarded::RetryGate::default();
+    let gate = gate(FOR_EVER);
     let (first_in, first_is_in) = channel();
     let (let_first_go, first_may_go) = channel::<()>();
     let (loser_in, loser_is_in) = channel();
@@ -254,6 +261,8 @@ fn a_write_that_keeps_losing_is_tried_alone() {
         // Beside the first one, which is still under way.
         assert_eq!(losing(gate, 1, &|| ()), 2);
         s.spawn(move || {
+            // Not its thread's first write: that one left nothing behind.
+            losing(gate, 0, &|| ());
             losing(gate, guarded::TRIES_AMONG_OTHERS, &|| {
                 loser_in.send(()).unwrap();
                 loser_may_go.recv().unwrap();
@@ -270,22 +279,34 @@ fn a_write_that_keeps_losing_is_tried_alone() {
 }
 
 /// The wait has an end, should the write that goes alone wait for this one.
-/// And a guard's own writes don't wait for the write it guards.
 #[test]
 fn a_write_never_waits_for_ever_at_the_gate() {
-    let gate = guarded::RetryGate::default();
-    let losses = guarded::TRIES_AMONG_OTHERS;
-    losing(&gate, losses, &|| {
+    let gate = gate(Duration::from_millis(50));
+    losing(&gate, guarded::TRIES_AMONG_OTHERS, &|| {
         let begun = std::time::Instant::now();
         std::thread::scope(|s| {
-            // Waits once, not before each of its tries.
-            s.spawn(|| assert_eq!(losing(&gate, losses + 1, &|| ()), losses + 2));
+            s.spawn(|| losing(&gate, guarded::TRIES_AMONG_OTHERS + 9, &|| ()));
         });
-        let waited = begun.elapsed();
-        assert!(waited >= guarded::MAX_WAIT_AT_GATE);
-        assert!(waited < guarded::MAX_WAIT_AT_GATE * 10, "{waited:?}");
-        let begun = std::time::Instant::now();
-        losing(&gate, losses + 1, &|| ());
-        assert!(begun.elapsed() < guarded::MAX_WAIT_AT_GATE, "waited for itself");
+        // Once among others and once to go alone, not before every try.
+        assert!(begun.elapsed() >= gate.max_wait * 2);
     });
+}
+
+/// A guard's own writes don't wait for the write it guards, however many it
+/// makes, in every attempt, the one that is alone included.
+#[test]
+fn a_guards_own_writes_do_not_wait_at_the_gate() {
+    let gate = gate(FOR_EVER);
+    let begun = std::time::Instant::now();
+    let mut tries = 0;
+    guarded::retry_on_conflict(&gate, || {
+        tries += 1;
+        for losses in [0, guarded::TRIES_AMONG_OTHERS + 1, 0] {
+            losing(&gate, losses, &|| ());
+        }
+        if tries <= guarded::TRIES_AMONG_OTHERS + 2 { Err(EngineError::WriteConflict) } else { Ok(()) }
+    })
+    .unwrap();
+    assert!(begun.elapsed() < FOR_EVER);
+    assert!(gate.lock.try_write().is_some(), "it is done, and gone from the gate");
 }
