@@ -59,15 +59,17 @@ pub(super) fn execute_source(
             } else {
                 plan_filter_scan(db, type_name, predicate, pushed_limit)?
             };
-            if let Some(mut objects) = planned {
+            if let Some(planned) = planned {
+                let mut objects = planned.objects;
                 // Fast-path objects may carry `raw_fields` — if a downstream
                 // step inspects them via `obj.fields`, eagerly populate now.
                 // No-op when raw_fields is None.
                 for obj in &mut objects {
                     obj.ensure_fields_deserialized();
                 }
-                // Charge the narrowed match set against the examined-rows budget.
-                ctx.governor.charge(objects.len() as u64)?;
+                // Charge what the plan read (its candidate rows and the index
+                // keys it counted, not just the matches) against the budget.
+                ctx.governor.charge(planned.rows_read)?;
                 return Ok(QueryOutput::Objects(objects));
             }
             // No index/zone pushdown applied — this is an UNINDEXED full scan, the

@@ -29,6 +29,13 @@
 //!   writers learn of it. Reads carry on throughout. Once a retry succeeds,
 //!   writes resume without any intervention.
 //!
+//! A WAL that a failed commit left bad (see [`crate::wal`]) is an unfinished
+//! flush too, whether or not any memtable holds rows: flushing is what replaces
+//! the WAL, and until it has been replaced nothing may be appended to it.
+//! Retrying can't make a full disk worse: a failed attempt removes what it
+//! wrote, an attempt that got as far as the SST is not repeated, and each
+//! refused write makes one attempt.
+//!
 //! A commit whose own threshold-triggered flush fails has already been
 //! applied, durably, before that flush ran: it is acknowledged, and the
 //! failure is reported to stderr and to the next writer instead.
@@ -38,11 +45,17 @@ use std::sync::atomic::Ordering;
 
 use crate::crash_inject::{self, Site};
 use crate::memtable::MemTable;
-use crate::sst::{SstReader, SstWriter};
+use crate::sst::{SstRanges, SstReader, SstWriter};
 use crate::wal::{FreshWal, Wal};
 use crate::{Error, Result};
 
 use super::{FailPoint, Levels, LsmCore, PausePoint, discard_sst_tmp};
+
+/// What the SST that `frozen` is flushed to carries beside its entries.
+fn ranges_of(frozen: &MemTable) -> Option<SstRanges> {
+    let tombstones = frozen.tombstones();
+    (!tombstones.is_empty()).then_some(SstRanges { tombstones, version_floor: 0 })
+}
 
 impl LsmCore {
     /// Flush the active memtable to a new SST file, after first flushing any
@@ -58,9 +71,11 @@ impl LsmCore {
         self.flush_locked()
     }
 
-    /// Whether a flush failed and none has completed since. Read it while
-    /// holding `flush_lock` (either side): a flush changes it only under
-    /// `flush_lock.write()`.
+    /// Whether a flush failed, or a commit left the WAL bad, and no flush has
+    /// completed since. Read it while holding `flush_lock` (either side): a
+    /// flush changes it only under `flush_lock.write()`. A commit may still set
+    /// it under `flush_lock.read()`, inside the commit critical section, so a
+    /// commit checks it again in there.
     pub(super) fn flush_unfinished(&self) -> bool {
         self.flush_unfinished.load(Ordering::Acquire)
     }
@@ -99,21 +114,28 @@ impl LsmCore {
             );
             return;
         }
-        // Trigger compaction when SSTs pile up. The cost is per-flush
-        // (rare), but it pays back on every read path that probes blooms
-        // and merges across layers. Keeps the read amplification flat.
-        let sst_count = self.levels().ssts.len();
-        if sst_count >= self.config.compact_trigger_ssts {
-            if self.config.background_compaction {
-                self.signal_compaction();
-            } else if let Err(e) = self.compact_tiered() {
-                eprintln!(
-                    "rhypedb: a compaction in {} failed ({e}); it is retried after \
-                     the next flush",
-                    self.config.data_dir.display()
-                );
-            }
+        if self.compaction_due() {
+            self.start_compaction();
         }
+    }
+
+    /// Whether a flush should start a size-tiered compaction: when SSTs pile
+    /// up, or when one has range tombstones, which may by now hide rows in
+    /// older files from every reader. The cost is per-flush (rare), but it
+    /// pays back on every read path that probes blooms and merges across
+    /// layers, and keeps the read amplification flat. Whether anything
+    /// merges is [`pick_run`](super::compaction::pick_run)'s call: under a
+    /// snapshot older than the tombstones nothing does, and its release starts
+    /// another (see [`reclaim`](super::reclaim)).
+    pub(super) fn compaction_due(&self) -> bool {
+        let trigger = self.config.compact_trigger_ssts;
+        if trigger == usize::MAX {
+            // Automatic compaction is off.
+            return false;
+        }
+        let levels = self.levels();
+        let ssts = &levels.ssts;
+        ssts.len() >= trigger || (ssts.len() >= 2 && ssts.iter().any(|s| s.tombstones().is_some()))
     }
 
     /// Flush body, assuming the caller ALREADY holds `flush_lock.write()`.
@@ -121,6 +143,8 @@ impl LsmCore {
     /// must flush WHILE holding the write lock (e.g. `snapshot_to`) calls this
     /// instead of `flush()` to avoid a self-deadlock.
     pub(super) fn flush_locked(&self) -> Result<()> {
+        // The memtable may hold part of a commit: it must reach no SST.
+        self.refuse_if_dead()?;
         // Destructive boundary: this pass writes new SSTs (whose ids could
         // collide with a second writer's) and replaces the shared WAL. Confirm
         // we still own the data dir BEFORE touching either — on a foreign
@@ -137,6 +161,19 @@ impl LsmCore {
         // Until this pass completes, the flush is unfinished: an error below
         // leaves it so, and the next write retries it (see the module docs).
         self.flush_unfinished.store(true, Ordering::Release);
+
+        // The WAL is replaced below. If a failed commit's bytes are still in
+        // it, they go now if they can: the steps before that may fail.
+        //
+        // Every row of the WAL is about to be durable in an SST. Its records
+        // must be too, or a power failure (with `sync_on_commit` off) could
+        // keep an SST with a delete beside a WAL with only an older put of the
+        // key, which replays into a newer source and comes back to life.
+        if let Some(wal) = &self.wal {
+            let mut wal = wal.lock();
+            wal.retry_cut();
+            wal.sync_before_flush();
+        }
 
         // A memtable a failed flush left frozen goes first: it is older than
         // the active one, and its SST must precede the active one's.
@@ -188,14 +225,7 @@ impl LsmCore {
         if self.in_memory {
             return self.flush_frozen_to_memory(frozen);
         }
-        let sst_id = self
-            .next_sst_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let sst_path = self
-            .config
-            .data_dir
-            .join("sst")
-            .join(format!("{sst_id:08}.sst"));
+        let sst_path = self.next_sst_path();
 
         // A failed write (typically ENOSPC) leaves a partial `.sst.tmp`; unlink
         // it on the error path so retries can't stack them up on a full disk.
@@ -210,7 +240,8 @@ impl LsmCore {
             self.config.block_compression,
             frozen.len(),
         )
-        .inspect_err(discard_tmp)?;
+        .inspect_err(discard_tmp)?
+        .with_ranges(ranges_of(frozen));
         for (key, value) in frozen.iter() {
             writer.add(&key, &value).inspect_err(discard_tmp)?;
         }
@@ -250,7 +281,8 @@ impl LsmCore {
             self.config.zone_extractor.clone(),
             self.config.block_compression,
             frozen.len(),
-        )?;
+        )?
+        .with_ranges(ranges_of(frozen));
         for (key, value) in frozen.iter() {
             writer.add(&key, &value)?;
         }

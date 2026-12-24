@@ -103,7 +103,7 @@ impl Fixture {
     }
 
     pub(super) fn pending(&self) -> usize {
-        self.vz.status().pending
+        self.vz.status().unwrap().pending
     }
 
     /// Run the embedding worker until the queue is empty; returns how many
@@ -131,7 +131,7 @@ impl Fixture {
             self.db.field_ids()["Note.embedding"],
         );
         let storage = self.db.storage();
-        storage.get_at(storage.read_snapshot(), &key).unwrap().is_some()
+        storage.get_at(&storage.read_snapshot(), &key).unwrap().is_some()
     }
 
     pub(super) fn take_embedded(&self) -> Vec<String> {
@@ -249,7 +249,7 @@ fn a_write_with_no_vectorizer_attached_is_embedded_by_the_next_one() {
     assert_eq!(f.db.writes_awaiting_vectorizer(), 1);
 
     let next = f.reopen_vectorizer(SDL);
-    assert_eq!(next.status().pending, 1, "the open-time reconcile queued it");
+    assert_eq!(next.status().unwrap().pending, 1, "the open-time reconcile queued it");
     while next.process_pending().unwrap() > 0 {}
     assert_eq!(next.get_state("Note", early, "embedding").unwrap(), VectorState::Indexed);
 }
@@ -345,12 +345,12 @@ type Note {
     assert_eq!(f.pending(), 2, "both fields' jobs were staged");
     f.drain();
     assert_eq!(f.state(id), VectorState::Indexed, "the field it knows is embedded");
-    assert_eq!(f.vz.status().awaiting_reopen, 1, "the one it does not is counted");
+    assert_eq!(f.vz.status().unwrap().awaiting_reopen, 1, "the one it does not is counted");
 
     let next = Fixture::vectorizer_over(&reloaded, WITH_SUMMARY, &f.embedded);
     while next.process_pending().unwrap() > 0 {}
     assert_eq!(next.get_state("Note", id, "title_vec").unwrap(), VectorState::Indexed);
-    assert_eq!(next.status().awaiting_reopen, 0);
+    assert_eq!(next.status().unwrap().awaiting_reopen, 0);
 }
 
 #[test]
@@ -365,3 +365,33 @@ fn a_reloaded_handle_keeps_the_attachment() {
 
 #[path = "auto_vectorize_txn_tests.rs"]
 mod txn;
+
+/// Embedding a batch can take long and reads nothing: the snapshot the texts
+/// were read at must be gone by then, or it would keep compaction from
+/// collecting whatever is overwritten meanwhile.
+#[test]
+fn no_snapshot_is_held_while_a_batch_is_embedded() {
+    struct HoldProbe(Arc<Database>, Arc<Mutex<Vec<(usize, u64)>>>);
+    impl Embedder for HoldProbe {
+        fn embed(&mut self, texts: &[&str]) -> EmbedResult<Vec<Vec<f32>>> {
+            self.1.lock().push(self.0.storage().txn_manager().active_snapshot_stats());
+            Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+        fn model_name(&self) -> &str {
+            "mock"
+        }
+    }
+    let f = Fixture::new(true);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (db, seen) = (Arc::clone(&f.db), Arc::clone(&held));
+    f.vz.set_embedder_loader(move |_, _| {
+        Ok(Box::new(HoldProbe(Arc::clone(&db), Arc::clone(&seen))) as Box<dyn Embedder>)
+    });
+    let note = FieldMap::from([("body".to_string(), Value::String("text".into()))]);
+    f.db.create("Note", note).unwrap();
+    assert_eq!(f.drain(), 1);
+    assert_eq!(*held.lock(), [(0, 0)]);
+}

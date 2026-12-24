@@ -1,8 +1,9 @@
 //! Compaction: merging runs of SSTs (size-tiered or all at once) with version
 //! GC, inline or on the background worker.
 
+use std::io::Write as _;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -14,13 +15,14 @@ use crate::{Error, Result};
 use super::{CompactionState, LsmCore, discard_sst_tmp};
 
 mod high_water;
+mod merge_job;
 
-use high_water::write_merged;
+use merge_job::MergeJob;
 
 impl LsmCore {
     /// Compact ALL SST files into a single new SST (a "major" compaction),
-    /// dropping versions no active transaction can see and tombstones that no
-    /// longer shadow anything.
+    /// dropping versions that no transaction or read in progress can see, and
+    /// tombstones that no longer shadow anything.
     ///
     /// Synchronous: blocks until the merge is done. Acquires
     /// `compaction_mutex` so it serializes against the background worker
@@ -33,7 +35,7 @@ impl LsmCore {
     }
 
     /// Run size-tiered compaction until no run qualifies (see
-    /// [`pick_tiered_run`]). What the automatic trigger does — merges new
+    /// [`pick_run`]). What the automatic trigger does — merges new
     /// data with data of similar size instead of rewriting the whole
     /// database every few flushes (GH #28). Synchronous.
     pub fn compact_tiered(&self) -> Result<()> {
@@ -65,68 +67,34 @@ impl LsmCore {
         // inputs. Confirm data-dir ownership before mutating the SST set.
         self.verify_owner()?;
 
-        // Capture the EXACT set of SSTs being merged from one view of the
-        // sources. `flush()` only ever APPENDS to the SST list, so any SST that
-        // appears after this view is a flush that raced the (lock-free) merge
-        // below and carries committed data we must NEITHER merge NOR delete.
-        // The run is CONTIGUOUS in the oldest→newest order, so the merged
-        // output can take its place without reordering shadowing between files.
-        let (inputs, bottommost, min_snapshot) = {
-            let levels = self.levels();
-            let ssts = &levels.ssts;
-            let run = match scope {
-                CompactionScope::All if ssts.len() >= 2 => 0..ssts.len(),
-                CompactionScope::All => return Ok(false),
-                CompactionScope::Tiered => {
-                    let sizes: Vec<u64> = ssts.iter().map(|s| s.file_size()).collect();
-                    match pick_tiered_run(&sizes, self.config.compact_trigger_ssts) {
-                        Some(run) => run,
-                        None => return Ok(false),
-                    }
-                }
-            };
-            // No SST older than the run: a tombstone at the run's floor then
-            // shadows nothing and can go.
-            let bottommost = run.start == 0;
-            let inputs: Vec<Arc<SstReader>> = ssts[run].to_vec();
-            (inputs, bottommost, self.txn_manager.min_active_snapshot())
+        let Some(job) = self.plan_merge(scope)? else {
+            return Ok(false);
         };
-        let merged_paths: Vec<PathBuf> = inputs.iter().map(|s| s.path().to_path_buf()).collect();
         if self.in_memory {
-            return self.compact_in_memory(inputs, merged_paths, bottommost, min_snapshot);
+            return self.compact_in_memory(job);
         }
 
-        let sst_id = self
-            .next_sst_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let sst_path = self
-            .config
-            .data_dir
-            .join("sst")
-            .join(format!("{sst_id:08}.sst"));
+        let sst_path = self.next_sst_path();
 
         // Compaction writes the WHOLE merged SST before unlinking any input, so
         // on a full disk it fails mid-write. Unlink the partial `.sst.tmp` on
         // that error path — otherwise each retry (the background worker
         // re-triggers) strands another one until a restart's open-time sweep.
         let discard_tmp = |_: &Error| discard_sst_tmp(&sst_path);
-        let key_bound: usize = inputs.iter().map(|s| s.max_entry_count()).sum();
         let mut writer = SstWriter::new_with_key_bound(
             &sst_path,
             self.config.zone_extractor.clone(),
             self.config.block_compression,
-            key_bound,
+            job.key_bound(),
         )
-        .inspect_err(discard_tmp)?;
+        .inspect_err(discard_tmp)?
+        .with_ranges(job.output_ranges());
 
         // Fallible walks: a corrupt block ABORTS the compaction (propagated up)
         // BEFORE the merged SST is published and the inputs are deleted —
         // preserving the inputs. A silently-stopping walk would truncate the
         // merge and then the inputs would be unlinked = permanent data loss.
-        let mut merge = KWayMerge::new(&inputs).inspect_err(discard_tmp)?;
-        let mut gc = VersionGc::new(min_snapshot, bottommost);
-        write_merged(&mut merge, &mut gc, |key, value| writer.add(key, value)).inspect_err(discard_tmp)?;
-        drop(merge);
+        job.write_entries(&mut writer).inspect_err(discard_tmp)?;
 
         let meta = writer.finish().inspect_err(discard_tmp)?;
         // CRASH BOUNDARY: merged SST published on disk, but the manifest still
@@ -137,11 +105,12 @@ impl LsmCore {
         // Release our handles on the inputs before they can be deleted: once
         // no `Arc` remains, their mappings are unmapped (and on platforms that
         // refuse to delete a mapped file, the delete can succeed).
-        drop(inputs);
+        let keep_empty = job.keeps_empty_output();
+        let merged_paths = job.into_paths();
 
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
         let mut retire = merged_paths.clone();
-        let new_reader = if meta.entry_count == 0 {
+        let new_reader = if meta.entry_count == 0 && !keep_empty {
             // Everything we merged was compacted away: the empty output is
             // never named, and goes with the inputs.
             retire.push(sst_path.clone());
@@ -179,32 +148,24 @@ impl LsmCore {
     }
 
     /// The in-memory body of [`compact_inner`](Self::compact_inner): the same
-    /// k-way merge and version GC, into an SST held as bytes, spliced in where
+    /// merge, into an SST held as bytes, spliced in where
     /// the run was. The inputs are freed when their last reader lets go.
-    fn compact_in_memory(
-        &self,
-        inputs: Vec<Arc<SstReader>>,
-        merged_paths: Vec<PathBuf>,
-        bottommost: bool,
-        min_snapshot: u64,
-    ) -> Result<bool> {
+    fn compact_in_memory(&self, job: MergeJob) -> Result<bool> {
         let sst_id = self
             .next_sst_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let key_bound: usize = inputs.iter().map(|s| s.max_entry_count()).sum();
         let mut writer = SstWriter::new_in_memory(
             format!("{sst_id:08}.sst"),
             self.config.zone_extractor.clone(),
             self.config.block_compression,
-            key_bound,
-        )?;
-        let mut merge = KWayMerge::new(&inputs)?;
-        let mut gc = VersionGc::new(min_snapshot, bottommost);
-        write_merged(&mut merge, &mut gc, |key, value| writer.add(key, value))?;
-        drop(merge);
+            job.key_bound(),
+        )?
+        .with_ranges(job.output_ranges());
+        job.write_entries(&mut writer)?;
         let (meta, reader) = writer.finish_in_memory()?;
+        let output = (meta.entry_count > 0 || job.keeps_empty_output()).then(|| Arc::new(reader));
+        let merged_paths = job.into_paths();
         let merged: HashSet<&Path> = merged_paths.iter().map(|p| p.as_path()).collect();
-        let output = (meta.entry_count > 0).then(|| Arc::new(reader));
         self.publish_levels(|levels| levels.with_run_replaced(&merged, output));
         Ok(true)
     }
@@ -218,6 +179,9 @@ pub(super) fn compaction_worker(
     state: Arc<(parking_lot::Mutex<CompactionState>, parking_lot::Condvar)>,
     weak: std::sync::Weak<LsmCore>,
 ) {
+    // The last compaction error logged, so a failure that repeats on every
+    // signal is logged once.
+    let mut last_error: Option<String> = None;
     loop {
         // Phase A: wait for work. Block on the condvar until something
         // sets `pending` or `shutdown`. Coalescing falls out for free —
@@ -225,7 +189,16 @@ pub(super) fn compaction_worker(
         // collapse to one `pending = true`.
         let mut guard = state.0.lock();
         while !guard.pending && !guard.shutdown {
-            state.1.wait(&mut guard);
+            // While a range tombstone is pinned by a snapshot, check now and
+            // then whether a release has freed it (see `super::reclaim`).
+            let pinned = weak.upgrade().is_some_and(|lsm| lsm.tombstones_pinned());
+            if !pinned {
+                state.1.wait(&mut guard);
+            } else if state.1.wait_for(&mut guard, super::reclaim::RECHECK).timed_out()
+                && weak.upgrade().is_some_and(|lsm| lsm.take_due_reclaim())
+            {
+                guard.pending = true;
+            }
         }
         if guard.shutdown {
             break;
@@ -245,14 +218,36 @@ pub(super) fn compaction_worker(
                 }
             }
             let _outer_guard = lsm.compaction_mutex.lock();
-            // Errors are logged (best-effort) but don't kill the worker —
-            // an SST write failure on one cycle shouldn't prevent us from
-            // trying again on the next signal.
             // Size-tiered, repeated while a run qualifies (one merge can
-            // complete the next tier). Stop early on shutdown.
+            // complete the next tier). Stop early on shutdown. An error is
+            // logged, once until it changes, and doesn't stop the worker: a
+            // failed write is tried again on the next signal. (A damaged input
+            // fails every time; its file stays, see "A damaged data file" in
+            // the operations docs.)
             let mut merged = false;
-            while let Ok(true) = lsm.compact_inner(CompactionScope::Tiered) {
-                merged = true;
+            loop {
+                match lsm.compact_inner(CompactionScope::Tiered) {
+                    Ok(true) => (merged, last_error) = (true, None),
+                    Ok(false) => {
+                        last_error = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if last_error.as_ref() != Some(&e) {
+                            // Not `eprintln!`: it panics on a closed stderr,
+                            // and the worker must live on to mark itself idle.
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "rhypedb: a compaction in {} failed ({e}); it is retried after \
+                                 the next flush",
+                                lsm.config.data_dir.display()
+                            );
+                            last_error = Some(e);
+                        }
+                        break;
+                    }
+                }
                 if state.0.lock().shutdown {
                     break;
                 }
@@ -281,7 +276,7 @@ pub(super) fn compaction_worker(
 pub(super) enum CompactionScope {
     /// Every SST into one (explicit `compact()`).
     All,
-    /// A contiguous run of similarly-sized SSTs ([`pick_tiered_run`]).
+    /// A contiguous run of similarly-sized SSTs ([`pick_run`]).
     Tiered,
 }
 
@@ -305,23 +300,46 @@ const MAX_SSTS_FACTOR: usize = 8;
 /// files wins. Merging new data with data of similar size keeps the cost of
 /// a compaction proportional to the data being merged, not to the database
 /// (GH #28: merging everything rewrote a 275 MB file every 16 MB of writes).
-pub(super) fn pick_tiered_run(sizes: &[u64], min_merge: usize) -> Option<std::ops::Range<usize>> {
+///
+/// Where the next older file is too big, `reaches(run)` may still take the run
+/// further back: to the start of the nearest older files that the run's range
+/// tombstones hide at least half of, so that the merge frees at least half of
+/// what it adds. A tombstone is tiny beside the rows it hides; by size alone
+/// it would reach them only once as much new data had been written as it
+/// deleted. The hidden rows need not be next to the tombstones: under time-
+/// ordered keys, a purge of the oldest keys hides rows of the oldest file only.
+/// Such a run needs no `min_merge` files: two will do, as that merge is how
+/// the deleted rows go. (After a long-held snapshot is released, the
+/// tombstones written meanwhile may all be in one small file, merged by
+/// ordinary tiering, beside the one file holding their rows.) `reaches` is
+/// asked about a growing run, for each `end` from the newest down.
+pub(super) fn pick_run(
+    sizes: &[u64],
+    min_merge: usize,
+    mut reaches: impl FnMut(std::ops::Range<usize>) -> Option<usize>,
+) -> Option<std::ops::Range<usize>> {
     let min_merge = min_merge.max(2);
     let n = sizes.len();
-    if n < min_merge {
-        return None;
-    }
     for end in (0..n).rev() {
-        if end + 1 < min_merge {
-            break;
-        }
         let mut start = end;
         let mut sum = sizes[end];
-        while start > 0 && sizes[start - 1] <= sum.saturating_mul(TIER_SIZE_RATIO) {
-            start -= 1;
-            sum = sum.saturating_add(sizes[start]);
+        let mut reclaims = false;
+        while start > 0 {
+            let older = start - 1;
+            let next = if sizes[older] <= sum.saturating_mul(TIER_SIZE_RATIO) {
+                older
+            } else if let Some(to) = reaches(start..end + 1) {
+                debug_assert!(to < start);
+                reclaims = true;
+                to
+            } else {
+                break;
+            };
+            sum = sizes[next..start].iter().fold(sum, |sum, &s| sum.saturating_add(s));
+            start = next;
         }
-        if end + 1 - start >= min_merge {
+        let len = end + 1 - start;
+        if len >= min_merge || (reclaims && len >= 2) {
             return Some(start..end + 1);
         }
     }
@@ -390,18 +408,18 @@ impl<'a> KWayMerge<'a> {
 ///
 /// Per user key, entries arrive newest version first (the version is stored
 /// bit-complemented). Keep every version down to AND INCLUDING the "floor" —
-/// the newest version `<= min_snapshot`, the value the OLDEST active reader
+/// the newest version `<= gc_horizon`, the value the OLDEST active reader
 /// still sees; every version strictly older than the floor is invisible to all
-/// readers and is dropped. (Keeping only "latest + versions >= min_snapshot"
-/// would wrongly drop a floor STRICTLY BELOW min_snapshot, stranding a
-/// long-lived reader.) With no active reader, min_snapshot is u64::MAX and
-/// this collapses to "keep only the latest".
+/// readers and is dropped. (Keeping only "latest + versions >= gc_horizon"
+/// would wrongly drop a floor STRICTLY BELOW gc_horizon, stranding a
+/// long-lived reader.) With no active reader, `gc_horizon` is the visible
+/// version and this collapses to "keep only the latest".
 ///
 /// When the merge is bottommost (no older SST outside it), a floor that is a
 /// TOMBSTONE shadows nothing any reader can see, so it is dropped too
-/// ([`Verdict::DropErased`]). The merge loop ([`high_water::write_merged`])
-/// still keeps one such tombstone per object type, the highest id's, so the
-/// store never forgets an object id it handed out.
+/// ([`Verdict::DropErased`]). The merge still keeps one such tombstone per
+/// object type, the highest id's, so the store never forgets an object id it
+/// handed out (see [`high_water`]).
 ///
 /// A key's entries are NOT always adjacent: internal keys are compared as raw
 /// bytes, so a key extending `K` with 0xFF bytes can sort between two of K's
@@ -411,7 +429,7 @@ impl<'a> KWayMerge<'a> {
 /// previous key, which would re-emit K's older versions as if new (and
 /// resurrect a deleted value once its tombstone is dropped).
 pub(super) struct VersionGc {
-    min_snapshot: u64,
+    gc_horizon: u64,
     bottommost: bool,
     open: Vec<OpenKey>,
     spare: Vec<Vec<u8>>,
@@ -434,14 +452,14 @@ pub(super) enum Verdict {
     Drop,
     /// Drop it: the floor of a bottommost merge is a tombstone, and no newer
     /// version of its key was kept, so the key leaves the output entirely.
-    /// The one drop that erases a key from the store.
+    /// The merge gives the same verdict for an entry a range tombstone hides.
     DropErased,
 }
 
 impl VersionGc {
-    pub(super) fn new(min_snapshot: u64, bottommost: bool) -> Self {
+    pub(super) fn new(gc_horizon: u64, bottommost: bool) -> Self {
         Self {
-            min_snapshot,
+            gc_horizon,
             bottommost,
             open: Vec::new(),
             spare: Vec::new(),
@@ -499,7 +517,7 @@ impl VersionGc {
         if key.floor_kept {
             return Verdict::Drop;
         }
-        if version <= self.min_snapshot {
+        if version <= self.gc_horizon {
             key.floor_kept = true;
             if is_tombstone && self.bottommost {
                 return if key.kept_any {

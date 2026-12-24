@@ -436,13 +436,15 @@ fn guard_rejection(plan: &Plan<'_>, gate: Option<&WriteGate<'_>>, id: u64, index
     EngineError::TransactionGuardRejected { op: index }.into()
 }
 
-/// `obj`, unless the read rule hides it from the principal.
+/// `obj`, unless the read rule hides it from the principal. A rule that can't
+/// be decided, because a read it makes fails, hides it too: the transaction is
+/// committed by now, so it must not be reported as failed.
 fn readable(ctx: &ExecContext<'_>, obj: Object) -> Option<Object> {
     if ctx.rules.is_none() {
         return Some(obj);
     }
     let mut one = vec![obj];
-    crate::authz::filter_read(ctx, &mut one);
+    crate::authz::filter_read(ctx, &mut one).ok()?;
     one.pop()
 }
 

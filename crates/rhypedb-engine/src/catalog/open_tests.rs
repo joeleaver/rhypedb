@@ -185,9 +185,9 @@ fn reopen_unchanged_schema_does_not_change_catalog_state() {
     let storage = open_lsm(&dir);
     let schema = bench_like_schema();
     let _ = load_or_initialize(&storage, &schema, false).unwrap();
-    let snap1 = storage.read_snapshot();
+    let snap1 = storage.txn_manager().current_version();
     let _ = load_or_initialize(&storage, &schema, false).unwrap();
-    let snap2 = storage.read_snapshot();
+    let snap2 = storage.txn_manager().current_version();
     // No additional commit happened on the no-op reopen.
     assert_eq!(snap1, snap2);
 }
@@ -217,15 +217,15 @@ fn digest_mismatch_triggers_reconcile_and_self_corrects_digest() {
 
     let snap = storage.read_snapshot();
     let stored = storage
-        .get_at(snap, &KeyBuilder::catalog_digest())
+        .get_at(&snap, &KeyBuilder::catalog_digest())
         .unwrap()
         .unwrap();
     assert_eq!(stored.as_ref(), &compute_schema_digest(&schema)[..]);
 
     // And the next open after that takes the fast path.
-    let snap_before = storage.read_snapshot();
+    let snap_before = storage.txn_manager().current_version();
     let _ = load_or_initialize(&storage, &schema, false).unwrap();
-    let snap_after = storage.read_snapshot();
+    let snap_after = storage.txn_manager().current_version();
     assert_eq!(snap_before, snap_after);
 }
 

@@ -158,7 +158,7 @@ A data directory is self-contained. After running, `/var/lib/rhypedb` contains:
 | --- | --- |
 | `sst/` | LSM-tree sorted-string-table files (the bulk of the data), and `MANIFEST`, which records the live ones and the ones a compaction superseded (see [SST manifest](#sst-manifest)). |
 | `wal.log` | Write-ahead log for durability between flushes. |
-| `wal.log.tmp` | Present only briefly: the empty WAL a flush writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
+| `wal.log.tmp` | Present only briefly: the new WAL that a flush, or opening a store, writes before renaming it over `wal.log`. One left by a failed flush or a crash is removed at the next open; older releases ignore it. |
 | `schema.rhype` | The schema (written here by `restore`/`import`; the server otherwise reads `--schema`). |
 | `hnsw_<field>.bin` | Persisted HNSW vector index, one per indexed `Vector` field. Rebuilt from the raw vectors if missing or stale. |
 | `LOCK` | The single-writer advisory lock (see below). It also carries the token that tells the SST manifest whether anything else has opened the directory since it was written. |
@@ -221,6 +221,15 @@ Obsolete SSTs are deleted as soon as possible, so one is left only when a delete
 was refused or the process stopped right after a compaction; the open-time log
 and `sst/MANIFEST` (`obsolete` lines) show any that remain.
 
+**Range deletes rule out rolling back.** This concerns programs that embed the
+`rhypedb-storage` crate and call `LsmTree::delete_range`; the rhypedb server does
+not. Once a store has committed its first range delete, releases without range
+deletes refuse to open it (`SST corrupted: unsupported version`), and so they do a
+backup of it, for good, even after compaction has dropped every trace of the
+deletion. They would otherwise take the deletion in the write-ahead log for
+damage and drop every commit from there on. A store that has never deleted a range
+can be rolled back as before.
+
 **Copying a data directory.** Copy it whole, with `LOCK`, preserving modification
 times (`cp -a`, `rsync -a`), or use [backups](backup-recovery.md).
 
@@ -274,6 +283,35 @@ because the disk is full, no acknowledged write is lost or hidden:
 - Once there is space again (or the I/O fault is fixed), the next write's retry
   succeeds and writes carry on. No restart is needed.
 
+### When a write to the WAL fails
+
+A commit is acknowledged once its record is in `wal.log` (and synced, unless
+`--no-sync` is set). If writing or syncing the record fails, because the disk is
+full or broken, the write returns the I/O error and:
+
+- Its bytes are cut off the end of `wal.log` before the error is returned, so the
+  write never takes effect, not even after a restart. Writes acknowledged before
+  and after it are safe, and reads keep working. One exception, with
+  `--no-sync`: those writes were acknowledged without a sync, and after a failed
+  sync the kernel may have dropped them from `wal.log`. They are then only in
+  memory until the next successful flush, and a crash of the process before then
+  loses them. No code can prevent that; it is the price of `--no-sync`.
+- After a failed *sync*, `wal.log` can't be trusted any more, since the kernel may
+  have dropped data it could not write. The next write first replaces the file by
+  flushing the memtable, and fails if that fails, as described above. Writes
+  resume by themselves once the disk has space or works again.
+- If the bytes can be neither cut off nor the file replaced, the error says that
+  **the outcome of this commit is unknown**. The write is not visible now, but may
+  be after a restart. No other write is accepted until the file has been
+  replaced, so once one succeeds the failed write is gone for good. If the server
+  restarts before that, check whether the write is there before repeating it.
+
+Opening a store first copies a `wal.log` that holds records to a new, synced file
+and renames that into place. A process that died may have left records that never
+reached the disk, and nothing may be acknowledged behind those. If the copy fails
+(the disk is full, say), the store still opens for reads, with a line on stderr,
+and the first write replaces the file or is refused.
+
 ## Authentication
 
 The data-plane endpoints (`POST /query`, `GET /status`, `GET /health`, `GET /schema`) are **open** — put them behind your own network boundary or proxy as needed.
@@ -316,6 +354,14 @@ curl -s -X POST http://127.0.0.1:4200/admin/compact \
 { "flush_ok": true, "flush_ms": 50, "compact_ok": true, "compact_ms": 200 }
 ```
 
+**A damaged data file.** A read that meets a damaged block of an SST returns an error naming the file in `sst/` and the block (`SST corrupted: 00000042.sst, block 3: …`; the path is left out because clients can see the error), never a result with rows missing. Compaction reads all of its input files, so it stops at a damaged one, keeps every input, and fails the same way on every retry. The server logs the failure once (`rhypedb: a compaction in … failed`), and `POST /admin/compact` answers `"compact_ok": false` with the error in `compact_error`. Because nothing is merged while that file is an input, the number of files in `sst/` keeps growing with each flush, and reads slow down as it does. To recover:
+
+1. Read the file's name from the error.
+2. Stop the server, and restore the data directory from a backup taken before the damage (see [Backup & Recovery](backup-recovery.md)). Checksums for SST files are planned (#135), so today the damage is found when a read meets it, not when the file is written or opened.
+3. If there is no backup, keep a copy of the whole data directory before you change anything, and don't delete the damaged file: it holds rows that no other file has. Report the error to the maintainers.
+
+A damage found when the file is opened (its footer, index, filter, zone map, or last block) stops the server from starting, with the same kind of error.
+
 **Opening a large database.** Each data file records which object ids it holds, so startup rebuilds its set of live objects from those small records without reading object data. Files written by versions before 2026-11 lack the record. For those files, startup walks their object keys instead, which pages in roughly half of their object bytes on every open. A compaction rewrites them in the current format, after which opens stay fast; one `POST /admin/compact` (or `compact()` when embedding) converts an older data directory in one go.
 
 ## Upgrading relation copies
@@ -338,7 +384,7 @@ The pass runs in small batches alongside normal traffic and is safe to interrupt
 ## Monitoring
 
 - **`GET /health`** — liveness. Returns `200 OK` with a short status string.
-- **`GET /status`** — operational snapshot: active subscriptions, pending embeddings, per-index vector counts, the embedding model's load state (`model_loaded`, `model_error`) and the [cross-encoder](vectors.md#cross-encoder-reranking)'s own load state (`reranker_loaded`, `reranker_error` — always present; both stay `false`/`null` while the cross-encoder is off) — see [Embedding pipeline settings](vectors.md#embedding-pipeline-settings) — and — when the schema has `@fulltext` fields — a `fulltext` block: `building` (fields whose index is still being backfilled), `failed` (background index tasks that hit an error — the next restart retries them), and per-field `indexes` entries with `state` (`building` / `built`, or `dropping` for a field whose directive was removed and whose rows are still being swept), `generation`, `documents` (indexed documents), and backfill progress `indexed` / `total`.
+- **`GET /status`** — operational snapshot: active subscriptions, pending embeddings, per-index vector counts, the embedding model's load state (`model_loaded`, `model_error`) and the [cross-encoder](vectors.md#cross-encoder-reranking)'s own load state (`reranker_loaded`, `reranker_error` — always present; both stay `false`/`null` while the cross-encoder is off) — see [Embedding pipeline settings](vectors.md#embedding-pipeline-settings) — and — when the schema has `@fulltext` fields — a `fulltext` block: `building` (fields whose index is still being backfilled), `failed` (background index tasks that hit an error — the next restart retries them), and per-field `indexes` entries with `state` (`building` / `built`, or `dropping` for a field whose directive was removed and whose rows are still being swept), `generation`, `documents` (indexed documents), and backfill progress `indexed` / `total`. If the storage could not be read (a damaged data file, for example), `storage_error` says why, and the numbers that needed it are `null`: alert on it.
 - **`GET /schema`** — live schema introspection (JSON + canonical SDL) for tooling and typed-client codegen. See the [API reference](api-reference.md#get-schema).
 
 ```bash

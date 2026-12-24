@@ -4,11 +4,13 @@ use bytes::Bytes;
 use rhypedb_engine::database::Database;
 use rhypedb_engine::object::Object;
 use rhypedb_engine::vectorizer::Vectorizer;
+use rhypedb_engine::{EngineError, EngineResult};
 
 use crate::ast::*;
 use crate::error::{QueryError, QueryResult};
 use crate::governor::Governor;
 
+mod and_driver;
 mod id_set;
 mod mutate;
 mod ordered;
@@ -269,7 +271,7 @@ fn finish(ctx: &ExecContext<'_>, mut result: QueryOutput) -> QueryResult<QueryOu
             // ceiling before paying the per-id `get` to materialize it.
             ctx.governor.check_result_rows(ids.len())?;
             ctx.governor.charge(ids.len() as u64)?;
-            result = QueryOutput::Objects(materialize_ids(ctx.db, &type_name, &ids));
+            result = QueryOutput::Objects(materialize_ids(ctx.db, &type_name, &ids)?);
         }
         QueryOutput::IdSetWithFields { type_name, items } => {
             // Terminal materialize: ignore the carried raw bytes (would only
@@ -278,7 +280,7 @@ fn finish(ctx: &ExecContext<'_>, mut result: QueryOutput) -> QueryResult<QueryOu
             ctx.governor.check_result_rows(items.len())?;
             ctx.governor.charge(items.len() as u64)?;
             let ids: Vec<u64> = items.into_iter().map(|(id, _)| id).collect();
-            result = QueryOutput::Objects(materialize_ids(ctx.db, &type_name, &ids));
+            result = QueryOutput::Objects(materialize_ids(ctx.db, &type_name, &ids)?);
         }
         _ => {}
     }
@@ -299,7 +301,7 @@ fn finish(ctx: &ExecContext<'_>, mut result: QueryOutput) -> QueryResult<QueryOu
             QueryOutput::Scored(r) => ctx.governor.charge(r.len() as u64)?,
             _ => {}
         }
-        result = crate::authz::apply_read_filter(ctx, result);
+        result = crate::authz::apply_read_filter(ctx, result)?;
         ctx.governor.check_exhausted()?;
     }
 
@@ -459,8 +461,18 @@ fn source_type_name(source: &Source) -> Option<String> {
 /// straight from LSM to the TCP response. Consumers that read `obj.fields`
 /// (Filter predicate, HTTP/JSON path) call `ensure_fields_deserialized`
 /// first.
-fn materialize_ids(db: &Database, type_name: &str, ids: &[u64]) -> Vec<Object> {
-    db.get_many_lazy(type_name, ids).unwrap_or_default()
+fn materialize_ids(db: &Database, type_name: &str, ids: &[u64]) -> QueryResult<Vec<Object>> {
+    Ok(db.get_many_lazy(type_name, ids)?)
+}
+
+/// The object a point read found, or `None` if there is none (any more). Any
+/// other failure is an error: it must not pass for a missing object.
+pub(crate) fn if_found(read: EngineResult<Object>) -> QueryResult<Option<Object>> {
+    match read {
+        Ok(object) => Ok(Some(object)),
+        Err(EngineError::ObjectNotFound { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn extract_objects(output: QueryOutput) -> QueryResult<Vec<Object>> {

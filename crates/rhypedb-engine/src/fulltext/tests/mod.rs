@@ -100,7 +100,7 @@ fn state_of(db: &Database, field: &str) -> crate::fulltext::BuildState {
 fn markers(db: &Database) -> Vec<((u64, u64), crate::fulltext::build::BuildMarker)> {
     let snap = db.storage().read_snapshot();
     db.storage()
-        .scan_prefix_at(snap, &KeyBuilder::catalog_fulltext_marker_prefix())
+        .scan_prefix_at(&snap, &KeyBuilder::catalog_fulltext_marker_prefix())
         .unwrap()
         .into_iter()
         .map(|(k, v)| {
@@ -161,8 +161,8 @@ fn raw_rows(db: &Database, field: &str) -> (usize, usize) {
     let (mut postings, mut docs) = (0, 0);
     for layout in FulltextLayout::ALL {
         let [p, d] = layout.all_generations_prefixes(type_id, field_id);
-        postings += db.storage().scan_prefix_at(snap, &p).unwrap().len();
-        docs += db.storage().scan_prefix_at(snap, &d).unwrap().len();
+        postings += db.storage().scan_prefix_at(&snap, &p).unwrap().len();
+        docs += db.storage().scan_prefix_at(&snap, &d).unwrap().len();
     }
     (postings, docs)
 }

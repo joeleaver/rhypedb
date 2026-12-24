@@ -15,6 +15,8 @@ use bytes::Bytes;
 
 use super::LsmTree;
 use crate::Result;
+use crate::range_delete::ReadAt;
+use crate::snapshot::ReadSnapshot;
 
 /// One bounded, tombstone-aware step of a resumable range scan
 /// (`LsmTree::scan_chunk_raw`). Built for chunked work that must walk an
@@ -28,7 +30,8 @@ pub struct ChunkScan {
     /// straddles a run of tombstones.
     pub live: Vec<(Bytes, Bytes)>,
     /// Highest RAW user key visited this chunk, INCLUDING tombstones. `None`
-    /// iff no key — live or tombstoned — exists at/after the start point
+    /// iff no key — live or tombstoned, not counting keys skipped because a
+    /// range delete hides them (see `visited`) — exists at/after the start point
     /// within `prefix` (the range is exhausted). A resumable caller advances
     /// its cursor to this key so a tombstone run longer than `max_distinct`
     /// cannot strand live keys beyond it (which a `scan_from_at_limited`
@@ -42,12 +45,14 @@ pub struct ChunkScan {
     pub more: bool,
     /// RAW keys taken this chunk, live AND tombstoned (`>= live.len()`). A
     /// caller that budgets work must charge this, not `live.len()`: a long
-    /// tombstone run is real merge work that yields no live rows.
+    /// tombstone run is real merge work that yields no live rows. Of a run of
+    /// keys that one range delete hides, each source reports at most the first
+    /// two and seeks past the rest, which are neither read nor counted.
     pub visited: usize,
 }
 impl LsmTree {
     /// Bounded prefix scan: the first `max_live` LIVE user keys under
-    /// `prefix` (each at its latest version visible at `version`), ascending.
+    /// `prefix` (each at its latest version visible at `snapshot`), ascending.
     /// Built for `LIMIT N` push-down on secondary indexes, whose keys sort by
     /// (encoded value, object id).
     ///
@@ -58,11 +63,11 @@ impl LsmTree {
     /// never the whole prefix (see [`LsmTree::scan_from_at_limited`]).
     pub fn scan_prefix_at_limited(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         max_live: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_from_at_limited(version, prefix, prefix, max_live)
+        self.scan_from_at_limited(snapshot, prefix, prefix, max_live)
     }
 
     /// Seek-then-scan bounded range scan: the first `max_live` LIVE user keys
@@ -81,7 +86,7 @@ impl LsmTree {
     /// O(log run) steps rather than one tiny step per tombstone.
     pub fn scan_from_at_limited(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         start_user_key: &[u8],
         max_live: usize,
@@ -93,7 +98,7 @@ impl LsmTree {
         let mut start = Bytes::copy_from_slice(start_user_key);
         let mut window = max_live;
         loop {
-            let chunk = self.scan_chunk_raw(version, prefix, &start, window)?;
+            let chunk = self.scan_chunk_raw(snapshot, prefix, &start, window)?;
             let met_tombstones = chunk.visited - chunk.live.len();
             let missing = max_live - out.len();
             out.extend(chunk.live.into_iter().take(missing));
@@ -127,7 +132,7 @@ impl LsmTree {
     /// debug-build guard that enforces it.
     pub fn scan_chunk_raw(
         &self,
-        version: u64,
+        snapshot: &ReadSnapshot,
         prefix: &[u8],
         start_user_key: &[u8],
         max_distinct: usize,
@@ -140,6 +145,7 @@ impl LsmTree {
                 visited: 0,
             });
         }
+        let version = snapshot.version();
         let mut merged: std::collections::BTreeMap<Bytes, Option<Bytes>> =
             std::collections::BTreeMap::new();
         // A source is "saturated" when it returns a full `max_distinct`
@@ -147,8 +153,10 @@ impl LsmTree {
         let mut source_saturated = false;
 
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
         for sst in view.ssts.iter() {
-            let rows = sst.scan_from_max(prefix, start_user_key, version, max_distinct);
+            let rows = sst.scan_from_max(prefix, start_user_key, at, max_distinct)?;
             source_saturated |= rows.len() == max_distinct;
             for (key, value) in rows {
                 merged.insert(key, value);
@@ -156,7 +164,7 @@ impl LsmTree {
         }
 
         for mt in view.immutables.iter() {
-            let rows = mt.scan_from_max(prefix, start_user_key, version, max_distinct);
+            let rows = mt.scan_from_max(prefix, start_user_key, at, max_distinct);
             source_saturated |= rows.len() == max_distinct;
             for (key, value) in rows {
                 merged.insert(key, value);
@@ -165,7 +173,7 @@ impl LsmTree {
 
         let rows = view
             .active
-            .scan_from_max(prefix, start_user_key, version, max_distinct);
+            .scan_from_max(prefix, start_user_key, at, max_distinct);
         source_saturated |= rows.len() == max_distinct;
         for (key, value) in rows {
             merged.insert(key, value);
@@ -184,7 +192,9 @@ impl LsmTree {
         // keys, so every key in the true global smallest-`max_distinct` is
         // present: a key with < `max_distinct` keys below it across all
         // sources has < `max_distinct` keys below it in whichever source
-        // holds it, so it sits inside that source's returned window.
+        // holds it, so it sits inside that source's returned window. (A key a
+        // source left out as hidden by a range delete is deleted in every
+        // source not newer, so leaving it out changes no other key's fate.)
         let mut high_water: Option<Bytes> = None;
         let mut live: Vec<(Bytes, Bytes)> = Vec::new();
         let mut visited = 0usize;

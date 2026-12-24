@@ -36,17 +36,17 @@ fn assert_v5_v6_parity(
     assert_eq!(r6.version, SST_VERSION_COMPRESSED);
 
     // Full iteration order + values.
-    let i5: Vec<_> = r5.iter().collect();
-    let i6: Vec<_> = r6.iter().collect();
-    assert_eq!(i5, i6, "iter() mismatch");
+    let i5: Vec<_> = r5.entry_cursor().map(Result::unwrap).collect();
+    let i6: Vec<_> = r6.entry_cursor().map(Result::unwrap).collect();
+    assert_eq!(i5, i6, "entry_cursor() mismatch");
 
     assert_eq!(
         r5.max_version().unwrap(),
         r6.max_version().unwrap(),
         "max_version mismatch"
     );
-    assert_eq!(r5.first_user_key, r6.first_user_key, "first_user_key");
-    assert_eq!(r5.last_user_key, r6.last_user_key, "last_user_key");
+    assert_eq!(r5.first_key, r6.first_key, "first_key");
+    assert_eq!(r5.last_key, r6.last_key, "last_key");
 
     // Exact-key get for every entry.
     for (k, _) in entries {
@@ -79,21 +79,21 @@ fn assert_v5_v6_parity(
     for p in prefixes {
         for &ver in versions {
             assert_eq!(
-                r5.scan_prefix(p, ver),
-                r6.scan_prefix(p, ver),
+                r5.scan_prefix(p, ver).unwrap(),
+                r6.scan_prefix(p, ver).unwrap(),
                 "scan_prefix({p:?}, {ver})"
             );
             assert_eq!(
-                r5.scan_prefix_max(p, ver, 3),
-                r6.scan_prefix_max(p, ver, 3),
+                r5.scan_prefix_max(p, ver, 3).unwrap(),
+                r6.scan_prefix_max(p, ver, 3).unwrap(),
                 "scan_prefix_max({p:?}, {ver})"
             );
         }
     }
     for &ver in versions {
         assert_eq!(
-            r5.multi_scan_prefix_versioned(&pref_refs, ver),
-            r6.multi_scan_prefix_versioned(&pref_refs, ver),
+            r5.multi_scan_prefix_versioned(&pref_refs, ver).unwrap(),
+            r6.multi_scan_prefix_versioned(&pref_refs, ver).unwrap(),
             "multi_scan_prefix_versioned @ {ver}"
         );
     }
@@ -206,7 +206,7 @@ fn v6_parity_empty_and_single() {
     write_entries(&pe, &[], SstCompression::Lz4);
     let re = SstReader::open(&pe).unwrap();
     assert_eq!(re.version, SST_VERSION_COMPRESSED);
-    assert_eq!(re.iter().count(), 0);
+    assert_eq!(re.entry_cursor().count(), 0);
     assert_eq!(re.max_version().unwrap(), 0);
     assert!(re.get(b"anything........").unwrap().is_none());
     assert!(re.get_versioned(b"x", 1).unwrap().is_none());
@@ -275,14 +275,14 @@ fn v6_compresses_repetitive_data() {
     assert!(s6 * 2 < s5, "v6 ({s6}) should be <half v5 ({s5}) here");
     // And it still reads back correctly.
     let r6 = SstReader::open(&p6).unwrap();
-    assert_eq!(r6.iter().count(), 500);
+    assert_eq!(r6.entry_cursor().map(Result::unwrap).count(), 500);
 }
 
 #[test]
 fn v6_corrupt_block_errors_without_panic() {
     // Build a >=2-block v6 SST, corrupt block 0's uncomp_len so it exceeds
     // the cap, and confirm a read into block 0 returns SstCorrupted (not a
-    // panic). open() succeeds because last_user_key only walks the LAST block.
+    // panic). open() succeeds because last_key only walks the LAST block.
     let entries = gen_objects(1, 40, 1); // ~3 blocks
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("corrupt.sst");

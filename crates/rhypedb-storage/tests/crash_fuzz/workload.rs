@@ -2,6 +2,7 @@ use bytes::Bytes;
 use rhypedb_storage::crash_inject::Site;
 use rhypedb_storage::lsm::{LsmConfig, LsmTree};
 use rhypedb_storage::SstCompression;
+use rhypedb_storage::mvcc::Transaction;
 use std::path::Path;
 
 /// Keys are `k0000`..`k0031` — a small bounded keyspace so the oracle can read
@@ -26,7 +27,7 @@ pub(crate) fn harness_config(dir: &Path) -> LsmConfig {
     }
 }
 
-fn key(i: u64) -> Vec<u8> {
+pub(crate) fn key(i: u64) -> Vec<u8> {
     format!("k{i:04}").into_bytes()
 }
 
@@ -35,16 +36,25 @@ fn key(i: u64) -> Vec<u8> {
 // on an external RNG whose algorithm could change a stored corpus).
 // ---------------------------------------------------------------------------
 
-pub(crate) struct Rng(u64);
+pub(crate) struct Rng {
+    state: u64,
+    /// Whether [`gen_writes`] deletes ranges. Most seeds do; the rest keep
+    /// covering a store that never has.
+    ranges: bool,
+}
 
 impl Rng {
     pub(crate) fn new(seed: u64) -> Self {
-        Rng(seed)
+        Rng { state: seed, ranges: !seed.is_multiple_of(4) }
+    }
+
+    pub(crate) fn without_ranges(seed: u64) -> Self {
+        Rng { state: seed, ranges: false }
     }
 
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
@@ -55,40 +65,72 @@ impl Rng {
     }
 }
 
-/// A transaction's writes: `(key index, Some(value) | None==tombstone)`.
-pub(crate) type Writes = Vec<(u64, Option<Bytes>)>;
+/// One write of a transaction, over key indexes.
+#[derive(Debug, Clone)]
+pub(crate) enum Write {
+    /// `None` is a point delete.
+    Set(u64, Option<Bytes>),
+    /// Every key from the first index up to, not including, the second.
+    DeleteRange(u64, u64),
+}
+
+/// A transaction's writes, in order.
+pub(crate) type Writes = Vec<Write>;
 
 pub(crate) fn gen_writes(rng: &mut Rng) -> Writes {
     let n = 1 + rng.below(3); // 1..=3 writes per txn
     let mut out = Writes::new();
     for _ in 0..n {
+        if rng.ranges && rng.below(4) == 0 {
+            out.push(gen_range(rng));
+            continue;
+        }
         let idx = rng.below(KEYSPACE);
         if rng.below(10) < 3 {
-            out.push((idx, None)); // tombstone
+            out.push(Write::Set(idx, None)); // tombstone
         } else {
             let v = Bytes::from(format!("v{}", rng.next_u64()));
-            out.push((idx, Some(v)));
+            out.push(Write::Set(idx, Some(v)));
         }
     }
     out
 }
 
-pub(crate) fn apply_writes(db: &LsmTree, writes: &Writes) {
-    let mut txn = db.begin_txn();
-    for (idx, val) in writes {
-        match val {
-            Some(v) => db.put(&mut txn, &key(*idx), v.clone()).unwrap(),
-            None => db.delete(&mut txn, &key(*idx)).unwrap(),
-        }
-    }
-    db.commit(&mut txn).unwrap();
+pub(crate) fn gen_range(rng: &mut Rng) -> Write {
+    let from = rng.below(KEYSPACE);
+    Write::DeleteRange(from, from + 1 + rng.below(KEYSPACE / 3))
 }
 
-/// Apply a committed transaction's writes to the shadow (same-key last-write
-/// wins, matching the memtable + recovery semantics).
+/// An open transaction with `writes` made in it.
+pub(crate) fn begin_writes(db: &LsmTree, writes: &Writes) -> Transaction {
+    let mut txn = db.begin_txn();
+    for write in writes {
+        match write {
+            Write::Set(idx, Some(v)) => db.put(&mut txn, &key(*idx), v.clone()).unwrap(),
+            Write::Set(idx, None) => db.delete(&mut txn, &key(*idx)).unwrap(),
+            Write::DeleteRange(from, to) => {
+                db.delete_range(&mut txn, &key(*from), &key(*to)).unwrap()
+            }
+        }
+    }
+    txn
+}
+
+pub(crate) fn apply_writes(db: &LsmTree, writes: &Writes) {
+    db.commit(&mut begin_writes(db, writes)).unwrap();
+}
+
+/// Apply a committed transaction's writes to the shadow, in order (the last
+/// write of a key wins, and a range delete takes what came before it).
 pub(crate) fn apply_to_shadow(shadow: &mut [Option<Bytes>], writes: &Writes) {
-    for (idx, val) in writes {
-        shadow[*idx as usize] = val.clone();
+    for write in writes {
+        match write {
+            Write::Set(idx, val) => shadow[*idx as usize] = val.clone(),
+            Write::DeleteRange(from, to) => {
+                let to = (*to as usize).min(shadow.len());
+                shadow[*from as usize..to].fill(None);
+            }
+        }
     }
 }
 
@@ -100,7 +142,7 @@ pub(crate) fn commit_random_txn(db: &LsmTree, rng: &mut Rng, shadow: &mut [Optio
 
 pub(crate) fn read_keyspace(db: &LsmTree) -> Vec<Option<Bytes>> {
     let snap = db.read_snapshot();
-    (0..KEYSPACE).map(|i| db.get_at(snap, &key(i)).unwrap()).collect()
+    (0..KEYSPACE).map(|i| db.get_at(&snap, &key(i)).unwrap()).collect()
 }
 
 pub(crate) fn is_flush_site(s: Site) -> bool {

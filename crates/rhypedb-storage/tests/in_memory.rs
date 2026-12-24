@@ -34,14 +34,14 @@ fn in_memory_tree_flushes_compacts_and_reads() {
     let check = |tree: &LsmTree| {
         let snap = tree.read_snapshot();
         for i in 0..2000u32 {
-            let got = tree.get_at(snap, &key(i)).unwrap();
+            let got = tree.get_at(&snap, &key(i)).unwrap();
             if i % 5 == 0 {
                 assert_eq!(got, None, "key {i} was deleted");
             } else {
                 assert_eq!(got, Some(Bytes::from(format!("v2-{i}"))));
             }
         }
-        let live = tree.scan_prefix_at(snap, b"k").unwrap();
+        let live = tree.scan_prefix_at(&snap, b"k").unwrap();
         assert_eq!(live.len(), 1600);
     };
     check(&tree);

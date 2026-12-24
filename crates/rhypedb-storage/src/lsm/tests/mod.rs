@@ -5,19 +5,29 @@ mod batch_reads;
 mod chunk_scan;
 mod compaction;
 mod concurrency;
+mod corrupt_reads;
 mod failed_flush;
+mod filtered_scan;
+mod group_commit;
 mod high_water;
 mod keys_and_snapshots;
 mod manifest;
+mod prefix_ff;
+mod prefix_keys;
+mod range_delete;
+mod read_holds;
 mod recovery;
 mod rollback;
 mod statements;
 mod visibility;
+mod wal_failure;
+mod wal_failure_matrix;
 
 use bytes::Bytes;
 
 use super::*;
 use crate::Error;
+use crate::ReadSnapshot;
 use crate::sst::SstWriter;
 
 fn test_config(dir: &Path) -> LsmConfig {
@@ -51,7 +61,7 @@ fn del_k(tree: &LsmTree, k: &[u8]) {
 }
 
 /// The `.sst` files in `dir/sst`, sorted.
-fn sst_files(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn sst_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("sst"))
         .unwrap()
         .map(|e| e.unwrap().path())

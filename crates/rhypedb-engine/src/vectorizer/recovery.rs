@@ -91,7 +91,7 @@ impl Vectorizer {
         let queue = match sweep {
             Sweep::AtOpen => self
                 .storage
-                .scan_prefix_at(snapshot, &KeyBuilder::queue_prefix())?,
+                .scan_prefix_at(&snapshot, &KeyBuilder::queue_prefix())?,
             Sweep::Unassigned => Vec::new(),
         };
         for (_, value) in &queue {
@@ -118,7 +118,7 @@ impl Vectorizer {
 
         for type_id in type_ids {
             let prefix = KeyBuilder::vector_state_type_prefix(type_id);
-            for (key, value) in &self.storage.scan_prefix_at(snapshot, &prefix)? {
+            for (key, value) in &self.storage.scan_prefix_at(&snapshot, &prefix)? {
                 // Only Pending states are orphan candidates.
                 if value.first().copied().map(VectorState::from) != Some(VectorState::Pending) {
                     continue;
@@ -148,17 +148,16 @@ impl Vectorizer {
                 // Mirror process_batch's filter: re-enqueue only if the source row
                 // still exists and carries a string source value; otherwise the
                 // state is a true orphan (object deleted / source cleared) and is
-                // cleaned up so it isn't re-scanned every restart.
+                // cleaned up so it isn't re-scanned every restart. A row that
+                // can't be read may well exist, so that is an error.
                 let obj_key = KeyBuilder::object(type_id, object_id);
-                let has_source_text = match self.storage.get_at(snapshot, &obj_key) {
-                    Ok(Some(data)) => {
+                let has_source_text =
+                    self.storage.get_at(&snapshot, &obj_key)?.is_some_and(|data| {
                         matches!(
                             deserialize_fields(&data).get(&tmpl.source_field),
                             Some(Value::String(_))
                         )
-                    }
-                    _ => false,
-                };
+                    });
 
                 // Only the open-time sweep runs alone, so only it may delete:
                 // a live sweep leaves an orphan to the worker.
@@ -175,6 +174,9 @@ impl Vectorizer {
                 }
             }
         }
+
+        // Everything is read; the writes below need no hold on it.
+        drop(snapshot);
 
         // Clean up true orphans (object gone / source cleared) in one txn.
         if !stale_states.is_empty() {
@@ -345,7 +347,7 @@ impl Vectorizer {
     ) -> EngineResult<Vec<(u64, Vec<f32>)>> {
         let prefix = KeyBuilder::vector_prefix(type_id);
         let snapshot = self.storage.read_snapshot();
-        let entries = self.storage.scan_prefix_at(snapshot, &prefix)?;
+        let entries = self.storage.scan_prefix_at(&snapshot, &prefix)?;
 
         let mut results = Vec::new();
         for (key, data) in &entries {

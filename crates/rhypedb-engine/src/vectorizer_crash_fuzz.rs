@@ -236,7 +236,7 @@ fn read_stored_vector(
 ) -> Option<Vec<f32>> {
     let key = KeyBuilder::vector(type_id, oid, field_id);
     let snap = storage.read_snapshot();
-    let data = storage.get_at(snap, &key).ok()??;
+    let data = storage.get_at(&snap, &key).ok()??;
     deserialize_f32_vec(&data)
 }
 
@@ -265,7 +265,7 @@ fn assert_fully_recovered(vz: &Vectorizer, storage: &LsmTree) {
         assert_indexed_and_searchable(vz, storage, oid);
     }
     assert_eq!(
-        vz.status().pending,
+        vz.status().unwrap().pending,
         0,
         "queue must be fully drained after recovery"
     );
@@ -319,10 +319,9 @@ fn run_process_crash_case(dir: &Path, site: crash_inject::Site, after_hits: u64)
             "site {site:?} after {after_hits} hit(s) must crash, got {outcome:?}",
         );
 
-        // Teardown that models a SIGKILL. `discard_for_crash_recovery` forgets the
-        // WAL's un-flushed buffer — a defensive no-op at the Vectorize* sites (the
-        // last commit already fsynced, so the buffer is empty), kept uniform with
-        // the storage harness. What actually matters here: dropping `vz` discards
+        // Teardown that models a SIGKILL. `discard_for_crash_recovery` gives up the
+        // file deletions a normal drop would carry out, kept uniform with the
+        // storage harness. What actually matters here: dropping `vz` discards
         // the in-RAM HNSW a real crash would lose (its Drop persists a snapshot,
         // which `cold_reopen` then clears), and dropping both handles releases the
         // data-dir lock before the reopen.
@@ -342,7 +341,7 @@ fn run_process_crash_case(dir: &Path, site: crash_inject::Site, after_hits: u64)
     {
         let (storage, vz) = cold_reopen(dir, &schema, &type_ids, &field_ids);
         assert_eq!(
-            vz.status().pending,
+            vz.status().unwrap().pending,
             0,
             "reconcile must not re-enqueue already-Indexed objects",
         );

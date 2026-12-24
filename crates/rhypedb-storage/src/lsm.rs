@@ -10,13 +10,17 @@ use crate::sst::SstCompression;
 use crate::wal::{RecordType, Wal};
 
 mod bounded_scan;
+mod commit;
 mod compaction;
+mod delete_range;
 mod flush;
 mod levels;
 mod manifest;
 mod merge;
 mod pause;
+mod range_scan;
 mod read;
+mod reclaim;
 mod write;
 
 use compaction::compaction_worker;
@@ -25,6 +29,7 @@ use manifest::ManifestState;
 use pause::{FailPoint, PausePoint};
 
 pub use bounded_scan::ChunkScan;
+pub use range_scan::{RangeScan, RangeScanOptions, ScanDirection};
 
 const DEFAULT_MEMTABLE_FLUSH_SIZE: usize = 4 * 1024 * 1024; // 4MB
 const DEFAULT_COMPACT_TRIGGER_SSTS: usize = 4;
@@ -34,13 +39,18 @@ pub struct LsmConfig {
     pub data_dir: PathBuf,
     pub memtable_flush_size: usize,
     /// Size-tiered compaction's minimum run: after a flush, merge a run of at
-    /// least this many similarly-sized SSTs (see `pick_tiered_run`). New data
+    /// least this many similarly-sized SSTs (see `pick_run`). New data
     /// is merged with data of similar size, never with the whole database, so
     /// a compaction's cost tracks the data merged rather than the database
     /// size. Reduces read amplification (fewer bloom checks, fewer
     /// cross-layer merges per scan); the SST count grows roughly with
     /// log2(database / memtable size). `LsmTree::compact` still merges
     /// everything on request.
+    ///
+    /// A flush also starts a compaction while any SST has range tombstones,
+    /// so the rows they hide go soon after no reader can see them. `usize::MAX`
+    /// turns automatic compaction off: `compact` and `compact_tiered` then run
+    /// only when called.
     pub compact_trigger_ssts: usize,
     /// Optional closure that pulls zone-mapped integer field values out of
     /// each SST entry's value bytes. Set by the engine at construction time
@@ -49,8 +59,9 @@ pub struct LsmConfig {
     /// every flushed SST captures per-block min/max bounds for opted-in
     /// integer fields, enabling `scan_prefix_filtered_at` to skip blocks.
     pub zone_extractor: Option<crate::zone::ZoneFieldExtractor>,
-    /// `true` (default): every `LsmTree::commit` calls `fsync(2)` on the WAL,
-    /// guaranteeing the writes survive a power loss. `false`: skip the
+    /// `true` (default): every `LsmTree::commit` returns only once an
+    /// `fsync(2)` of the WAL has covered it, guaranteeing the writes survive a
+    /// power loss. Commits that arrive together share one. `false`: skip the
     /// fsync — the kernel still gets the bytes via `write(2)` so a clean
     /// process crash is recoverable from the WAL, but a power loss can
     /// silently drop the last N writes. Matches Postgres's `fsync=off`
@@ -189,9 +200,23 @@ pub struct LsmCore {
     flush_lock: parking_lot::RwLock<()>,
     /// Set while a flush pass is under way and left set when one fails, until
     /// a later pass completes; while it is set, writes retry the flush first
-    /// and are refused if it fails (see [`flush`]). Changed only under
-    /// `flush_lock.write()`.
+    /// and are refused if it fails (see [`flush`]). Also set when the WAL has
+    /// to be replaced, which a flush does: by a commit that left it bad, and at
+    /// open. A commit sets it under `flush_lock.read()` inside the commit
+    /// critical section; otherwise it changes only under `flush_lock.write()`.
     flush_unfinished: std::sync::atomic::AtomicBool,
+    /// Set when a commit panicked while it was being written and applied: the
+    /// memtable may hold part of it, so nothing may be committed or flushed
+    /// until the store is opened again (see [`commit`]).
+    dead: std::sync::atomic::AtomicBool,
+    /// The commits waiting to share an fsync (see [`commit`]).
+    commit_queue: commit::CommitQueue,
+    /// See [`wal_syncs`](Self::wal_syncs).
+    wal_syncs: std::sync::atomic::AtomicU64,
+    /// Whether an SST that releases without range deletes refuse is live, as
+    /// one must be before a range delete reaches the WAL (see [`delete_range`]).
+    /// Set under `flush_lock.write()`, never cleared.
+    range_deletes_marked: std::sync::atomic::AtomicBool,
     next_sst_id: std::sync::atomic::AtomicU64,
     /// Serializes changes to the SST set with the manifest writes that record
     /// them, and holds the superseded SSTs not deleted yet (see [`manifest`]).
@@ -201,6 +226,9 @@ pub struct LsmCore {
     /// at most one merge is reading SSTs / writing the temp SST / racing
     /// for the final swap of the SST list.
     compaction_mutex: parking_lot::Mutex<()>,
+    /// The oldest range tombstone in an SST that a reader may still be too old
+    /// for, as of the last compaction plan, or `reclaim::NONE` (see [`reclaim`]).
+    pinned_tombstones: std::sync::atomic::AtomicU64,
     /// Worker coordination. Wrapped in `Arc` so the worker thread holds a
     /// clone independent of LsmTree's lifetime (it's the channel through
     /// which `Drop` signals shutdown).
@@ -266,6 +294,23 @@ impl LsmTree {
         let wal_was_legacy = Wal::file_is_legacy(&wal_path)?;
         let memtable = Arc::new(MemTable::new());
         let (records, valid_wal_len) = Wal::replay_with_valid_len(&wal_path)?;
+        // Commits are about to be acknowledged behind what was just recovered,
+        // so it must be durable first, whoever wrote it. The copy keeps only
+        // what replay used (all of a legacy file, which the flush below
+        // replaces). If it fails (a broken or full disk), the tree still opens
+        // for reads, and the first write replaces the WAL.
+        let settled = match wal_was_legacy {
+            true => std::fs::metadata(&wal_path).map_err(Into::into).map(|m| m.len()),
+            false => Ok(valid_wal_len),
+        }
+        .and_then(|len| Wal::settle(&wal_path, len));
+        if let Err(e) = &settled {
+            eprintln!(
+                "rhypedb: the WAL in {} could not be made durable at open ({e}); the next \
+                 write replaces it",
+                config.data_dir.display()
+            );
+        }
         for record in &records {
             max_version = max_version.max(record.version);
             match record.record_type {
@@ -278,11 +323,20 @@ impl LsmTree {
                 // `replay` resolves commit framing internally and never yields a
                 // `Commit` footer — only the data records of completed txns.
                 RecordType::Commit => {}
+                RecordType::RangeDelete => {
+                    let range = (record.key.clone(), record.value.clone());
+                    memtable.delete_ranges(&[range], record.version);
+                }
             }
         }
 
         // Initialize transaction manager at the recovered version.
         let txn_manager = Arc::new(TransactionManager::recover_at_version(max_version));
+        // A store that has used range deletes is ready for the next one.
+        let range_deletes_marked = live.readers.iter().any(|sst| sst.needs_range_deletes());
+        if range_deletes_marked {
+            txn_manager.start_key_log();
+        }
 
         // Drop a torn (un-footered) trailing batch from the WAL FILE so
         // post-recovery appends stay correctly framed. Without this, the next
@@ -317,10 +371,17 @@ impl LsmTree {
             wal: Some(Arc::new(parking_lot::Mutex::new(wal))),
             txn_manager,
             flush_lock: parking_lot::RwLock::new(()),
-            flush_unfinished: std::sync::atomic::AtomicBool::new(false),
+            flush_unfinished: std::sync::atomic::AtomicBool::new(
+                wal_was_legacy || settled.is_err(),
+            ),
+            dead: std::sync::atomic::AtomicBool::new(false),
+            commit_queue: commit::CommitQueue::default(),
+            wal_syncs: std::sync::atomic::AtomicU64::new(0),
+            range_deletes_marked: std::sync::atomic::AtomicBool::new(range_deletes_marked),
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
             manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
             compaction_mutex: parking_lot::Mutex::new(()),
+            pinned_tombstones: std::sync::atomic::AtomicU64::new(reclaim::NONE),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
                 parking_lot::Condvar::new(),
@@ -334,12 +395,15 @@ impl LsmTree {
         // One-time upgrade: persist the legacy-WAL records to an SST and
         // re-create the WAL with the framing magic (flush() replaces the WAL with
         // a fresh, framed one).
-        // The recovered records are non-empty (a non-empty legacy WAL always
-        // rebuilds a non-empty memtable), so the flush converts the file.
+        // `flush_unfinished` is set, so it replaces the file even when no record
+        // was recovered from it: the header of a new WAL, torn by a crash or a
+        // full disk, looks like a legacy file too, and commits appended behind
+        // it would be lost.
         if wal_was_legacy {
             core.flush()?;
         }
 
+        core.note_tombstones_at_open();
         let mut compaction_handle = None;
         if background_compaction {
             let weak = Arc::downgrade(&core);
@@ -381,9 +445,15 @@ impl LsmTree {
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
             flush_unfinished: std::sync::atomic::AtomicBool::new(false),
+            dead: std::sync::atomic::AtomicBool::new(false),
+            commit_queue: commit::CommitQueue::default(),
+            wal_syncs: std::sync::atomic::AtomicU64::new(0),
+            // No release will ever open it: nothing to mark.
+            range_deletes_marked: std::sync::atomic::AtomicBool::new(true),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             manifest: parking_lot::Mutex::new(ManifestState::new(Vec::new(), 0)),
             compaction_mutex: parking_lot::Mutex::new(()),
+            pinned_tombstones: std::sync::atomic::AtomicU64::new(reclaim::NONE),
             compaction_state: Arc::new((
                 parking_lot::Mutex::new(CompactionState::default()),
                 parking_lot::Condvar::new(),
@@ -415,18 +485,14 @@ impl LsmCore {
         &self.config.data_dir
     }
 
-    /// Crash-fuzz teardown ONLY: model process death by discarding the WAL's
-    /// un-flushed user-space buffer (see [`Wal::forget_unflushed_buffer`])
-    /// WITHOUT flushing it. The caller then drops this `LsmTree` normally —
-    /// which releases the data-dir lock and closes fds, but does NOT resurrect
-    /// the lost in-flight bytes. Cold-reopen the data dir afterwards to exercise
-    /// recovery. Only OS-page-cache-resident bytes (already `write`n by a
-    /// completed `append_txn`) survive, as across a SIGKILL.
+    /// Crash-fuzz teardown ONLY: model process death by giving up the
+    /// deletions still owed, which dropping the tree would otherwise carry out.
+    /// The caller then drops this `LsmTree` normally, which releases the
+    /// data-dir lock and closes fds. Cold-reopen the data dir afterwards to
+    /// exercise recovery. (The WAL holds nothing back in user space, so there
+    /// is nothing of it to discard.)
     #[cfg(feature = "crash-fuzz")]
     pub fn discard_for_crash_recovery(&self) {
-        if let Some(wal) = &self.wal {
-            wal.lock().forget_unflushed_buffer();
-        }
         self.manifest.lock().forget();
     }
 
@@ -434,6 +500,12 @@ impl LsmCore {
     /// files: [`data_dir`](Self::data_dir) names nothing on disk).
     pub fn is_in_memory(&self) -> bool {
         self.in_memory
+    }
+
+    /// The path of the next SST to write.
+    fn next_sst_path(&self) -> PathBuf {
+        let id = self.next_sst_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.config.data_dir.join("sst").join(format!("{id:08}.sst"))
     }
 
     /// The data-dir ownership check at a destructive boundary; nothing to

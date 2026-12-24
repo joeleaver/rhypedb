@@ -142,7 +142,7 @@ fn error_policy_quarantine_writes_sidecar_and_continues() {
     let snap = db.storage.read_snapshot();
     let blob = db
         .storage
-        .get_at(snap, &rhypedb_storage::key::KeyBuilder::object(tid, ids[0]))
+        .get_at(&snap, &rhypedb_storage::key::KeyBuilder::object(tid, ids[0]))
         .unwrap()
         .unwrap();
     assert!(crate::object::deserialize_fields(&blob).contains_key("score__shadow"));
@@ -197,7 +197,7 @@ fn dry_run_invokes_converter_without_storage_writes() {
     for id in &ids {
         let blob = db
             .storage
-            .get_at(snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
+            .get_at(&snap, &rhypedb_storage::key::KeyBuilder::object(tid, *id))
             .unwrap()
             .unwrap();
         let f = crate::object::deserialize_fields(&blob);
@@ -208,7 +208,7 @@ fn dry_run_invokes_converter_without_storage_writes() {
     let cs = db
         .storage
         .scan_prefix_at(
-            snap,
+            &snap,
             &rhypedb_storage::key::KeyBuilder::catalog_partition_cursor_plan_prefix(plan_id),
         )
         .unwrap();

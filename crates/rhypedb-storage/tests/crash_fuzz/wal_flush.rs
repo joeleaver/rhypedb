@@ -18,7 +18,7 @@ use crate::workload::{
 #[test]
 fn fuzz_wal_and_flush_boundaries_recover() {
     const WAL_SITES: [Site; 3] = [
-        Site::WalAfterWriteBeforeFlush,
+        Site::WalBeforeWrite,
         Site::WalAfterFlushBeforeFsync,
         Site::WalAfterFsync,
     ];
@@ -65,7 +65,7 @@ fn torn_tail_power_loss_discards_unfsynced_in_flight_txn() {
     let len_before = std::fs::metadata(&wal_path).unwrap().len();
 
     // Crash after the in-flight txn's full batch reached the page cache (the
-    // append_txn write_all + flush ran) but before sync_all.
+    // append_txn write_all ran) but before sync_all.
     let writes = gen_writes(&mut rng);
     crash_inject::arm(Site::WalAfterFlushBeforeFsync, 1, Mode::Crash);
     let outcome = crash_inject::catch_crash(AssertUnwindSafe(|| {
@@ -144,7 +144,7 @@ fn probe_commit_after_torn_recovery_survives_second_crash() {
     db2.put(&mut t, b"k0007", Bytes::from_static(b"AFTER_RECOVERY")).unwrap();
     db2.commit(&mut t).unwrap();
     assert_eq!(
-        db2.get_at(db2.read_snapshot(), b"k0007").unwrap().as_deref(),
+        db2.get_at(&db2.read_snapshot(), b"k0007").unwrap().as_deref(),
         Some(&b"AFTER_RECOVERY"[..]),
         "present before reopen"
     );
@@ -152,7 +152,7 @@ fn probe_commit_after_torn_recovery_survives_second_crash() {
 
     // SECOND cold reopen (no flush happened): does the post-recovery commit survive?
     let db3 = LsmTree::open(harness_config(dir.path())).unwrap();
-    let got = db3.get_at(db3.read_snapshot(), b"k0007").unwrap();
+    let got = db3.get_at(&db3.read_snapshot(), b"k0007").unwrap();
     assert_eq!(
         got.as_deref(),
         Some(&b"AFTER_RECOVERY"[..]),
@@ -160,11 +160,10 @@ fn probe_commit_after_torn_recovery_survives_second_crash() {
     );
 }
 
-/// Inc-1 acceptance (kept): a crash injected mid-WAL-append unwinds the in-flight
-/// commit, the teardown faithfully discards the un-flushed bytes (it must NOT
-/// flush them — that would mask the data-loss class), the data-dir lock is
-/// released so a cold reopen succeeds, and recovery keeps everything committed
-/// before the crash while dropping the torn in-flight transaction.
+/// Inc-1 acceptance (kept): a crash injected in a WAL append, before the write,
+/// unwinds the in-flight commit, nothing of it reaches the file later (dropping
+/// the tree must not write it), the data-dir lock is released so a cold reopen
+/// succeeds, and recovery keeps everything committed before the crash.
 #[test]
 fn smoke_crash_in_wal_append_loses_only_the_in_flight_txn() {
     let dir = tempfile::tempdir().unwrap();
@@ -176,31 +175,27 @@ fn smoke_crash_in_wal_append_loses_only_the_in_flight_txn() {
         db.commit(&mut txn).unwrap(); // durably committed before the crash
     }
 
-    // Crash on the next WAL append, before its BufWriter flush.
-    crash_inject::arm(Site::WalAfterWriteBeforeFlush, 1, Mode::Crash);
+    // Crash on the next WAL append, before its write.
+    crash_inject::arm(Site::WalBeforeWrite, 1, Mode::Crash);
     let outcome = crash_inject::catch_crash(AssertUnwindSafe(|| {
         let mut txn = db.begin_txn();
         db.put(&mut txn, b"b", Bytes::from_static(b"2")).unwrap();
         let _ = db.commit(&mut txn); // unwinds inside append_txn
         unreachable!("commit must have crashed at the armed site");
     }));
-    assert_eq!(outcome, Caught::Crashed(Site::WalAfterWriteBeforeFlush));
+    assert_eq!(outcome, Caught::Crashed(Site::WalBeforeWrite));
     crash_inject::disarm();
 
     db.discard_for_crash_recovery();
     drop(db);
 
-    // Cold reopen: the pre-crash commit survives; the in-flight txn is gone. Its
-    // whole batch (a tiny payload, well under the 8 KiB BufWriter capacity) sat
-    // in the un-flushed buffer the teardown discarded, so its footer never
-    // reached the WAL and framed replay drops the txn whole. (A batch >= 8 KiB
-    // could instead be page-cache-durable and survive — see the Site docs; the
-    // fuzz oracle predicts from framing/atomicity, not payload size.)
+    // Cold reopen: the pre-crash commit survives; the in-flight txn, of which
+    // nothing was written, is gone.
     let recovered = LsmTree::open(harness_config(dir.path())).unwrap();
     let snap = recovered.read_snapshot();
-    assert_eq!(recovered.get_at(snap, b"a").unwrap().as_deref(), Some(&b"1"[..]));
+    assert_eq!(recovered.get_at(&snap, b"a").unwrap().as_deref(), Some(&b"1"[..]));
     assert_eq!(
-        recovered.get_at(snap, b"b").unwrap(),
+        recovered.get_at(&snap, b"b").unwrap(),
         None,
         "in-flight txn must not survive"
     );

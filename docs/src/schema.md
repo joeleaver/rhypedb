@@ -204,6 +204,8 @@ posts: [Post] @on_delete(cascade)
 friends: [User] @on_delete(remove)
 ```
 
+The policy holds under concurrency too: a write that links to or from an object (a link, or a create that sets the relationship) and a delete of that object, running at the same time, never both commit, so no link is left pointing at a deleted object. Whichever commits second has to start over: a multi-write transaction or a guarded (`_if`) write retries by itself, and any other write fails with a write conflict (`409` over HTTP) for the caller to retry. Retried, it sees what the first did: a retried link finds the object gone, and a retried delete sees the new link and applies its policy (`deny` refuses it).
+
 ### `@inverse(Type.field)`
 
 Marks two relationship fields as the two ends of a single bidirectional relationship. Linking one side makes the other side reflect it automatically.

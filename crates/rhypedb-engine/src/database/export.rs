@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use rhypedb_schema::FieldType;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
@@ -172,32 +173,20 @@ impl DatabaseCore {
         type_names.sort();
         type_names.dedup();
 
-        // Pin a REGISTERED read snapshot for the whole dump. begin_txn() inserts
-        // it into the MVCC active set, so a concurrent flush+compaction cannot GC
-        // versions visible at this snapshot out from under the long-running,
-        // multi-pass export and silently drop objects from a dump still marked
-        // complete:true. read_snapshot() only reads current_version() and is NOT
-        // registered, so it would not hold compaction back. Transaction's Drop
-        // does NOT unregister — abort() must run on every path, so the fallible
-        // body lives in export_sections and we abort unconditionally after it.
-        let mut txn = self.storage.begin_txn();
-        let snapshot = txn.snapshot();
-        let result = self.export_sections(writer, opts, &type_names, snapshot);
-        self.storage.abort(&mut txn);
-        result
+        // One snapshot for the whole dump: every section agrees, and a
+        // concurrent flush + compaction keeps what it sees until it is done.
+        let snapshot = self.read_snapshot();
+        self.export_sections(writer, opts, &type_names, &snapshot)
     }
 
     /// Write the header → schema → objects → edges → vectors → trailer sections
-    /// of a logical export at the caller-pinned `snapshot`. Split out from
-    /// [`logical_export_stream`](Self::logical_export_stream) so its snapshot
-    /// transaction is reliably aborted on every return path — including the `?`
-    /// early-returns when the writer (a disconnected client, a full disk) fails.
+    /// of a logical export, all read at `snapshot`.
     fn export_sections(
         &self,
         writer: &mut dyn std::io::Write,
         opts: &crate::logical::LogicalExportOptions,
         type_names: &[String],
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
     ) -> EngineResult<crate::logical::LogicalExportSummary> {
         use crate::logical::{self, TypeCounts, VectorMode};
 
@@ -222,7 +211,7 @@ impl DatabaseCore {
                 "kind": "header",
                 "format": logical::FORMAT_TAG,
                 "created_at_ms": created_at_ms,
-                "export_version": snapshot,
+                "export_version": snapshot.version(),
                 "vectors": vectors_tag,
                 "types": type_names,
                 // Every object id this store handed out is below it, deleted

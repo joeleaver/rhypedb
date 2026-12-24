@@ -7,7 +7,7 @@ pub mod logical;
 pub mod object;
 pub mod vectorizer;
 #[cfg(any(test, feature = "test-support"))]
-mod test_support;
+pub mod test_support;
 
 pub use catalog::{
     AppliedMigration, ErrorPolicy, FieldTypeChangePair, Migration, MigrationContext,
@@ -21,6 +21,9 @@ pub use error::{CatalogError, EngineError, EngineResult};
 // happens, but the only thing query code does with it is forward query AST
 // comparison operators.
 pub use rhypedb_storage::zone::CompareOp;
+/// The point in time the `*_at` reads read at, from
+/// [`DatabaseCore::read_snapshot`](database::DatabaseCore::read_snapshot).
+pub use rhypedb_storage::ReadSnapshot;
 /// The clock (std's, or the JavaScript host's on `wasm32-unknown-unknown`);
 /// see [`rhypedb_storage::time`].
 pub use rhypedb_storage::time;

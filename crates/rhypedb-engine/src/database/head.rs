@@ -7,9 +7,10 @@ impl DatabaseCore {
     /// as `version` for the commit that produced it. `0` until the first
     /// commit; each commit takes a larger version than every commit before it.
     ///
-    /// It is the same value as [`read_snapshot`](Self::read_snapshot), named
-    /// for what a change-feed consumer uses it for: lining the feed up with its
-    /// reads. Subscribe first, then read the head `h`, then read state; every
+    /// It is a number to compare with, not something to read at: it holds no
+    /// versions against compaction, and no read takes it (take a
+    /// [`read_snapshot`](Self::read_snapshot) for that). It is for lining a
+    /// change feed up with reads. Subscribe first, then read the head `h`, then read state; every
     /// commit `<= h` is in those reads, so skip events with `version <= h`, and
     /// every commit `> h` arrives as an event.
     ///
@@ -28,6 +29,6 @@ impl DatabaseCore {
     ///
     /// [`ChangeEvent`]: rhypedb_subscribe::ChangeEvent
     pub fn head_version(&self) -> u64 {
-        self.storage.read_snapshot()
+        self.storage.txn_manager().current_version()
     }
 }

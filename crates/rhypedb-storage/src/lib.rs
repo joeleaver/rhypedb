@@ -10,8 +10,12 @@ pub mod lsm;
 pub mod mem;
 pub mod error;
 pub mod mvcc;
+mod range;
+mod range_delete;
+pub mod snapshot;
 pub mod zone;
 pub mod time;
 
 pub use error::{Error, Result};
+pub use snapshot::ReadSnapshot;
 pub use sst::SstCompression;

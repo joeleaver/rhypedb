@@ -120,6 +120,7 @@ fn config_change_rebuilds_index_from_lsm() {
         );
         let stat = v
             .status()
+            .unwrap()
             .index_stats
             .into_iter()
             .find(|s| s.name == "Doc.embedding")

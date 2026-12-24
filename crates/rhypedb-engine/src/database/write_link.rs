@@ -158,6 +158,13 @@ impl DatabaseCore {
                 object_id: target_id,
             });
         }
+        // The edge is written on the strength of both ends existing at this
+        // snapshot: a delete of either committed after it must fail this
+        // commit, or the edge would dangle (GH #120). The other order, this
+        // link committing first, fails the delete through the edge sets
+        // claimed below (see `conflict_tokens`).
+        conflict_tokens::guard_object_exists(&mut cx.txn, source_type_id, source_id);
+        conflict_tokens::guard_object_exists(&mut cx.txn, target_type_id, target_id);
 
         let rel_key = format!("{source_type}.{field_name}");
         let rel_id = self.rel_ids[&rel_key];
@@ -215,7 +222,7 @@ impl DatabaseCore {
 
         self.storage.put(&mut cx.txn, &edge_key, edge_value)?;
         self.storage.put(&mut cx.txn, &rev_key, rev_value)?;
-        guard_view::claim_edge_sets(&mut cx.txn, source_id, rel_id, target_id);
+        conflict_tokens::claim_edge_sets(&mut cx.txn, source_id, rel_id, target_id);
 
         // A to-one link changes a peer id that the source's OTHER reverse
         // edges carry (and that covers embedding the source carry nested):
@@ -395,7 +402,7 @@ impl DatabaseCore {
 
         self.storage.delete(&mut cx.txn, &edge_key)?;
         self.storage.delete(&mut cx.txn, &rev_key)?;
-        guard_view::claim_edge_sets(&mut cx.txn, source_id, rel_id, target_id);
+        conflict_tokens::claim_edge_sets(&mut cx.txn, source_id, rel_id, target_id);
 
         let bumped = if to_one && existed {
             // The relation's peer from now on: any OTHER edge it still has.

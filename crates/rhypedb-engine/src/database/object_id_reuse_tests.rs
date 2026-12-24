@@ -4,6 +4,7 @@
 //! an import reserved.
 
 use rhypedb_schema::parser::parse_schema;
+use rhypedb_storage::key::KeyBuilder;
 
 use super::*;
 
@@ -92,6 +93,38 @@ fn the_high_water_survives_deleting_everything_and_compacting() {
     drop(db);
     let db = open(dir.path());
     assert!(create(&db, 10) > next);
+}
+
+/// The newest objects deleted by a storage range delete, which leaves no
+/// tombstone of any id: reopened from the WAL, from SSTs, and compacted.
+#[test]
+fn range_deleted_ids_are_not_reused() {
+    for stage in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let ids: Vec<u64> = (0..20).map(|n| create(&db, n)).collect();
+        let (kept, top) = (ids[0], *ids.last().unwrap());
+        if stage > 0 {
+            db.storage().flush().unwrap();
+        }
+        let type_id = db.resolve_type_id("T").unwrap();
+        let mut txn = db.storage().begin_txn();
+        let (from, to) =
+            (KeyBuilder::object(type_id, kept + 1), KeyBuilder::object(type_id + 1, 0));
+        db.storage().delete_range(&mut txn, &from, &to).unwrap();
+        db.storage().commit(&mut txn).unwrap();
+        match stage {
+            0 => {}
+            1 => db.storage().flush().unwrap(),
+            _ => flush_and_compact(&db),
+        }
+        drop(db);
+
+        let db = open(dir.path());
+        assert_eq!(db.count_type("T").unwrap(), 1, "stage {stage}");
+        let next = create(&db, 99);
+        assert!(next > top, "stage {stage}: id {next} was handed out before, up to {top}");
+    }
 }
 
 /// A retired type keeps its catalog id, so its objects were counted before

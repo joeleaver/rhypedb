@@ -162,7 +162,7 @@ async fn tcp_multi_object_update_reembeds_only_the_rows_whose_source_changed() {
         .query(r#"Note.filter(.tag == "x").update({ title: "t" })"#)
         .await
         .unwrap();
-    assert_eq!(h.vz.status().pending, 0);
+    assert_eq!(h.vz.status().unwrap().pending, 0);
 
     accept_task.abort();
 }
@@ -197,7 +197,7 @@ async fn http_single_create_is_enqueued_exactly_once() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{:?}", resp.error);
-    assert_eq!(h.vz.status().pending, 1);
+    assert_eq!(h.vz.status().unwrap().pending, 1);
     assert_eq!(h.drain(), 1);
     assert_eq!(h.take_embedded(), ["solo"]);
 }

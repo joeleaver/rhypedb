@@ -183,7 +183,7 @@ fn an_old_store_is_distrusted_until_rewrite_covers_repairs_it() {
         db.link("Rating", r, "user", u1, None).unwrap();
         db.link("Rating", r, "movie", m, None).unwrap();
         let rel = db.rel_ids["Rating.movie"];
-        let old = db.storage.get_at(db.storage.read_snapshot(), &KeyBuilder::reverse_edge(m, rel, r)).unwrap().unwrap();
+        let old = db.storage.get_at(&db.storage.read_snapshot(), &KeyBuilder::reverse_edge(m, rel, r)).unwrap().unwrap();
         db.unlink("Rating", r, "user", u1).unwrap();
         db.link("Rating", r, "user", u2, None).unwrap();
         // What an older rhypedb left behind: the cover still names u1.
@@ -246,7 +246,7 @@ fn cascade_on_an_old_store_ignores_stale_peers_and_leaves_no_dangling_edge() {
         db.link("Rating", r, "user", u1, None).unwrap();
         db.link("Rating", r, "movie", m, None).unwrap();
         let rel = db.rel_ids["Rating.movie"];
-        let old = db.storage.get_at(db.storage.read_snapshot(), &KeyBuilder::reverse_edge(m, rel, r)).unwrap().unwrap();
+        let old = db.storage.get_at(&db.storage.read_snapshot(), &KeyBuilder::reverse_edge(m, rel, r)).unwrap().unwrap();
         db.unlink("Rating", r, "user", u1).unwrap();
         db.link("Rating", r, "user", u2, None).unwrap();
         age_store(&db, m, r, old);

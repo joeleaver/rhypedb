@@ -105,7 +105,7 @@ fn rows_and_bytes(db: &Database, prefix: &[u8]) -> (usize, usize, usize) {
     let (mut rows, mut keys, mut values) = (0, 0, 0);
     let mut start = prefix.to_vec();
     loop {
-        let chunk = db.storage().scan_chunk_raw(snap, prefix, &start, 65_536).unwrap();
+        let chunk = db.storage().scan_chunk_raw(&snap, prefix, &start, 65_536).unwrap();
         rows += chunk.live.len();
         keys += chunk.live.iter().map(|(k, _)| k.len()).sum::<usize>();
         values += chunk.live.iter().map(|(_, v)| v.len()).sum::<usize>();

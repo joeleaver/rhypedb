@@ -39,6 +39,7 @@ mod cover_build;
 mod cover_refresh;
 mod cover_rewrite;
 mod delete_arena;
+mod delete_index_rows;
 mod export;
 mod filter_scan;
 mod filter_scan_typed;
@@ -47,10 +48,12 @@ mod fulltext_build;
 #[cfg(test)]
 pub(crate) use fulltext_build::test_layout as fulltext_test_layout;
 mod fulltext_index;
+mod conflict_tokens;
 mod guard_view;
 mod guarded;
 mod head;
 mod index_encoding;
+mod index_range_count;
 mod indexes;
 mod inverse_link;
 mod link_events;
@@ -98,6 +101,8 @@ mod generation_race_tests;
 #[cfg(test)]
 mod guard_view_tests;
 #[cfg(test)]
+mod link_delete_race_tests;
+#[cfg(test)]
 mod guarded_tests;
 #[cfg(test)]
 mod inverse_link_tests;
@@ -118,11 +123,17 @@ mod cover_tests;
 #[cfg(test)]
 mod cover_opt_out_tests;
 #[cfg(test)]
+mod damaged_file_tests;
+#[cfg(test)]
 mod export_tests;
 #[cfg(test)]
 mod generation_tests;
 #[cfg(test)]
+mod index_range_count_tests;
+#[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod filter_scan_tests;
 #[cfg(test)]
 mod migration_backfill_tests;
 #[cfg(test)]
@@ -137,6 +148,8 @@ mod migration_hook_tests;
 mod migration_parallel_tests;
 #[cfg(test)]
 mod migration_resume_tests;
+#[cfg(test)]
+mod read_hold_tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
@@ -159,6 +172,7 @@ mod write_tests;
 pub use cover_rewrite::CoverRewriteStats;
 pub use export::BackupManifest;
 pub use guard_view::GuardView;
+pub use index_range_count::{IndexProbe, IndexRangeCounter};
 pub use guarded::ObjectGuard;
 pub use ordered_index::{OrderedPage, OrderedPageRequest, PageCursor};
 pub use link_peers::LinkPeersTop;
@@ -382,6 +396,8 @@ pub struct DatabaseCore {
     /// `control` to PAUSE, and joins each `Some(handle)` (mirrors the
     /// `cover_refresh_*` teardown, with the same self-join-skip guard).
     migration_drivers: parking_lot::Mutex<HashMap<u64, MigrationDriver>>,
+    /// Where a retrying write that keeps losing holds up the others.
+    retry_gate: guarded::RetryGate,
     /// Card 5: per-plan live event stream (ChunkCompleted / PartitionDone /
     /// CutoverStarted / CutoverDone / RollbackStarted / StatusChanged / Failed).
     /// `Arc` so the detached driver thread can publish independent of this

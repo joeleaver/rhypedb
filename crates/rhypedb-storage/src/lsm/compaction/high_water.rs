@@ -4,43 +4,38 @@
 //! the store holds an entry for, put or tombstone (see
 //! [`LsmCore::object_id_census`](crate::lsm::LsmCore::object_id_census)), so
 //! that an id is never handed out twice, even after its object was deleted
-//! and the store reopened. A tombstone is what remembers a deleted id, and a
-//! bottommost merge is the one place that throws tombstones away: one that
-//! shadows nothing any reader can see is dropped, and with it the key leaves
-//! the store. If that key was the highest object id, the next open would
-//! seed the counter below it and reuse the id.
+//! and the store reopened. A merge can take the last entry of a key out of the
+//! store in two ways. If that key was the highest object id, the next open
+//! would seed the counter below it and reuse the id:
+//! - a bottommost merge drops a tombstone that shadows nothing any reader can
+//!   see;
+//! - ANY merge drops the entries a range tombstone hides from every reader (see
+//!   [`crate::range_delete`]). The range tombstone names no id, only bounds that
+//!   may lie far above any id used, so it is no record of what it deleted,
+//!   whether the merge keeps it or not.
 //!
-//! So the merge keeps, per object type, the tombstone of the highest object
-//! id it would erase, unless the output already holds an entry for a higher
-//! id of that type (which then carries the high-water itself). That is at most
-//! one extra tombstone per type in the store, it needs no new key or file
-//! format (the SST's object-id summary records it as a dead id, as it does any
-//! tombstone), and it costs the write path nothing.
+//! So the merge keeps, per object type, a tombstone of the highest object id it
+//! would erase, unless the output already holds an entry for that id or a
+//! higher one of the type (which then carries the high-water itself). An entry
+//! hidden by a range tombstone is kept as a point tombstone at its own version.
+//! That changes no read: the key was deleted for every reader, and whatever is
+//! older of it is hidden by the same range tombstone. (It can't clash with a
+//! put made after the range delete in the same transaction, which has the range
+//! tombstone's version.)
+//!
+//! That is at most one extra tombstone per type and file, it needs no new key
+//! or file format (the SST's object-id summary records it as a dead id, as it
+//! does any tombstone), and it costs the write path nothing.
+
+use bytes::Bytes;
 
 use crate::Result;
 use crate::idsum::object_key_ids;
 use crate::memtable::MemValue;
 
-use super::{KWayMerge, Verdict, VersionGc};
-use bytes::Bytes;
+use super::Verdict;
 
-/// Merge every entry of `merge` through `gc`, writing what survives to `add`
-/// in key order, with each type's highest erased object tombstone kept (see
-/// the module docs).
-pub(in crate::lsm) fn write_merged(
-    merge: &mut KWayMerge,
-    gc: &mut VersionGc,
-    mut add: impl FnMut(&[u8], &MemValue) -> Result<()>,
-) -> Result<()> {
-    let mut keeper = HighWaterKeeper::default();
-    while let Some((key, value)) = merge.next_entry()? {
-        let verdict = gc.verdict(&key, value.is_none());
-        keeper.admit(key, &value, verdict, &mut add)?;
-    }
-    keeper.finish(&mut add)
-}
-
-/// An erased object tombstone held back until the merge shows whether it is
+/// An erased object entry held back until the merge shows whether it is
 /// its type's highest object id in the output.
 struct Pending {
     type_id: u64,
@@ -48,19 +43,21 @@ struct Pending {
     internal_key: Bytes,
 }
 
-/// Decides which erased object tombstones a merge keeps. Entries arrive in
+/// Decides which erased object ids a merge keeps a tombstone of. Entries arrive in
 /// internal-key order, and object keys (`o:<type_id>:<object_id>`, fixed
 /// length, big-endian) sort by type, then id, so the last object entry of a
 /// type is its highest id.
 #[derive(Default)]
-pub(in crate::lsm) struct HighWaterKeeper {
+pub(super) struct HighWaterKeeper {
     pending: Option<Pending>,
+    /// The last object entry kept, `(type_id, object_id)`.
+    kept: Option<(u64, u64)>,
 }
 
 impl HighWaterKeeper {
-    /// Take the next merged entry with `gc`'s verdict, writing to `add`
+    /// Take the next merged entry with its verdict, writing to `add`
     /// whatever is now settled, in key order.
-    pub(in crate::lsm) fn admit(
+    pub(super) fn admit(
         &mut self,
         internal_key: Bytes,
         value: &MemValue,
@@ -77,6 +74,13 @@ impl HighWaterKeeper {
                 let Some((type_id, object_id)) = ids else {
                     return Ok(());
                 };
+                // An entry of this id was kept, or is held: a newer one, as a
+                // key's versions come newest first.
+                if self.kept == Some((type_id, object_id))
+                    || self.pending.as_ref().is_some_and(|p| (p.type_id, p.object_id) == (type_id, object_id))
+                {
+                    return Ok(());
+                }
                 // A held tombstone of another (lower) type is that type's
                 // highest: nothing of it can follow. One of the same type is
                 // superseded by this higher id.
@@ -101,13 +105,19 @@ impl HighWaterKeeper {
                         _ => self.release(add)?,
                     }
                 }
+                if ids.is_some() {
+                    self.kept = ids;
+                }
                 add(&internal_key, value)
             }
         }
     }
 
     /// Write the tombstone still held, at the end of the merge.
-    pub(in crate::lsm) fn finish(&mut self, add: &mut impl FnMut(&[u8], &MemValue) -> Result<()>) -> Result<()> {
+    pub(super) fn finish(
+        &mut self,
+        add: &mut impl FnMut(&[u8], &MemValue) -> Result<()>,
+    ) -> Result<()> {
         self.release(add)
     }
 
@@ -122,6 +132,7 @@ impl HighWaterKeeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsm::compaction::VersionGc;
     use crate::key::{InternalKey, KeyBuilder};
 
     fn ik(user_key: &[u8], version: u64) -> Bytes {
@@ -202,6 +213,31 @@ mod tests {
                 (KeyBuilder::reverse_edge(1, 2, 3).to_vec(), false),
             ]
         );
+    }
+
+    /// Entries a range tombstone hides are erased whatever they are.
+    #[test]
+    fn a_hidden_entry_is_kept_as_a_tombstone_only_if_nothing_else_names_its_id() {
+        let object = |id, version| ik(&KeyBuilder::object(1, id), version);
+        let value = Some(Bytes::from_static(b"v"));
+        let mut keeper = HighWaterKeeper::default();
+        let mut out = Vec::new();
+        let mut add = |k: &[u8], v: &MemValue| -> Result<()> {
+            out.push((Bytes::copy_from_slice(k), v.is_none()));
+            Ok(())
+        };
+        for (key, value, verdict) in [
+            // 1:5 was written again after the range delete.
+            (object(5, 9), &value, Verdict::Keep),
+            (object(5, 2), &value, Verdict::DropErased),
+            // 1:7's newest two versions are both hidden.
+            (object(7, 4), &value, Verdict::DropErased),
+            (object(7, 3), &None, Verdict::DropErased),
+        ] {
+            keeper.admit(key, value, verdict, &mut add).unwrap();
+        }
+        keeper.finish(&mut add).unwrap();
+        assert_eq!(out, vec![(object(5, 9), false), (object(7, 4), true)]);
     }
 
     #[test]

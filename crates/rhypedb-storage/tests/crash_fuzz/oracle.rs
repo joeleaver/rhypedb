@@ -77,14 +77,14 @@ pub(crate) fn verify_recovered(
         db2.commit(&mut t).unwrap();
     }
     assert_eq!(
-        db2.get_at(db2.read_snapshot(), sentinel).unwrap().as_deref(),
+        db2.get_at(&db2.read_snapshot(), sentinel).unwrap().as_deref(),
         Some(&b"durable"[..])
     );
     drop(db2);
 
     let db3 = LsmTree::open(harness_config(dir)).unwrap();
     assert_eq!(
-        db3.get_at(db3.read_snapshot(), sentinel).unwrap().as_deref(),
+        db3.get_at(&db3.read_snapshot(), sentinel).unwrap().as_deref(),
         Some(&b"durable"[..]),
         "post-recovery commit lost on reopen — torn WAL tail not cleaned (seed={seed} site={site:?})"
     );
@@ -150,8 +150,7 @@ pub(crate) fn run_case(seed: u64, site: Site, torn: bool) {
         }));
         assert_eq!(outcome, Caught::Crashed(site), "expected a crash at {site:?} (seed={seed})");
         crash_inject::disarm();
-        // Faithful teardown: discard the un-flushed WAL buffer (a no-op once the
-        // batch reached the page cache), then drop (releases the lock + fds).
+        // Faithful teardown, then drop (releases the lock + fds).
         db.discard_for_crash_recovery();
         drop(db);
 
@@ -170,8 +169,8 @@ pub(crate) fn run_case(seed: u64, site: Site, torn: bool) {
             Expect::Reverted
         } else {
             match site {
-                // Small batch sat in the un-flushed buffer -> discarded by teardown.
-                Site::WalAfterWriteBeforeFlush => Expect::Reverted,
+                // Nothing of the batch was written.
+                Site::WalBeforeWrite => Expect::Reverted,
                 // Batch reached the page cache (and fsync, for the latter) before
                 // the in-process kill -> survives a SIGKILL-equivalent crash.
                 Site::WalAfterFlushBeforeFsync | Site::WalAfterFsync => Expect::Survived,

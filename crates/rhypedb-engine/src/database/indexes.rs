@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::KeyBuilder;
 
 use crate::error::{EngineError, EngineResult};
@@ -51,7 +52,7 @@ impl DatabaseCore {
         field_name: &str,
         value: &Value,
     ) -> EngineResult<Option<Object>> {
-        self.find_by_unique_at(self.storage.read_snapshot(), type_name, field_name, value)
+        self.find_by_unique_at(&self.storage.read_snapshot(), type_name, field_name, value)
     }
 
     /// [`find_by_unique`](Self::find_by_unique) at a CALLER-supplied snapshot, so
@@ -64,7 +65,7 @@ impl DatabaseCore {
     /// equality on a unique field yields at most one candidate.
     pub fn find_by_unique_at(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         field_name: &str,
         value: &Value,
@@ -192,7 +193,7 @@ impl DatabaseCore {
     /// size cap makes mixed covered/uncovered results normal.)
     pub(super) fn materialize_index_hits(
         &self,
-        snapshot: u64,
+        snapshot: &ReadSnapshot,
         type_name: &str,
         hits: Vec<(u64, Bytes)>,
     ) -> EngineResult<Vec<Object>> {
@@ -244,22 +245,6 @@ impl DatabaseCore {
         } else {
             serialized.clone()
         }
-    }
-
-    /// Remove a secondary index entry. Same dispatch as `insert_field_index`.
-    pub(super) fn remove_field_index(
-        &self,
-        txn: &mut rhypedb_storage::mvcc::Transaction,
-        type_id: u64,
-        field_id: u64,
-        kind: IndexedKind,
-        value: &Value,
-        object_id: u64,
-    ) -> EngineResult<()> {
-        if let Some(key) = build_field_index_key(type_id, field_id, kind, value, object_id) {
-            self.storage.delete(txn, &key)?;
-        }
-        Ok(())
     }
 
     /// Remove a unique index entry.

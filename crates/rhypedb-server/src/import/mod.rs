@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(report.vectors, 1);
 
         // The vector is in the live HNSW index immediately — no restart needed.
-        let status = vz.status();
+        let status = vz.status().unwrap();
         let idx = status
             .index_stats
             .iter()

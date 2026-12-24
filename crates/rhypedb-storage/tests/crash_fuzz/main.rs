@@ -26,9 +26,16 @@
 //! - **WAL-site crash:** the in-flight transaction is ATOMIC — the recovered
 //!   keyspace equals the shadow (txn reverted) OR the shadow with the in-flight
 //!   writes applied (txn survived). Any other result is a torn/partial write and
-//!   fails. We accept either outcome rather than predict which, because that is
-//!   exactly the crash-atomicity property (and survival is payload-dependent —
-//!   see `Site::WalAfterWriteBeforeFlush`).
+//!   fails. Which of the two is
+//!   exact per site: see `oracle::run_case`.
+//!
+//! Transactions write keys, delete keys and delete ranges of keys; a range delete
+//! is a write like any other to the oracle. `range_mark` covers the first one a
+//! store ever commits, which makes the store unreadable for older releases
+//! before it writes anything.
+//!
+//! `group_commit` crashes several commits that share one fsync: those that
+//! survive are the first few, in commit order, each of them whole.
 //!
 //! Plus: recovery is IDEMPOTENT (a second cold reopen yields the identical
 //! state, catching double-replay), the recovered tree is writable and its
@@ -37,7 +44,9 @@
 #![cfg(feature = "crash-fuzz")]
 
 mod compaction;
+mod group_commit;
 mod oracle;
+mod range_mark;
 mod snapshot;
 mod wal_flush;
 mod workload;

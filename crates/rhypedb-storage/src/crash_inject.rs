@@ -24,13 +24,11 @@
 //! The storage objects (`Wal`, memtables, SST readers) are owned by the harness
 //! OUTSIDE the panicking closure, so the unwind drops only the in-flight
 //! operation's locals (lock guards, scratch buffers) — never flushing or
-//! finalizing anything a real crash would not. The one exception is the WAL's
-//! `BufWriter`, whose `Drop` would flush its un-flushed user-space buffer (the
-//! `Wal::append_txn` window between `write_all` and `flush`). The harness's
-//! teardown discards that buffer without flushing it
-//! (`LsmTree::discard_for_crash_recovery` → `Wal::forget_unflushed_buffer`),
-//! then lets a normal `drop` release the data-dir lock and close fds — modelling
-//! a process that died with dirty user-space buffers but whose already-`write`n
+//! finalizing anything a real crash would not. The WAL is written
+//! straight to its file, with no user-space buffer that a drop could flush. The
+//! harness calls `LsmTree::discard_for_crash_recovery`, which gives up the file
+//! deletions a drop would carry out, then lets a normal `drop` release the
+//! data-dir lock and close fds — modelling a process whose already-`write`n
 //! bytes remain in the OS page cache (i.e. SIGKILL semantics). Power-loss
 //! (bytes that never reached the platter) is modelled separately by truncating
 //! the WAL tail in the harness.
@@ -42,17 +40,11 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Site {
-    /// `Wal::append_txn`: after the batch `write_all`, before the `BufWriter`
-    /// flush. For a batch SMALLER than the `BufWriter` capacity (8 KiB) the
-    /// bytes are still in the user-space buffer, so a crash here loses the whole
-    /// in-flight transaction. A batch LARGER than the buffer is written straight
-    /// through to the OS page cache by `write_all`, so its footer may already be
-    /// durable and the txn can survive — still faithful to a real kill at this
-    /// instruction. The recovery oracle therefore predicts the outcome from the
-    /// on-disk WAL framing (is the footer present?), never from this site alone.
-    WalAfterWriteBeforeFlush,
-    /// `Wal::sync`: after the `BufWriter` flush (bytes now in the OS page
-    /// cache), before `sync_all` — survives an in-process kill, lost only on a
+    /// `Wal::append_txn`: the batch is encoded, and none of it written yet. A
+    /// crash here loses the whole in-flight transaction.
+    WalBeforeWrite,
+    /// `Wal::sync`: the batch is written (bytes now in the OS page cache),
+    /// before `sync_all` — survives an in-process kill, lost only on a
     /// real power loss.
     WalAfterFlushBeforeFsync,
     /// `Wal::sync`: after `sync_all` returns — the transaction's WAL records are
@@ -138,14 +130,33 @@ pub enum Site {
     /// resumes from the new cursor and must reach a clean-build-identical
     /// index.
     FulltextBuildAfterChunkCommit,
+
+    // --- First range delete of a store (`lsm/delete_range.rs`) ---
+    /// The SST that makes older releases refuse the store is on disk; the
+    /// manifest does not name it yet.
+    RangeMarkAfterSstFinish,
+    /// The manifest names it; the range delete that needed it is not in the WAL
+    /// yet.
+    RangeMarkAfterPublish,
+
+    // --- Group commit (`lsm/commit.rs`) ---
+    /// `Wal::append_commits`: the first half of the bytes of a group is written,
+    /// the rest is not. What was written whole survives, member by member.
+    WalMidWrite,
+    /// `LsmTree::commit`: the group is durable, and a member has just been
+    /// applied to the memtable (hit once per member). None is visible yet.
+    GroupMidApply,
+    /// `LsmTree::commit`: the whole group is visible, and no member's caller has
+    /// been answered.
+    GroupAfterPublish,
 }
 
 /// Number of [`Site`] variants. Kept in sync with the enum by
 /// `tests::site_count_matches_variants` (feature-on build).
-pub const SITE_COUNT: usize = 20;
+pub const SITE_COUNT: usize = 25;
 
 #[cfg(feature = "crash-fuzz")]
-pub use imp::{arm, catch_crash, disarm, hit, Caught, Mode};
+pub use imp::{arm, catch_crash, disarm, fires_next, hit, Caught, Mode};
 
 /// No-op when the feature is off: monomorphizes to nothing. Keeps every
 /// injection call site (`crash_inject::hit(Site::X)`) compiling and free in the
@@ -153,6 +164,14 @@ pub use imp::{arm, catch_crash, disarm, hit, Caught, Mode};
 #[cfg(not(feature = "crash-fuzz"))]
 #[inline(always)]
 pub fn hit(_site: Site) {}
+
+/// Whether the next [`hit`] at this site fires, for a site that has to leave
+/// something half done before it does. Never, when the feature is off.
+#[cfg(not(feature = "crash-fuzz"))]
+#[inline(always)]
+pub fn fires_next(_site: Site) -> bool {
+    false
+}
 
 #[cfg(feature = "crash-fuzz")]
 mod imp {
@@ -242,6 +261,13 @@ mod imp {
         }
     }
 
+    /// Whether the next [`hit`] at `site` on this thread fires.
+    pub fn fires_next(site: Site) -> bool {
+        ARMED.with(|a| *a.borrow()).is_some_and(|armed| {
+            armed.site == site && COUNTERS.with(|c| c.borrow()[site as usize]) + 1 == armed.after
+        })
+    }
+
     fn fire(site: Site, mode: Mode) -> ! {
         match mode {
             Mode::Crash => std::panic::panic_any(CrashMarker { site }),
@@ -304,7 +330,7 @@ mod tests {
     use super::*;
 
     const ALL_SITES: [Site; SITE_COUNT] = [
-        Site::WalAfterWriteBeforeFlush,
+        Site::WalBeforeWrite,
         Site::WalAfterFlushBeforeFsync,
         Site::WalAfterFsync,
         Site::FlushAfterMemtableRotate,
@@ -324,6 +350,11 @@ mod tests {
         Site::SnapshotBeforeWalCopy,
         Site::FulltextBuildBeforeChunkCommit,
         Site::FulltextBuildAfterChunkCommit,
+        Site::RangeMarkAfterSstFinish,
+        Site::RangeMarkAfterPublish,
+        Site::WalMidWrite,
+        Site::GroupMidApply,
+        Site::GroupAfterPublish,
     ];
 
     #[test]

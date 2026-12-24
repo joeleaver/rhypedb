@@ -9,6 +9,7 @@ use rhypedb_schema::OnDeletePolicy;
 use rhypedb_storage::key::KeyBuilder;
 use rhypedb_subscribe::{ChangeKind, EdgeOp};
 
+use super::conflict_tokens::EdgeSet;
 use super::link_events::CascadeEdge;
 use super::write_ctx::{DeletedFields, WriteCtx};
 use super::*;
@@ -141,6 +142,7 @@ impl DatabaseCore {
             cx.refresh_covers(t, id);
         }
 
+        arena.record_conflict_tokens(&mut cx.txn);
         self.storage.delete_batch(&mut cx.txn, &arena.into_keys())?;
 
         // An object that survives the cascade (the source of an
@@ -258,7 +260,6 @@ impl DatabaseCore {
         // report, so the cascade never touches their object blob. `has_scalar`
         // is a superset of `has_unique`/`has_indexed`, so this gate is
         // effectively "scalar-bearing type OR a verify".
-        let type_idx_fields = self.indexed_fields.get(&meta.type_name);
         // The Delete event's field payload is only worth reading the blob for
         // (and decoding + JSON-copying, inside the txn) when someone is
         // subscribed. A subscriber added mid-delete gets the event without
@@ -277,119 +278,7 @@ impl DatabaseCore {
             // gone (e.g. a circular cascade chain). Continue silently.
             if let Some(data) = &obj_data {
                 let mut fields = deserialize_fields(data);
-                self.stage_ordered_index_delete(&meta.type_name, type_id, &fields, object_id, arena);
-                if meta.has_unique
-                    && let Some(type_def) = self.schema.get_type(&meta.type_name)
-                {
-                    for field_def in &type_def.fields {
-                        if field_def.is_unique()
-                            && let Some(value) = fields.get(&field_def.name)
-                            && !matches!(value, Value::Null)
-                        {
-                            let field_key = format!("{}.{}", meta.type_name, field_def.name);
-                            let field_id = self.field_ids[&field_key];
-                            let value_bytes = value_to_index_bytes(value);
-                            arena.push_unique_index(type_id, field_id, &value_bytes);
-                        }
-                    }
-                }
-                if let Some(idx_fields) = type_idx_fields {
-                    for ifd in idx_fields {
-                        let Some(value) = fields.get(&ifd.name) else {
-                            continue;
-                        };
-                        if matches!(value, Value::Null) {
-                            continue;
-                        }
-                        match ifd.kind {
-                            IndexedKind::Integer => {
-                                if let Some(encoded) = encode_int_for_zone(value) {
-                                    arena.push_field_index(
-                                        type_id,
-                                        ifd.field_id,
-                                        &encoded,
-                                        object_id,
-                                    );
-                                }
-                            }
-                            IndexedKind::Bool => {
-                                if let Some(encoded) = encode_bool_for_index(value) {
-                                    arena.push_field_index(
-                                        type_id,
-                                        ifd.field_id,
-                                        &encoded,
-                                        object_id,
-                                    );
-                                }
-                            }
-                            IndexedKind::Float => {
-                                if let Some(encoded) = encode_float_for_index(value) {
-                                    arena.push_field_index(
-                                        type_id,
-                                        ifd.field_id,
-                                        &encoded,
-                                        object_id,
-                                    );
-                                }
-                            }
-                            IndexedKind::String => {
-                                if let Value::String(s) = value {
-                                    let encoded = encode_str_for_index(s);
-                                    arena.push_field_index_var(
-                                        type_id,
-                                        ifd.field_id,
-                                        &encoded,
-                                        object_id,
-                                    );
-                                }
-                            }
-                            IndexedKind::Bytes => {
-                                if let Value::Bytes(b) = value {
-                                    let encoded = encode_bytes_for_index(b);
-                                    arena.push_field_index_var(
-                                        type_id,
-                                        ifd.field_id,
-                                        &encoded,
-                                        object_id,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Full-text rows: every posting of every term in the value,
-                // plus the `l:` doc row. Re-tokenizing the stored value is
-                // the only way to enumerate the postings (the index is keyed
-                // term-first), and it is exactly what the write path did.
-                if let Some(ft_fields) = self.fulltext_fields.get(&meta.type_name) {
-                    for ff in ft_fields {
-                        if let Some(Value::String(text)) = fields.get(&ff.name) {
-                            // The `l:` row is ALWAYS tombstoned when the value was a
-                            // String — even for an object written before `@fulltext`
-                            // was added (no rows yet): the tombstone puts the key in
-                            // this txn's write set, so a backfill chunk that is
-                            // indexing this very object right now conflicts with us
-                            // instead of resurrecting a deleted document. The
-                            // posting tombstones and the stats delta, though, are
-                            // gated on the row's presence (the witness that the
-                            // object was indexed and counted).
-                            let doc_key = ff.keys.doc(object_id);
-                            let was_indexed = self.storage.get(txn, &doc_key)?.is_some();
-                            if !was_indexed {
-                                arena.push_fulltext_doc(&ff.keys, object_id);
-                                continue;
-                            }
-                            let doc = tokenize_for_index(ff, text);
-                            arena.reserve(doc.terms.len() + 1);
-                            for (term, _) in &doc.terms {
-                                arena.push_fulltext_posting(&ff.keys, &encode_term(term), object_id);
-                            }
-                            arena.push_fulltext_doc(&ff.keys, object_id);
-                            ft_delta.add(type_id, ff.field_id, -1, -(doc.doc_len as i64));
-                        }
-                    }
-                }
+                self.stage_index_row_tombstones(txn, meta, (type_id, object_id), &fields, arena, ft_delta)?;
 
                 // Capture the deleted object's scalar fields for the Delete
                 // change event — the same payload create/update emit, so a
@@ -430,6 +319,10 @@ impl DatabaseCore {
 
         if let Some(incoming) = self.incoming_relations.get(&type_id) {
             'incoming: for inc in incoming {
+                // The policy applied below rests on this set being complete:
+                // a link into it committed after our snapshot must fail this
+                // delete, whose retry then sees the edge (GH #120).
+                arena.guard_edge_set(EdgeSet::Inbound, object_id, inc.rel_id);
                 let rev_prefix = KeyBuilder::reverse_edge_prefix(object_id, inc.rel_id);
                 let reverse_edges = self.scan_prefix_raw(txn, &rev_prefix)?;
                 if reverse_edges.is_empty() {
@@ -574,6 +467,12 @@ impl DatabaseCore {
         }
 
         for rel in &meta.forward_relations {
+            // Every outbound edge must die with the object: a link out of it
+            // committed after our snapshot (an edge this walk never saw, or
+            // a to-one relink past the cover's peer) must fail this delete,
+            // whose retry tombstones it too (GH #120). Guarded for every
+            // forward relation, whether scanned below or read from the cover.
+            arena.guard_edge_set(EdgeSet::Outbound, object_id, rel.rel_id);
             if covered_rel_ids.contains(&rel.rel_id) {
                 continue;
             }
@@ -595,8 +494,12 @@ impl DatabaseCore {
             }
         }
 
-        // Stage the object's own tombstone.
+        // Stage the object's own tombstone, and claim its removal: a link to
+        // or from it that read it as existing fails if it commits after us
+        // (GH #120). The `o:` tombstone alone would not do it: a link does
+        // not write `o:` and must not conflict with an update of either end.
         arena.push_object(type_id, object_id);
+        arena.claim_object_removal(type_id, object_id);
 
         // Drop the persisted `g:` generation key — but only for objects that
         // were UPDATED (generation >= 2). A never-updated object has no `g:`

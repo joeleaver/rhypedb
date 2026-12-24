@@ -1,7 +1,12 @@
 //! Compaction: merging, version GC, tombstones, size-tiered run selection and a model check.
 
 use super::*;
-use crate::lsm::compaction::pick_tiered_run;
+use crate::lsm::compaction::pick_run;
+
+/// Run selection where no merge frees anything: by size alone.
+fn pick_tiered_run(sizes: &[u64], min_merge: usize) -> Option<std::ops::Range<usize>> {
+    pick_run(sizes, min_merge, |_| None)
+}
 
 #[test]
 fn compaction_merges_sst_files() {
@@ -250,11 +255,11 @@ fn compaction_gcs_old_versions_after_txns_are_merely_dropped() {
     );
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, b"hot").unwrap().as_deref(),
+        tree.get_at(&snap, b"hot").unwrap().as_deref(),
         Some(format!("v{}", UPDATES - 1).as_bytes())
     );
     // The dropped read-write txn's buffered write was never applied.
-    assert_eq!(tree.get_at(snap, b"never").unwrap(), None);
+    assert_eq!(tree.get_at(&snap, b"never").unwrap(), None);
 }
 
 /// Counterpart: a txn that is genuinely LIVE still pins its versions
@@ -382,6 +387,30 @@ fn pick_tiered_run_merges_similar_sizes_from_the_newest_end() {
     assert_eq!(pick_tiered_run(&growing, 4), Some(28..32));
 }
 
+/// GH #146: files too big to join by size join a run whose tombstones hide at
+/// least half of them, and two files are then enough.
+#[test]
+fn pick_run_reaches_big_files_only_when_the_merge_frees_them() {
+    // A big file, and a small one whose tombstones hide most of it.
+    let sizes = [1000, 10];
+    assert_eq!(pick_run(&sizes, 4, |_| None), None, "nothing to free: too few files");
+    assert_eq!(pick_run(&sizes, 4, |run| (run == (1..2)).then_some(0)), Some(0..2));
+    // A run that grows by size alone still needs `min_merge` files.
+    assert_eq!(pick_run(&[10, 10], 4, |_| Some(0)), None);
+    // The rows may be further back than the next file: the run jumps there, and
+    // `reaches` is asked only where size did not decide.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let reaches = |run: std::ops::Range<usize>| {
+        asked.borrow_mut().push((run.start, run.end));
+        (run.start == 3).then_some(1)
+    };
+    assert_eq!(pick_run(&[500, 1000, 200, 10, 10], 4, reaches), Some(0..5));
+    assert_eq!(*asked.borrow(), vec![(3, 5)], "size took in the oldest file");
+    // A plain run of the newest files takes in an older file it frees.
+    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |_| None), Some(1..5));
+    assert_eq!(pick_run(&[1000, 4, 4, 4, 4], 4, |run| (run.start == 1).then_some(0)), Some(0..5));
+}
+
 fn sst_names(tree: &LsmTree) -> Vec<PathBuf> {
     tree.levels()
         .ssts
@@ -418,14 +447,14 @@ fn tiered_compaction_leaves_a_big_old_sst_alone() {
     let snap = tree.read_snapshot();
     for f in 0..4u32 {
         assert_eq!(
-            tree.get_at(snap, format!("small{f}").as_bytes())
+            tree.get_at(&snap, format!("small{f}").as_bytes())
                 .unwrap()
                 .as_deref(),
             Some(&b"v"[..])
         );
     }
     assert_eq!(
-        tree.get_at(snap, b"big00042").unwrap().as_deref(),
+        tree.get_at(&snap, b"big00042").unwrap().as_deref(),
         Some(big_val.as_slice())
     );
 }
@@ -457,7 +486,7 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
     assert_eq!(tree.sst_count(), 2, "small SSTs merged above the big one");
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, b"victim").unwrap(),
+        tree.get_at(&snap, b"victim").unwrap(),
         None,
         "tombstone kept"
     );
@@ -473,7 +502,7 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
 
     // A full (bottommost) compaction removes both the value and the tombstone.
     tree.compact().unwrap();
-    assert_eq!(tree.get_at(tree.read_snapshot(), b"victim").unwrap(), None);
+    assert_eq!(tree.get_at(&tree.read_snapshot(), b"victim").unwrap(), None);
     let mut victim_entries = 0;
     tree.levels().ssts[0]
         .try_for_each_entry(|k, _| {
@@ -487,7 +516,7 @@ fn tombstones_drop_only_in_a_bottommost_merge() {
     let reopened = LsmTree::open(test_config(dir.path())).unwrap();
     assert_eq!(
         reopened
-            .get_at(reopened.read_snapshot(), b"victim")
+            .get_at(&reopened.read_snapshot(), b"victim")
             .unwrap(),
         None
     );
@@ -518,12 +547,12 @@ fn compaction_gc_groups_versions_split_by_an_interleaved_key() {
     tree.compact().unwrap();
     let snap = tree.read_snapshot();
     assert_eq!(
-        tree.get_at(snap, b"K").unwrap(),
+        tree.get_at(&snap, b"K").unwrap(),
         None,
         "deleted K resurrected"
     );
     assert_eq!(
-        tree.get_at(snap, &between).unwrap().as_deref(),
+        tree.get_at(&snap, &between).unwrap().as_deref(),
         Some(&b"neighbor"[..])
     );
     let mut k_entries = 0;
@@ -605,7 +634,7 @@ fn compaction_matches_a_model_under_random_workload() {
         let snap = tree.read_snapshot();
         for k in &keys {
             assert_eq!(
-                tree.get_at(snap, k).unwrap().as_deref(),
+                tree.get_at(&snap, k).unwrap().as_deref(),
                 model.get(k).map(|v| v.as_slice()),
                 "{compression:?} key {k:?}"
             );
@@ -614,7 +643,7 @@ fn compaction_matches_a_model_under_random_workload() {
         let snap = tree.read_snapshot();
         for k in &keys {
             assert_eq!(
-                tree.get_at(snap, k).unwrap().as_deref(),
+                tree.get_at(&snap, k).unwrap().as_deref(),
                 model.get(k).map(|v| v.as_slice()),
                 "{compression:?} after full compaction, key {k:?}"
             );

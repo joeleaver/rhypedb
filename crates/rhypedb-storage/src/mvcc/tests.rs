@@ -2,10 +2,11 @@
 //! snapshot-hold bookkeeping.
 
 use super::*;
+use crate::Error;
 
 // A no-op apply: the manager-level tests exercise version + conflict logic,
 // not the WAL/memtable apply (that is covered at the LsmTree level).
-fn noop_apply(_v: u64, _w: &[(Bytes, Option<Bytes>)]) -> Result<()> {
+fn noop_apply(_v: u64, _w: &[(Bytes, Option<Bytes>)], _r: &[(Bytes, Bytes)]) -> Result<()> {
     Ok(())
 }
 
@@ -68,7 +69,7 @@ fn read_only_transactions_always_commit() {
     let mut txn = tm.begin();
     // No writes buffered.
     let version = tm.commit(&mut txn, noop_apply).unwrap();
-    assert_eq!(version, txn.snapshot());
+    assert_eq!(version, txn.snapshot_version());
     // A read-only commit consumes no version.
     assert_eq!(tm.current_version(), 0);
 }
@@ -99,7 +100,7 @@ fn min_active_snapshot_tracking() {
     let tm = TransactionManager::new();
     let txn1 = tm.begin();
     let _txn2 = tm.begin();
-    assert_eq!(tm.min_active_snapshot(), txn1.snapshot());
+    assert_eq!(tm.min_active_snapshot(), txn1.snapshot_version());
 }
 
 #[test]
@@ -139,11 +140,11 @@ fn shared_snapshot_refcount_survives_one_drop() {
     let tm = TransactionManager::new();
     let a = tm.begin();
     let b = tm.begin();
-    assert_eq!(a.snapshot(), b.snapshot());
+    assert_eq!(a.snapshot_version(), b.snapshot_version());
     assert_eq!(tm.active_snapshot_stats(), (1, 2));
     drop(a);
     // b still holds the shared snapshot value.
-    assert_eq!(tm.min_active_snapshot(), b.snapshot());
+    assert_eq!(tm.min_active_snapshot(), b.snapshot_version());
     assert_eq!(tm.active_snapshot_stats(), (1, 1));
     drop(b);
     assert_eq!(tm.min_active_snapshot(), u64::MAX);
@@ -170,7 +171,7 @@ fn commit_or_abort_then_drop_releases_exactly_once() {
     drop(aborted);
 
     assert_eq!(tm.active_snapshot_stats(), (1, 1));
-    assert_eq!(tm.min_active_snapshot(), witness.snapshot());
+    assert_eq!(tm.min_active_snapshot(), witness.snapshot_version());
     drop(witness);
     assert_eq!(tm.min_active_snapshot(), u64::MAX);
 }
@@ -242,7 +243,7 @@ fn apply_error_burns_version_but_does_not_publish() {
     let tm = TransactionManager::new();
     let mut t = tm.begin();
     t.record_put(Bytes::from("k"), Bytes::from("v"));
-    let r = tm.commit(&mut t, |_v, _w| Err(Error::WalCorrupted("boom".into())));
+    let r = tm.commit(&mut t, |_v, _w, _r| Err(Error::WalCorrupted("boom".into())));
     assert!(r.is_err());
     // The failed version (1) is NOT published — readers don't see it.
     assert_eq!(tm.current_version(), 0);
@@ -322,7 +323,7 @@ fn conflict_tokens_are_never_applied() {
     let mut txn = tm.begin();
     txn.record_put(Bytes::from("k"), Bytes::from("v"));
     txn.record_conflict_token(Bytes::from("token"));
-    tm.commit(&mut txn, |_v, writes| {
+    tm.commit(&mut txn, |_v, writes, _r| {
         assert_eq!(writes.len(), 1, "a token is not a write");
         assert_eq!(writes[0].0, Bytes::from("k"));
         Ok(())
@@ -355,7 +356,7 @@ fn unchecked_put_never_fails_its_own_commit() {
     // checked put would lose to. The unchecked put commits, and is applied.
     fg.record_put_unchecked(Bytes::from("marker"), Bytes::from("owed"));
     let mut applied = Vec::new();
-    tm.commit(&mut fg, |_, writes| {
+    tm.commit(&mut fg, |_, writes, _r| {
         applied.extend(writes.iter().cloned());
         Ok(())
     })
@@ -406,4 +407,86 @@ fn a_later_checked_write_of_the_key_is_checked_again() {
         checked_last(&mut fg);
         assert!(matches!(tm.commit(&mut fg, noop_apply), Err(Error::WriteConflict)));
     }
+}
+
+/// `begin` must read its snapshot under the lock it registers it with. Here it
+/// is held up at that lock while a commit is published: a snapshot read before
+/// the lock would be older than one the commit's log trim, or a compaction,
+/// had already stopped protecting. (The sleep only gives a `begin` that reads
+/// too early time to do so; correct code passes at any timing.)
+#[test]
+fn begin_reads_its_snapshot_under_the_active_set_lock() {
+    let tm = TransactionManager::recover_at_version(10);
+    std::thread::scope(|s| {
+        let active = tm.active_snapshots.write();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let tm = &tm;
+        let begun = s.spawn(move || {
+            started.send(()).unwrap();
+            tm.begin()
+        });
+        has_started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tm.visible_version.store(11, Ordering::Release);
+        drop(active);
+
+        let txn = begun.join().unwrap();
+        assert_eq!(txn.snapshot_version(), 11);
+        assert_eq!(tm.min_active_snapshot(), 11);
+    });
+}
+
+/// A read hold costs writers nothing: the conflict log is trimmed as if it
+/// were not there, and only real conflicts fail. (A transaction's snapshot
+/// does keep the log's entries: it needs them to commit.)
+#[test]
+fn a_read_hold_neither_keeps_the_conflict_log_nor_fails_writers() {
+    let tm = TransactionManager::new();
+    let commit = |key: &'static str| {
+        let mut txn = tm.begin();
+        txn.record_put(Bytes::from(key), Bytes::from("v"));
+        tm.commit(&mut txn, noop_apply).unwrap();
+    };
+    commit("k");
+    let held = tm.read_snapshot();
+    for _ in 0..1000 {
+        commit("k");
+    }
+    let logged = tm.commit_mu.lock().logged_commits();
+    assert!(logged <= 2, "the log kept {logged} commits");
+    assert_eq!(tm.gc_horizon(), held.version());
+
+    let (mut a, mut b, mut c) = (tm.begin(), tm.begin(), tm.begin());
+    a.record_put(Bytes::from("k"), Bytes::from("a"));
+    b.record_put(Bytes::from("k"), Bytes::from("b"));
+    c.record_put(Bytes::from("other"), Bytes::from("c"));
+    tm.commit(&mut a, noop_apply).unwrap();
+    assert!(matches!(
+        tm.commit(&mut b, noop_apply),
+        Err(Error::WriteConflict)
+    ));
+    tm.commit(&mut c, noop_apply).unwrap();
+}
+
+/// A clone of a transaction's snapshot outlives it, and keeps the conflict log
+/// until it is dropped. It makes nothing conflict.
+#[test]
+fn a_kept_transaction_snapshot_keeps_the_conflict_log() {
+    let tm = TransactionManager::new();
+    let commit = || {
+        let mut txn = tm.begin();
+        txn.record_put(Bytes::from("k"), Bytes::from("v"));
+        tm.commit(&mut txn, noop_apply).unwrap();
+    };
+    let logged = || tm.commit_mu.lock().logged_commits();
+    let txn = tm.begin();
+    let held = Arc::clone(txn.snapshot());
+    drop(txn);
+    for _ in 0..100 {
+        commit();
+    }
+    assert_eq!(logged(), 100);
+    drop(held);
+    commit();
+    assert!(logged() <= 2, "the log kept {} commits", logged());
 }

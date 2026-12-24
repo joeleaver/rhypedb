@@ -1,82 +1,26 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-
-/// A committed transaction's written keys, for conflict detection: the SORTED,
-/// de-duplicated 64-bit fingerprints of the keys (8 bytes per key, binary
-/// searchable) rather than the keys themselves — which would also pin every
-/// written key's allocation for as long as the entry stays in the log. Two
-/// different keys sharing a fingerprint can only cause a spurious
-/// `WriteConflict` (the caller retries), never a missed one. AHash: ~10× faster
-/// than SipHash on short keys; not HashDoS-resistant, which is fine for keys
-/// this process writes itself.
-type WriteSet = Box<[u64]>;
-
-/// Conflict-log capacity, in total logged keys across all entries (8 bytes
-/// each: 8 MB). Entries are normally trimmed as soon as no active snapshot
-/// predates them; the caps only bite while a transaction stays open across a
-/// long stretch of other commits.
-const MAX_LOGGED_KEYS: usize = 1 << 20;
-/// Conflict-log capacity, in entries (bounds per-entry overhead for streams of
-/// tiny commits).
-const MAX_LOGGED_TXNS: usize = 1 << 16;
+use std::collections::{HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
-use crate::{Error, Result};
+use crate::Result;
+use crate::snapshot::{ReadHolds, ReadSnapshot, SharedHolds};
 
-/// Refcounted active-snapshot registry: snapshot version → number of live
-/// transactions holding it. Shared (`Arc`) between the manager and every
-/// [`Transaction`] it hands out, so a transaction can release its own hold on
-/// drop without a back-reference to the manager (see `Transaction::release`).
-type ActiveSnapshots = Arc<RwLock<HashMap<u64, u64>>>;
+mod commit_log;
+mod group;
+mod key_log;
+pub(crate) mod range;
+mod txn_ranges;
 
-/// Release one hold on `snapshot`, removing it from the active set only when
-/// the last transaction holding that version finishes.
-fn release_hold(active: &RwLock<HashMap<u64, u64>>, snapshot: u64) {
-    let mut guard = active.write();
-    if let Some(count) = guard.get_mut(&snapshot) {
-        *count -= 1;
-        if *count == 0 {
-            guard.remove(&snapshot);
-        }
-    }
-}
-
-/// Whether two sorted fingerprint slices share an element. Binary-searches the
-/// smaller in the larger: O(small · log large).
-fn sorted_intersect(a: &[u64], b: &[u64]) -> bool {
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    small.iter().any(|x| large.binary_search(x).is_ok())
-}
-
-/// Tracks a committed transaction for write-write conflict detection.
-struct CommittedTxn {
-    commit_version: u64,
-    write_set: WriteSet,
-}
-
-/// The serialized commit state: the next commit version to reserve plus the
-/// recent-commit log used for conflict detection. Guarded by
-/// `TransactionManager::commit_mu` so the WHOLE commit critical section
-/// (conflict-check → reserve version → apply durably → record → publish) is one
-/// indivisible step. Nothing outside a held `commit_mu` touches these fields, so
-/// there is no drop-then-relock window in which a racing committer could slip a
-/// conflicting write past the check.
-struct CommitState {
-    next_version: u64,
-    committed_log: VecDeque<CommittedTxn>,
-    /// Total fingerprints across `committed_log` (for `MAX_LOGGED_KEYS`).
-    logged_keys: usize,
-    /// Highest commit version dropped from the log by a CAPACITY trim while it
-    /// may still have been needed (0 = never). A transaction whose snapshot is
-    /// below this cannot be proven conflict-free — a write it must conflict
-    /// with may be among the dropped entries — so its commit is refused.
-    /// (Ordinary trimming only drops versions older than every active
-    /// snapshot, which no transaction can need, and does not move this.)
-    trimmed_through: u64,
-}
+pub(crate) use commit_log::Claims;
+use commit_log::{CommitState, LogCaps, MAX_LOGGED_KEYS, MAX_LOGGED_TXNS};
+pub(crate) use group::{Group, GroupCommit};
+pub(crate) use key_log::MAX_KEY_LOG_BYTES;
+use range::StatementWrites;
+use txn_ranges::TxnRanges;
 
 /// MVCC transaction manager.
 ///
@@ -95,27 +39,36 @@ pub struct TransactionManager {
     visible_version: AtomicU64,
     /// Serializes the entire commit critical section (see `CommitState`).
     commit_mu: Mutex<CommitState>,
-    /// Active read snapshots, REFCOUNTED by snapshot version. Two transactions
-    /// can begin at the same visible version (no commit between their `begin`s),
+    /// The snapshots of live transactions, REFCOUNTED by snapshot version. Two
+    /// transactions can begin at the same visible version (no commit between
+    /// their `begin`s),
     /// so the same snapshot value can be held by several readers at once; a plain
     /// set would let one transaction's commit/abort evict a value another reader
     /// still holds, wrongly raising `min_active_snapshot()` and letting
     /// compaction GC a version — or the conflict-log trim drop an entry — that
     /// the surviving reader still needs. The count is incremented at `begin` and
-    /// decremented exactly once per transaction — at commit/abort, or on DROP
-    /// of a transaction that was never finished; the key is removed at zero.
+    /// decremented exactly once per transaction: at commit/abort, or on DROP of
+    /// a transaction that was never finished, or once the last clone of its
+    /// [`ReadSnapshot`] goes if that is later (an open range scan has one). The
+    /// key is removed at zero.
     ///
     /// The drop-release is load-bearing: engine paths routinely `drop(txn)` a
     /// read txn (open/rebuild, migrations, `?` error returns). Before it existed
     /// each such drop leaked a hold forever, pinning `min_active_snapshot()` at
     /// (typically) the recovery version, so compaction kept every version
     /// written since process start — unbounded disk growth on hot keys.
-    active_snapshots: ActiveSnapshots,
+    active_snapshots: SharedHolds,
+    /// The snapshots of read-only operations (see [`crate::snapshot`]). Apart
+    /// from `active_snapshots`, because only a transaction needs the conflict
+    /// log: a long read must not keep its entries.
+    read_holds: ReadHolds,
     /// Fingerprints keys for the conflict log (fixed per manager, so commit
     /// and check agree).
     key_hasher: ahash::RandomState,
-    max_logged_keys: usize,
-    max_logged_txns: usize,
+    log_caps: LogCaps,
+    /// Whether the commit log also keeps keys (see [`crate::range_delete`]),
+    /// for a look without `commit_mu`. Set under it, never cleared.
+    key_log_on: AtomicBool,
 }
 
 impl Default for TransactionManager {
@@ -126,19 +79,7 @@ impl Default for TransactionManager {
 
 impl TransactionManager {
     pub fn new() -> Self {
-        Self {
-            visible_version: AtomicU64::new(0),
-            commit_mu: Mutex::new(CommitState {
-                next_version: 1,
-                committed_log: VecDeque::new(),
-                logged_keys: 0,
-                trimmed_through: 0,
-            }),
-            active_snapshots: Arc::new(RwLock::new(HashMap::new())),
-            key_hasher: ahash::RandomState::new(),
-            max_logged_keys: MAX_LOGGED_KEYS,
-            max_logged_txns: MAX_LOGGED_TXNS,
-        }
+        Self::recover_at_version(0)
     }
 
     /// Create a transaction manager that resumes from a known version.
@@ -146,41 +87,85 @@ impl TransactionManager {
     pub fn recover_at_version(version: u64) -> Self {
         Self {
             visible_version: AtomicU64::new(version),
-            commit_mu: Mutex::new(CommitState {
-                next_version: version + 1,
-                committed_log: VecDeque::new(),
-                logged_keys: 0,
-                trimmed_through: 0,
-            }),
-            active_snapshots: Arc::new(RwLock::new(HashMap::new())),
+            commit_mu: Mutex::new(CommitState::starting_at(version + 1)),
+            active_snapshots: SharedHolds::default(),
+            read_holds: ReadHolds::new(),
             key_hasher: ahash::RandomState::new(),
-            max_logged_keys: MAX_LOGGED_KEYS,
-            max_logged_txns: MAX_LOGGED_TXNS,
+            log_caps: LogCaps {
+                keys: MAX_LOGGED_KEYS,
+                txns: MAX_LOGGED_TXNS,
+                key_bytes: MAX_KEY_LOG_BYTES,
+            },
+            key_log_on: AtomicBool::new(false),
         }
     }
 
-    /// Start a new transaction, returning its snapshot version.
-    pub fn begin(&self) -> Transaction {
-        let snapshot = self.visible_version.load(Ordering::Acquire);
-        *self.active_snapshots.write().entry(snapshot).or_insert(0) += 1;
-        Transaction {
-            snapshot,
-            writes: Vec::new(),
-            index: HashMap::default(),
-            read_guards: Vec::new(),
-            conflict_tokens: Vec::new(),
-            unchecked: HashSet::default(),
-            statements: None,
-            hold: Some(Arc::clone(&self.active_snapshots)),
+    /// Keep the keys of every commit from now on, for the conflict check of
+    /// range deletes. Does nothing once started.
+    pub(crate) fn start_key_log(&self) {
+        if !self.key_log_on.load(Ordering::Acquire) {
+            self.start_key_log_in(&mut self.commit_mu.lock());
         }
+    }
+
+    fn start_key_log_in(&self, state: &mut CommitState) {
+        // Nothing can be published meanwhile: `state` is locked.
+        state.start_key_log(self.visible_version.load(Ordering::Acquire));
+        self.key_log_on.store(true, Ordering::Release);
+    }
+
+    /// Fail with `WriteConflict` if committing `txn` now would.
+    pub(crate) fn check_conflicts(&self, txn: &Transaction) -> Result<()> {
+        let claims = Claims::of(txn, &self.key_hasher);
+        let mut state = self.commit_mu.lock();
+        if txn.ranges().is_some() {
+            self.start_key_log_in(&mut state);
+        }
+        state.check(txn, &claims)
+    }
+
+    /// Prepare the conflict check of `txn`'s commit, as far as it can be
+    /// without the commit lock.
+    pub(crate) fn claims(&self, txn: &Transaction) -> Claims {
+        let claims = Claims::of(txn, &self.key_hasher);
+        if self.key_log_on.load(Ordering::Acquire) {
+            claims.prepare_for_ranges(txn, self.log_caps.key_bytes);
+        }
+        claims
+    }
+
+    /// Start a new transaction at a snapshot of the latest committed state.
+    ///
+    /// The snapshot is read and registered under one hold of the active-set
+    /// lock. Were it read first, commits finishing before it was registered
+    /// would not know of it: they could trim the conflict-log entries it needs
+    /// (its commit would then miss a conflict, a lost update), and compaction
+    /// could drop the versions it reads. Read under the lock, a snapshot that
+    /// some `min` over the active set missed is at least the version visible
+    /// when that `min` was taken, so every version it reads is kept. The log
+    /// trim runs before its commit is published, so it relies on one more
+    /// thing: the committer holds its own snapshot until after the publish,
+    /// which keeps the trim from dropping that commit's own entry.
+    pub fn begin(&self) -> Transaction {
+        let snapshot = ReadSnapshot::register_shared(&self.active_snapshots, &self.visible_version);
+        Transaction::empty(snapshot.version(), Some(Arc::new(snapshot)))
+    }
+
+    /// Take a snapshot of the latest committed state for a read-only operation.
+    /// Takes no lock, and never makes a writer conflict or wait.
+    #[inline]
+    pub fn read_snapshot(&self) -> ReadSnapshot {
+        self.read_holds.acquire(&self.visible_version)
     }
 
     /// Commit a transaction's buffered writes.
     ///
-    /// `apply(commit_version, writes)` durably applies the buffer (WAL append +
-    /// memtable inserts) at the assigned version. It runs INSIDE the serialized
-    /// critical section, AFTER the conflict check + version reservation and
-    /// BEFORE the version is published, which gives three guarantees:
+    /// `apply(commit_version, writes, ranges)` durably applies the buffer (WAL
+    /// append + memtable inserts) at the assigned version: `ranges` are the
+    /// `[from, to)` ranges it deletes, which hide only LOWER versions. It runs
+    /// INSIDE the serialized critical section, AFTER the conflict check +
+    /// version reservation and BEFORE the version is published, which gives
+    /// three guarantees:
     ///
     /// * a conflict LOSER's buffer is never applied — the early return on
     ///   conflict happens before `apply`, so it can't overwrite the winner;
@@ -188,139 +173,41 @@ impl TransactionManager {
     ///   published last, after `apply` returns;
     /// * same-key writers serialize, so apply order is well defined.
     ///
-    /// On `apply` error the reserved version is NOT consumed and NOT published
-    /// (the next commit reuses it), and the caller aborts.
+    /// On `apply` error the reserved version is consumed but NOT published, and
+    /// nothing is logged for conflicts. The transaction is left as it was: the
+    /// caller aborts it, or commits it again at a new version.
     ///
     /// The empty-write fast path consumes NO version (a read-only/no-op txn must
     /// not advance the visible version past a version no apply ever published).
     pub fn commit<F>(&self, txn: &mut Transaction, apply: F) -> Result<u64>
     where
-        F: FnOnce(u64, &[(Bytes, Option<Bytes>)]) -> Result<()>,
+        F: FnOnce(u64, &[(Bytes, Option<Bytes>)], &[(Bytes, Bytes)]) -> Result<()>,
     {
-        if txn.writes.is_empty() {
+        if txn.is_empty() {
             txn.release();
-            return Ok(txn.snapshot);
+            return Ok(txn.version);
         }
 
         // Fingerprint our keys once, outside the lock.
-        // Conflict tokens join the write set (so a later transaction guarding
-        // one conflicts with this commit) but, unlike writes, are never applied.
-        let mut write_set: Vec<u64> = txn
-            .writes
-            .iter()
-            .map(|(k, _)| k)
-            .chain(txn.conflict_tokens.iter())
-            .map(|k| self.key_hasher.hash_one(k))
-            .collect();
-        write_set.sort_unstable();
-        write_set.dedup();
-        // The keys this transaction checks for conflicts: every logged key
-        // except its unchecked puts (see `record_put_unchecked`), which are
-        // logged so later transactions conflict with them, but never make
-        // this one fail.
-        let check_set: std::borrow::Cow<'_, [u64]> = if txn.unchecked.is_empty() {
-            std::borrow::Cow::Borrowed(&write_set)
-        } else {
-            let mut checked: Vec<u64> = txn
-                .writes
-                .iter()
-                .map(|(k, _)| k)
-                .filter(|k| !txn.unchecked.contains(*k))
-                .chain(txn.conflict_tokens.iter())
-                .map(|k| self.key_hasher.hash_one(k))
-                .collect();
-            checked.sort_unstable();
-            checked.dedup();
-            std::borrow::Cow::Owned(checked)
-        };
-        // Read guards join the conflict check but are not logged: they are not
-        // writes, so no later transaction can conflict with them.
-        let mut guard_set: Vec<u64> = txn
-            .read_guards
-            .iter()
-            .map(|k| self.key_hasher.hash_one(k))
-            .collect();
-        guard_set.sort_unstable();
-        guard_set.dedup();
-
-        let mut state = self.commit_mu.lock();
-
-        // The log no longer holds every commit since our snapshot: one we
-        // conflict with may have been trimmed for capacity. Refuse rather than
-        // risk a silent lost update.
-        if txn.snapshot < state.trimmed_through {
-            return Err(Error::WriteConflict);
+        let mut claims = self.claims(txn);
+        let mut group = self.start_group();
+        if txn.ranges().is_some() {
+            // Normally started long ago, by `LsmCore::delete_range`.
+            group.start_key_log();
         }
+        // The lock is held continuously through publish — no relock window. On
+        // a conflict, return WITHOUT applying or consuming a version.
+        group.check(txn, &claims)?;
+        let version = group.add(txn, &mut claims).expect("the first of a group loses to nobody in it");
+        let commit = &group.commits()[0];
+        apply(version, commit.writes(), &commit.ranges)?;
+        group.publish();
+        drop(group);
 
-        // Conflict check: any transaction committed AFTER our snapshot that wrote
-        // one of our keys. Held continuously through publish — no relock window.
-        for committed in state.committed_log.iter() {
-            if committed.commit_version <= txn.snapshot {
-                continue;
-            }
-            if sorted_intersect(&check_set, &committed.write_set)
-                || sorted_intersect(&guard_set, &committed.write_set)
-            {
-                // Conflict: return WITHOUT applying or consuming a version.
-                return Err(Error::WriteConflict);
-            }
-        }
-
-        // Reserve AND consume the version up front (do NOT publish it yet). A
-        // failed apply burns this version rather than reusing it: `append_txn`
-        // may have already written its data+footer to the page cache before a
-        // later `sync()` errored, so reusing the version for the next txn could
-        // alias that abandoned-but-page-resident batch on replay. Burning it
-        // (a harmless gap in committed versions) keeps every persisted batch at a
-        // unique version.
-        let commit_version = state.next_version;
-        state.next_version = commit_version + 1;
-
-        // Apply durably at the reserved version, still inside the lock. On error
-        // the version is consumed (above) but NEVER published, and the caller
-        // aborts.
-        apply(commit_version, &txn.writes)?;
-
-        drop(check_set);
-        state.logged_keys += write_set.len();
-        state.committed_log.push_back(CommittedTxn {
-            commit_version,
-            write_set: write_set.into_boxed_slice(),
-        });
-
-        // Trim entries no longer needed for conflict detection.
-        let min_active = self
-            .active_snapshots
-            .read()
-            .keys()
-            .copied()
-            .min()
-            .unwrap_or(u64::MAX);
-        while let Some(front) = state.committed_log.front() {
-            if front.commit_version < min_active {
-                let popped = state.committed_log.pop_front().expect("front exists");
-                state.logged_keys -= popped.write_set.len();
-            } else {
-                break;
-            }
-        }
-        // Capacity trim: these entries may still be needed by an open
-        // transaction, so record how far the log is now incomplete.
-        while state.committed_log.len() > self.max_logged_txns
-            || state.logged_keys > self.max_logged_keys
-        {
-            let Some(popped) = state.committed_log.pop_front() else { break };
-            state.logged_keys -= popped.write_set.len();
-            state.trimmed_through = state.trimmed_through.max(popped.commit_version);
-        }
-
-        // PUBLISH last (Release): the data is now in the memtable, so making the
-        // version visible can never expose a hole.
-        self.visible_version.store(commit_version, Ordering::Release);
-        drop(state);
-
+        // Only after the publish: the log trim in it depends on this hold (see
+        // `begin`).
         txn.release();
-        Ok(commit_version)
+        Ok(version)
     }
 
     /// Abort a transaction: drop its buffered writes (never applied) and release
@@ -329,24 +216,49 @@ impl TransactionManager {
         txn.release();
     }
 
-    /// Returns the minimum active snapshot version, or u64::MAX if none active.
-    /// Used to decide which old versions can be garbage-collected during compaction.
-    pub fn min_active_snapshot(&self) -> u64 {
-        self.active_snapshots
-            .read()
-            .keys()
-            .copied()
-            .min()
-            .unwrap_or(u64::MAX)
+    /// The version garbage collection may work up to: for every key, the
+    /// newest version at or below it is the oldest one any read, in progress
+    /// or yet to start, can need.
+    ///
+    /// It is the minimum of every registered snapshot AND the visible version,
+    /// so it is a real version even when nothing is registered. The visible
+    /// version is loaded first, and both the order and including it matter: a
+    /// snapshot registered after its registry was looked at is missed here,
+    /// but reads at that version or later (see [`crate::snapshot`] for reads,
+    /// [`begin`](Self::begin) for transactions).
+    pub fn gc_horizon(&self) -> u64 {
+        let visible = self.visible_version.load(Ordering::SeqCst);
+        visible.min(self.min_active_snapshot())
     }
 
-    /// Observability: `(distinct snapshot versions held, total holds)`. A
-    /// steadily non-zero count with a growing `current_version() -
-    /// min_active_snapshot()` lag is the signature of a leaked/long-lived txn
-    /// pinning compaction GC.
+    /// The oldest snapshot held, by a transaction or a read, or `u64::MAX` if
+    /// there is none. For observing what is held; garbage collection must use
+    /// [`gc_horizon`](Self::gc_horizon), which also covers the snapshots taken
+    /// while it looks.
+    pub fn min_active_snapshot(&self) -> u64 {
+        let mut min = u64::MAX;
+        self.for_each_hold(|version, _| min = min.min(version));
+        min
+    }
+
+    /// Observability: `(distinct snapshot versions held, total holds)`, over
+    /// transactions and reads. A steadily non-zero count with a growing
+    /// `current_version() - min_active_snapshot()` lag is the signature of a
+    /// leaked/long-lived txn or snapshot pinning compaction GC.
     pub fn active_snapshot_stats(&self) -> (usize, u64) {
-        let guard = self.active_snapshots.read();
-        (guard.len(), guard.values().sum())
+        let (mut versions, mut holds) = (HashSet::new(), 0);
+        self.for_each_hold(|version, count| {
+            versions.insert(version);
+            holds += count;
+        });
+        (versions.len(), holds)
+    }
+
+    fn for_each_hold(&self, mut f: impl FnMut(u64, u64)) {
+        for (&version, &count) in self.active_snapshots.read().iter() {
+            f(version, count);
+        }
+        self.read_holds.for_each(f);
     }
 
     /// Current reader-visible version (latest fully-applied + published commit).
@@ -367,11 +279,24 @@ impl TransactionManager {
 /// transaction) calls [`end_statement`](Self::end_statement) after each one:
 /// from then on its reads see every write of its FINISHED statements, layered
 /// over the snapshot, but still never the writes of the statement in progress.
+///
+/// Dropping an unfinished transaction is an abort: its writes are discarded and
+/// its snapshot released, so no code path (early `?` return, `drop(txn)`, panic
+/// unwind) can leak a hold on [`TransactionManager::gc_horizon`]. The snapshot
+/// stays held while a clone of it, or a range scan started here, is alive.
 pub struct Transaction {
-    snapshot: u64,
-    /// Buffered writes, insertion-ordered with at most one entry per key
-    /// (last-write-wins via `index`). `None` = tombstone. Drives both the WAL
-    /// append and the memtable apply at commit, from the same sequence.
+    /// The version of `snapshot`, which outlives it.
+    version: u64,
+    /// The snapshot this transaction reads at, registered in the manager's
+    /// active set; `Some` until the txn is finished (commit/abort) or dropped,
+    /// and released when the last reference goes. It owns no write path, so
+    /// dropping an unfinished txn can only release the snapshot — its buffered
+    /// writes are discarded, never applied.
+    snapshot: Option<Arc<ReadSnapshot>>,
+    /// Buffered writes, at most one entry per key (last-write-wins via
+    /// `index`), in insertion order until a range delete takes some out. `None`
+    /// = tombstone. Drives both the WAL append and the memtable apply at
+    /// commit, from the same sequence.
     writes: Vec<(Bytes, Option<Bytes>)>,
     /// key → index into `writes`, for O(1) last-write-wins coalescing.
     index: HashMap<Bytes, usize, ahash::RandomState>,
@@ -391,26 +316,64 @@ pub struct Transaction {
     /// [`end_statement`](Self::end_statement) (so a single-statement
     /// transaction pays nothing and reads exactly as before).
     statements: Option<Statements>,
-    /// The live hold on `snapshot` in the manager's active set; `Some` until the
-    /// txn is finished (commit/abort) or dropped. `take()`-on-release makes the
-    /// release exactly-once across commit/abort/drop. It owns no write path, so
-    /// dropping an unfinished txn can only release the snapshot — its buffered
-    /// writes are discarded, never applied.
-    hold: Option<ActiveSnapshots>,
+    /// Range deletes; `None` until the first.
+    ranges: Option<Box<TxnRanges>>,
 }
 
 impl Transaction {
-    pub fn snapshot(&self) -> u64 {
-        self.snapshot
+    #[inline]
+    fn empty(version: u64, snapshot: Option<Arc<ReadSnapshot>>) -> Self {
+        Self {
+            version,
+            snapshot,
+            writes: Vec::new(),
+            index: HashMap::default(),
+            read_guards: Vec::new(),
+            conflict_tokens: Vec::new(),
+            unchecked: HashSet::default(),
+            statements: None,
+            ranges: None,
+        }
     }
 
-    /// Release this txn's snapshot hold (idempotent — the second call is a
-    /// no-op, so commit/abort followed by drop never double-decrements a
-    /// refcount another txn shares).
-    fn release(&mut self) {
-        if let Some(active) = self.hold.take() {
-            release_hold(&active, self.snapshot);
-        }
+    /// Move the whole transaction out, its snapshot included, leaving one that
+    /// is finished and empty.
+    pub(crate) fn take(&mut self) -> Self {
+        let finished = Self::empty(self.version, None);
+        std::mem::replace(self, finished)
+    }
+
+    /// The snapshot this transaction reads at, for the tree's `*_at` reads.
+    /// Clone the `Arc` to keep reading at it while writing to the transaction;
+    /// the hold then lasts until the clone is dropped too.
+    ///
+    /// # Panics
+    ///
+    /// If the transaction has been committed or aborted: its hold is released,
+    /// so compaction may have dropped the versions a read at it would need.
+    /// Take a new snapshot instead.
+    pub fn snapshot(&self) -> &Arc<ReadSnapshot> {
+        self.snapshot
+            .as_ref()
+            .expect("read at the snapshot of a transaction that has committed or aborted")
+    }
+
+    /// [`snapshot`](Self::snapshot), or `None` if the transaction has been
+    /// committed or aborted.
+    pub(crate) fn live_snapshot(&self) -> Option<&Arc<ReadSnapshot>> {
+        self.snapshot.as_ref()
+    }
+
+    /// The version this transaction's snapshot was taken at. Unlike
+    /// [`snapshot`](Self::snapshot), available after it finished.
+    pub fn snapshot_version(&self) -> u64 {
+        self.version
+    }
+
+    /// Give up this txn's snapshot (idempotent: commit/abort followed by drop
+    /// releases once).
+    pub(crate) fn release(&mut self) {
+        self.snapshot = None;
     }
 
     /// Buffer a put for `key` (last write per key wins).
@@ -480,25 +443,26 @@ impl Transaction {
     }
 
     fn upsert(&mut self, key: Bytes, value: Option<Bytes>) {
-        let i = if let Some(&i) = self.index.get(&key) {
-            self.writes[i].1 = value;
-            i
-        } else {
-            let i = self.writes.len();
-            self.index.insert(key.clone(), i);
-            self.writes.push((key, value));
-            i
-        };
         if let Some(st) = &mut self.statements {
-            st.dirty.push(i);
+            st.dirty.push(key.clone());
+        }
+        if let Some(&i) = self.index.get(&key) {
+            self.writes[i].1 = value;
+        } else {
+            if let Some(ranges) = &mut self.ranges {
+                ranges.note_key(&key);
+            }
+            self.index.insert(key.clone(), self.writes.len());
+            self.writes.push((key, value));
         }
     }
 
     /// End the current statement: every write buffered so far becomes visible
     /// to this transaction's own reads ([`LsmTree::get`](crate::lsm::LsmTree)
     /// and `scan_prefix` with this transaction), layered over its snapshot. A
-    /// buffered tombstone hides the key. Writes buffered after this call stay
-    /// invisible until the next call.
+    /// buffered tombstone hides the key, and a range delete every key in its
+    /// range not written since. Writes buffered after this call stay invisible
+    /// until the next call.
     ///
     /// This is statement-level read-your-own-writes: a statement sees what the
     /// statements before it wrote, never its own partial writes, so code that
@@ -506,15 +470,30 @@ impl Transaction {
     /// Visibility only: nothing here touches commit, conflict detection or the
     /// WAL, which all work from the buffered writes as before.
     pub fn end_statement(&mut self) {
+        let ranges = self.ranges.as_mut().map(|r| r.finish_statement()).unwrap_or_default();
         match &mut self.statements {
             None => {
-                let visible = self.writes.iter().cloned().collect();
+                let visible = Arc::new(self.writes.iter().cloned().collect());
                 self.statements = Some(Statements { visible, dirty: Vec::new() });
             }
+            Some(st) if st.dirty.is_empty() && ranges.is_empty() => {}
             Some(st) => {
-                for i in st.dirty.drain(..) {
-                    let (key, value) = &self.writes[i];
-                    st.visible.insert(key.clone(), value.clone());
+                // Copied here only if an open range scan still reads it.
+                let visible = Arc::make_mut(&mut st.visible);
+                // Ranges first: a write they deleted is no longer buffered (or
+                // is a deletion now), and any other in a range came after it.
+                for (from, to) in ranges.iter() {
+                    let within = (Bound::Included(from.as_ref()), Bound::Excluded(to.as_ref()));
+                    let hidden: Vec<Bytes> =
+                        visible.range::<[u8], _>(within).map(|(k, _)| k.clone()).collect();
+                    for key in hidden {
+                        visible.remove(&key);
+                    }
+                }
+                for key in st.dirty.drain(..) {
+                    if let Some(&i) = self.index.get(&key) {
+                        visible.insert(key, self.writes[i].1.clone());
+                    }
                 }
             }
         }
@@ -524,32 +503,37 @@ impl Transaction {
     /// [`end_statement`](Self::end_statement)): `Some(Some(v))` written,
     /// `Some(None)` deleted, `None` not written (read the snapshot).
     pub fn statement_write(&self, key: &[u8]) -> Option<Option<&Bytes>> {
-        self.statements.as_ref()?.visible.get(key).map(Option::as_ref)
+        match self.statements.as_ref()?.visible.get(key) {
+            Some(value) => Some(value.as_ref()),
+            None => self.finished_ranges()?.contains(key).then_some(None),
+        }
     }
 
     /// This transaction's own writes from finished statements under `prefix`,
     /// in key order (tombstones as `None`). Empty unless
-    /// [`end_statement`](Self::end_statement) was called.
+    /// [`end_statement`](Self::end_statement) was called. Range deletes are not
+    /// among them: [`statement_write`](Self::statement_write) answers for a key.
     pub fn statement_writes_with_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Option<Bytes>)> {
         let Some(st) = &self.statements else {
             return Vec::new();
         };
         st.visible
-            .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
-    /// The buffered writes (insertion-ordered, deduped) — the single sequence the
+    /// The buffered writes (deduped), without the range deletes — the sequence the
     /// commit drives both the WAL append and the memtable apply from.
     pub fn writes(&self) -> &[(Bytes, Option<Bytes>)] {
         &self.writes
     }
 
-    /// True if this transaction has buffered no writes (a read-only txn).
+    /// True if this transaction has buffered neither writes nor range deletes (a
+    /// read-only txn).
     pub fn is_empty(&self) -> bool {
-        self.writes.is_empty()
+        self.writes.is_empty() && self.ranges.is_none()
     }
 }
 
@@ -558,25 +542,16 @@ impl Transaction {
 struct Statements {
     /// Key → its last write by a finished statement (`None` = tombstone),
     /// sorted for prefix scans. Shares the buffered `Bytes`, so it costs one
-    /// tree node per key, not a copy of the data.
-    visible: BTreeMap<Bytes, Option<Bytes>>,
-    /// Indices into `writes` written since the last `end_statement`.
-    dirty: Vec<usize>,
+    /// tree node per key, not a copy of the data. Behind an `Arc` so a range
+    /// scan can keep reading it as it was when the scan started.
+    visible: Arc<StatementWrites>,
+    /// Keys written since the last `end_statement`.
+    dirty: Vec<Bytes>,
 }
 
-impl Drop for Transaction {
-    /// An unfinished txn releases its snapshot hold here — the structural
-    /// guarantee that no code path (early `?` return, explicit `drop(txn)`,
-    /// panic unwind) can pin `min_active_snapshot()` forever. Buffered writes
-    /// are simply discarded (equivalent to abort): Drop has no apply path.
-    ///
-    /// No warning: dropping an unfinished read-write txn is the normal shape of
-    /// every engine `?` error path, and this crate carries no logging dep (the
-    /// old unconditional `eprintln!` here was stderr noise on each such error).
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
+#[cfg(test)]
+mod group_tests;
+#[cfg(test)]
+mod range_tests;
 #[cfg(test)]
 mod tests;

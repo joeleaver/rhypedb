@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rhypedb_schema::{Schema, SchemaError};
+use rhypedb_storage::ReadSnapshot;
 use rhypedb_storage::key::{FulltextKeys, FulltextLayout, KeyBuilder};
 use rhypedb_storage::lsm::LsmTree;
 
@@ -48,7 +49,7 @@ pub(in crate::database) fn plan_fulltext_open(
     let snapshot = storage.read_snapshot();
     let mut existing: HashMap<(u64, u64), BuildMarker> = HashMap::new();
     let mut malformed: Vec<Bytes> = Vec::new();
-    for (key, value) in storage.scan_prefix_at(snapshot, &KeyBuilder::catalog_fulltext_marker_prefix())? {
+    for (key, value) in storage.scan_prefix_at(&snapshot, &KeyBuilder::catalog_fulltext_marker_prefix())? {
         match (KeyBuilder::catalog_fulltext_marker_ids(&key), BuildMarker::decode(&value)) {
             (Some(ids), Some(m)) => {
                 existing.insert(ids, m);
@@ -100,12 +101,12 @@ pub(in crate::database) fn plan_fulltext_open(
                     // store an older rhypedb rebuilt) are stale too.
                     let stale = match &prior {
                         Some(_) => true,
-                        None => any_index_rows(storage, snapshot, type_id, field_id)?,
+                        None => any_index_rows(storage, &snapshot, type_id, field_id)?,
                     };
                     let generation = if stale {
                         next_generation(
                             storage,
-                            snapshot,
+                            &snapshot,
                             (type_id, field_id),
                             (type_name, &field.name),
                             prior.map(|m| m.generation),
@@ -136,7 +137,7 @@ pub(in crate::database) fn plan_fulltext_open(
             let mut changed = changed;
             if marker.state == BuildState::Building && marker.cursor == 0 {
                 let prefix = KeyBuilder::object_prefix(type_id);
-                let probe = storage.scan_chunk_raw(snapshot, &prefix, &prefix, 1)?;
+                let probe = storage.scan_chunk_raw(&snapshot, &prefix, &prefix, 1)?;
                 if probe.high_water.is_none() {
                     marker.state = BuildState::Built;
                     changed = true;
@@ -149,7 +150,7 @@ pub(in crate::database) fn plan_fulltext_open(
             // Corpus stats for the CURRENT generation (see `crate::fulltext`).
             let mut doc_count = 0u64;
             let mut total_tokens = 0u64;
-            for (doc_key, value) in storage.scan_prefix_at(snapshot, keys.docs_prefix())? {
+            for (doc_key, value) in storage.scan_prefix_at(&snapshot, keys.docs_prefix())? {
                 doc_count += 1;
                 match crate::fulltext::decode_doc_len(&value) {
                     Ok(len) => total_tokens += len as u64,
@@ -229,7 +230,7 @@ pub(in crate::database) fn plan_fulltext_open(
 
 /// Whether any posting or document row of `(type_id, field_id)` exists, live
 /// or tombstoned, in any key layout and generation.
-fn any_index_rows(storage: &LsmTree, snapshot: u64, type_id: u64, field_id: u64) -> EngineResult<bool> {
+fn any_index_rows(storage: &LsmTree, snapshot: &ReadSnapshot, type_id: u64, field_id: u64) -> EngineResult<bool> {
     for layout in FulltextLayout::ALL {
         for prefix in layout.all_generations_prefixes(type_id, field_id) {
             if storage.scan_chunk_raw(snapshot, &prefix, &prefix, 1)?.high_water.is_some() {
@@ -258,7 +259,7 @@ fn any_index_rows(storage: &LsmTree, snapshot: u64, type_id: u64, field_id: u64)
 /// a corrupt marker or key: a generation is used per rebuild).
 fn next_generation(
     storage: &LsmTree,
-    snapshot: u64,
+    snapshot: &ReadSnapshot,
     (type_id, field_id): (u64, u64),
     (type_name, field): (&str, &str),
     prior: Option<u32>,

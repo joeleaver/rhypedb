@@ -24,7 +24,7 @@ use crate::key::{KeyPrefix, SEPARATOR};
 pub(crate) const META_TAG_OBJECT_IDS: u8 = 1;
 
 /// Length of an object user key: `o` `:` type_id `:` object_id.
-const OBJECT_KEY_LEN: usize = 1 + 1 + 8 + 1 + 8;
+pub(crate) const OBJECT_KEY_LEN: usize = 1 + 1 + 8 + 1 + 8;
 
 /// `(type_id, object_id)` if `user_key` is an object key, else `None`.
 pub fn object_key_ids(user_key: &[u8]) -> Option<(u64, u64)> {
@@ -69,6 +69,11 @@ impl ObjectIdSummary {
         } else {
             t.dead.insert(object_id);
         }
+    }
+
+    /// The highest id recorded, live or dead, of any type.
+    pub fn highest_id(&self) -> Option<u64> {
+        self.types.values().flat_map(|ids| [ids.live.max(), ids.dead.max()]).flatten().max()
     }
 
     /// Serialized form: `[n_types u32]` then per type
@@ -126,9 +131,9 @@ impl ObjectIdSummary {
 ///
 /// It also tracks the object-id high-water: the highest id any source
 /// mentions, put or tombstone, of any type. A deleted id stays in the
-/// high-water for as long as its tombstone is stored somewhere, and
-/// compaction keeps the tombstone of each type's highest id (see
-/// `lsm::compaction::HighWaterKeeper`), so the engine can seed its id counter
+/// high-water for as long as an entry of it is stored somewhere, and
+/// compaction keeps a tombstone of each type's highest id (see
+/// `lsm::compaction::high_water`), so the engine can seed its id counter
 /// past every id the store ever committed, not only past the live ones.
 #[derive(Default)]
 pub struct LiveIdMerge {
@@ -140,16 +145,20 @@ pub struct LiveIdMerge {
 impl LiveIdMerge {
     /// Apply the next-older source.
     pub fn apply(&mut self, source: &ObjectIdSummary) {
+        self.count_id(source.highest_id());
         for (type_id, ids) in &source.types {
-            for top in [ids.live.max(), ids.dead.max()].into_iter().flatten() {
-                self.high_water = Some(self.high_water.map_or(top, |h| h.max(top)));
-            }
             let decided = self.decided.entry(*type_id).or_default();
             let fresh = &ids.live - &*decided;
             *decided |= &ids.live;
             *decided |= &ids.dead;
             *self.live.entry(*type_id).or_default() |= fresh;
         }
+    }
+
+    /// Count `id` in the high-water: one a source mentions that the summary
+    /// applied for it may leave out.
+    pub fn count_id(&mut self, id: Option<u64>) {
+        self.high_water = self.high_water.max(id);
     }
 
     /// The live ids per type (types with none left out).

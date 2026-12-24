@@ -1,70 +1,54 @@
 use bytes::Bytes;
 
 use crate::Result;
-use crate::key::InternalKey;
 use crate::memtable::MemValue;
-use crate::sst::format::TOMBSTONE_MARKER;
+use crate::range_delete::{CoverCursor, ReadAt};
+use crate::sst::format::INTERNAL_KEY_SUFFIX;
 
 use super::SstReader;
 
 impl SstReader {
-    /// Quick batched bounds check: returns `false` when no key in
-    /// `sorted_user_keys` could possibly be in this SST (entirely below the
-    /// first or entirely above the last). Lets `LsmTree::multi_get_at` skip
-    /// the whole SST — and therefore N bloom calls + the cursor walk —
-    /// without per-key work.
+    /// Batched bounds check: returns `false` when no key in `user_keys` can
+    /// have an entry in this SST, so `LsmTree::multi_get_at` skips the whole
+    /// file, and with it one bloom call per needle and the cursor walk.
     ///
-    /// `sorted_user_keys` MUST be sorted ascending. Returns `true` for empty
-    /// SSTs only when the input is non-empty (treated as "unknown" — caller
-    /// will fall through to the existing path, which handles empty SST).
-    pub fn range_overlaps_sorted(&self, sorted_user_keys: &[&[u8]]) -> bool {
-        if sorted_user_keys.is_empty() {
-            return false;
-        }
-        let (first, last) = match (&self.first_user_key, &self.last_user_key) {
-            (Some(f), Some(l)) => (f.as_ref(), l.as_ref()),
-            _ => return false, // empty SST — nothing to overlap with
+    /// The file's entries lie between its first and last INTERNAL keys, and
+    /// the check compares in that order. Its first and last entries' user keys
+    /// do NOT bound its user keys: a key that is a strict prefix of another
+    /// sorts after it (`a:b‖…` before `a‖FF…`), and one that extends another
+    /// with 0xFF bytes can sort among its versions (GH #143). So every needle
+    /// is checked on its own, which costs a byte comparison or two each,
+    /// against the bloom call per needle it saves.
+    ///
+    /// An empty SST, or an empty batch, never overlaps. (The name is older
+    /// than this check: the batch need not be sorted.)
+    pub fn range_overlaps_sorted(&self, user_keys: &[&[u8]]) -> bool {
+        let Some(last) = &self.last_key else {
+            return false; // empty SST: nothing to overlap with
         };
-        // Smallest needle > our last entry → all needles are above our range.
-        if sorted_user_keys[0] > last {
-            return false;
-        }
-        // Largest needle < our first entry → all needles are below our range.
-        if *sorted_user_keys.last().unwrap() < first {
-            return false;
-        }
-        true
+        // A first entry that couldn't be read rules nothing out.
+        let first = self.first_key.as_deref();
+        user_keys.iter().any(|key| could_hold_key(key, first, last))
     }
 
-    /// Prefix-batched bounds check: skip the SST when no entry's user key
-    /// could possibly start with any of `sorted_prefixes`. Two safe-skip
-    /// conditions:
+    /// Prefix-batched bounds check: returns `false` when no entry's user key
+    /// can start with any of `prefixes`, so `LsmTree::multi_scan_prefix_at`
+    /// skips the whole file.
     ///
-    /// - **Smallest prefix sorts strictly above `last_user_key`**: every
-    ///   prefix is bigger than every entry; no entry can start with one.
-    /// - **Largest prefix is `< first_user_key` AND `first_user_key` does NOT
-    ///   start with that prefix**: even the largest prefix can't reach any
-    ///   entry — any key starting with `largest` would be `< first_user_key`
-    ///   (since their differing byte is smaller), so it can't be in the SST.
-    ///
-    /// Other cases keep the SST in play (conservative — never skip an SST
-    /// that could have a match).
-    pub fn prefix_range_overlaps_sorted(&self, sorted_prefixes: &[&[u8]]) -> bool {
-        if sorted_prefixes.is_empty() {
-            return false;
-        }
-        let (first, last) = match (&self.first_user_key, &self.last_user_key) {
-            (Some(f), Some(l)) => (f.as_ref(), l.as_ref()),
-            _ => return false,
+    /// A user key that starts with a prefix gives an internal key that starts
+    /// with it too, and the internal keys starting with a prefix are one
+    /// contiguous run. So the file can only hold a match when that run meets
+    /// `[first, last]` in internal-key order: the prefix isn't above `last`,
+    /// and `first` isn't above every key starting with the prefix. As in
+    /// [`range_overlaps_sorted`](Self::range_overlaps_sorted), the user keys of
+    /// the first and last entries are no bounds (GH #143), and each prefix is
+    /// checked on its own, which needs no order or disjointness of the batch.
+    pub fn prefix_range_overlaps_sorted(&self, prefixes: &[&[u8]]) -> bool {
+        let Some(last) = &self.last_key else {
+            return false; // empty SST
         };
-        if sorted_prefixes[0] > last {
-            return false;
-        }
-        let largest = *sorted_prefixes.last().unwrap();
-        if largest < first && !first.starts_with(largest) {
-            return false;
-        }
-        true
+        let first = self.first_key.as_deref();
+        prefixes.iter().any(|prefix| could_hold_prefix(prefix, first, last))
     }
 
     /// Check whether the SST might contain the given user key.
@@ -89,48 +73,34 @@ impl SstReader {
             }
         }
 
-        // Binary search the sparse index to find the block to scan.
-        let block_idx = match self.index.binary_search_from(0, target_key) {
-            Ok(i) => i,
-            Err(0) => return Ok(None), // target is before all entries
-            Err(i) => i - 1,
-        };
-
-        // Decode the (possibly decompressed) block and scan it. The target key
-        // lives entirely within one sparse-index block.
-        let blk = self.block(block_idx)?;
-        let mut pos = 0usize;
-        while pos + 8 <= blk.len() {
-            let key_len = u32::from_be_bytes(blk[pos..pos + 4].try_into().unwrap()) as usize;
-            let value_len_raw = u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
-            let key_start = pos + 8;
-            let key_end = key_start + key_len;
-            if key_end > blk.len() {
-                break;
-            }
-            let key = &blk[key_start..key_end];
-
-            let is_tombstone = value_len_raw == TOMBSTONE_MARKER;
-            let value_len = if is_tombstone { 0 } else { value_len_raw as usize };
-            let value_start = key_end;
-            let value_end = value_start + value_len;
-            if value_end > blk.len() {
-                break;
-            }
-
-            if key == target_key {
-                return if is_tombstone {
-                    Ok(Some(None))
-                } else {
-                    Ok(Some(Some(blk.slice(value_start..value_end))))
-                };
-            }
-            if key > target_key {
-                return Ok(None);
-            }
-            pos = value_end;
+        if self.index.is_empty() {
+            return Ok(None);
         }
 
+        // The target key lives entirely within one sparse-index block: the last
+        // one starting at or before it. If none does, the index alone says so;
+        // reading the first block checks that.
+        let block_idx = match self.index.binary_search_from(0, target_key) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let mut block = self.walk_block(block_idx)?;
+        while let Some(entry) = block.next()? {
+            let key = block.key(&entry);
+            if key == target_key {
+                block.check_next()?;
+                return Ok(Some(block.into_value(&entry)));
+            }
+            if key > target_key {
+                block.check_rest()?;
+                return Ok(None);
+            }
+        }
+        // All of the block is before the target, so it would have to be the
+        // next block's first key, which only the index rules out.
+        if block_idx + 1 < self.index.len() {
+            self.walk_block(block_idx + 1)?.next()?;
+        }
         Ok(None)
     }
 
@@ -141,14 +111,19 @@ impl SstReader {
     /// passes them sorted by user key.
     ///
     /// Returns one entry per input in the same order:
-    /// - `None` — needle is not in this SST (look in older layers).
+    /// - `None` — needle is not in this SST, or a range tombstone hides it here
+    ///   (look in older layers).
     /// - `Some(None)` — tombstone is the latest visible version.
     /// - `Some(Some(bytes))` — put is the latest visible version.
-    pub fn multi_get_versioned(
+    pub fn multi_get_versioned<'a>(
         &self,
         sorted_user_keys: &[&[u8]],
-        version: u64,
+        at: impl Into<ReadAt<'a>>,
     ) -> Result<Vec<Option<MemValue>>> {
+        let at = at.into();
+        let version = at.version;
+        let mut cover = at.cursor();
+        let max_entry_version = self.max_entry_version();
         let n = sorted_user_keys.len();
         let mut out: Vec<Option<MemValue>> = vec![None; n];
         if n == 0 || self.index.is_empty() {
@@ -174,30 +149,16 @@ impl SstReader {
         let mut block_floor = 0usize;
         for i in order {
             let needle = sorted_user_keys[i];
-            if !self.might_contain(needle) {
+            if cover.hiding(needle, max_entry_version).is_some() || !self.might_contain(needle) {
                 continue;
             }
             let (found, block_idx) = self.point_lookup_from(needle, version, block_floor)?;
-            out[i] = found;
+            out[i] = found
+                .filter(|(v, _)| cover.hiding(needle, *v).is_none())
+                .map(|(_, value)| value);
             block_floor = block_idx;
         }
         Ok(out)
-    }
-
-    /// Sparse-index sibling of `locate_block_from` for prefix scans: returns
-    /// the latest block whose first key is <= the smallest internal key whose
-    /// user key starts with `prefix` (version=u64::MAX, inverted bytes = 0).
-    fn prefix_start_block_from(&self, prefix: &[u8], start: usize) -> usize {
-        let mut search_key = Vec::with_capacity(prefix.len() + 8);
-        search_key.extend_from_slice(prefix);
-        search_key.extend_from_slice(&[0u8; 8]);
-
-        let rel = match self.index.binary_search_from(start, &search_key) {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        };
-        start + rel
     }
 
     /// Batch prefix scan: walk the SST ONCE for a pre-sorted list of disjoint
@@ -213,125 +174,107 @@ impl SstReader {
     /// user key (the newest visible version), tombstones preserved as
     /// `Some(None)` in the returned vector so layer merging can suppress
     /// older puts.
-    pub fn multi_scan_prefix_versioned(
+    pub fn multi_scan_prefix_versioned<'a>(
         &self,
         sorted_prefixes: &[&[u8]],
-        version: u64,
-    ) -> Vec<Vec<(Bytes, MemValue)>> {
+        at: impl Into<ReadAt<'a>>,
+    ) -> Result<Vec<Vec<(Bytes, MemValue)>>> {
+        let at = at.into();
+        let version = at.version;
         let n = sorted_prefixes.len();
         let mut out: Vec<Vec<(Bytes, MemValue)>> = (0..n).map(|_| Vec::new()).collect();
         if n == 0 || self.index.is_empty() {
-            return out;
+            return Ok(out);
         }
 
-        // v6: same reasoning as `multi_get_versioned` — the absolute-offset
-        // single-walk doesn't apply to a compressed file. `scan_prefix` is
-        // block-aware (it drives the block-walking iterator), and the prefixes
-        // are disjoint, so a per-prefix scan returns identical results.
+        // A compressed file gets one scan per prefix. The prefixes are
+        // disjoint, so the results are the same.
         if self.compressed() {
             for (i, prefix) in sorted_prefixes.iter().enumerate() {
-                out[i] = self.scan_prefix(prefix, version);
+                out[i] = self.scan_prefix(prefix, at)?;
             }
-            return out;
+            return Ok(out);
         }
 
-        let data_end = self.data_end;
+        let mut cover = at.cursor();
+        let max_entry_version = self.max_entry_version();
+        // The prefix last tested for being hidden as a whole.
+        let mut tested = usize::MAX;
         let mut i = 0usize;
-        let mut pos = 0usize;
-        let mut block_idx = 0usize;
-        let mut seeded = false;
-        let mut last_user_key: Option<Vec<u8>> = None;
+        // The keys taken for the active prefix (see `TakenKeys`).
+        let mut taken = crate::key::TakenKeys::default();
+        // Whether the walk has come to the active prefix's rows.
+        let mut in_range = false;
+        // Start at the first prefix's block.
+        let mut block = self.walk_block(self.seek_block(sorted_prefixes[0], 0))?;
+        let mut current = block.next()?;
 
         while i < n {
             let prefix = sorted_prefixes[i];
-
-            // Seed cursor at the first prefix's starting block.
-            if !seeded {
-                block_idx = self.prefix_start_block_from(prefix, 0);
-                pos = self.index.offset(block_idx) as usize;
-                seeded = true;
-                last_user_key = None;
+            if tested != i {
+                tested = i;
+                if cover.hides_prefix(prefix, max_entry_version) {
+                    i += 1;
+                    taken = crate::key::TakenKeys::default();
+                    continue;
+                }
             }
+            let Some(entry) = &current else {
+                // The block is done. Threshold gallop: while still before the
+                // active prefix, re-seek over the blocks that end before it.
+                let next = block.index() + 1;
+                if next == self.index.len() {
+                    break; // the remaining prefixes have nothing here
+                }
+                let next = if in_range { next } else { self.seek_block(prefix, next) };
+                block = self.walk_block(next)?;
+                current = block.next()?;
+                continue;
+            };
 
-            if pos >= data_end {
-                // Past end-of-data: remaining prefixes contribute nothing.
+            let user_key = block.user_key(entry);
+            in_range = user_key >= prefix;
+            if in_range && !user_key.starts_with(prefix) {
+                // Done with this prefix. The same entry is looked at again for
+                // the next one.
                 i += 1;
-                last_user_key = None;
+                taken = crate::key::TakenKeys::default();
                 continue;
             }
-
-            // Decode entry at pos.
-            let key_len =
-                u32::from_be_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
-            let value_len_raw =
-                u32::from_be_bytes(self.data[pos + 4..pos + 8].try_into().unwrap());
-            let key_start = pos + 8;
-            let key_end = key_start + key_len;
-            let is_tomb = value_len_raw == TOMBSTONE_MARKER;
-            let val_len = if is_tomb { 0 } else { value_len_raw as usize };
-            let val_start = key_end;
-            let val_end = val_start + val_len;
-
-            if key_len < 8 {
-                pos = val_end;
-                continue;
+            // In range: match per scan_prefix's rules. A row a range tombstone
+            // hides is left out, and an older version of its key is looked at.
+            // A key's versions can have its extensions between them, so a
+            // key is taken once by `TakenKeys`, not by comparing with the last;
+            // `is_taken` is asked last, as it takes the key for the row pushed.
+            if in_range
+                && block.version(entry) <= version
+                && cover.hiding(user_key, block.version(entry)).is_none()
+                && !taken.is_taken(&out[i], block.key(entry))
+            {
+                out[i].push((block.user_key_bytes(entry), block.value(entry)));
             }
-
-            let entry_user = &self.data[key_start..key_end - 8];
-
-            if entry_user < prefix {
-                // Before the active prefix's range — advance entry cursor.
-                pos = val_end;
-                // Threshold gallop: re-seek for the active prefix on block crossing.
-                if block_idx + 1 < self.index.len()
-                    && pos >= self.index.offset(block_idx + 1) as usize
-                {
-                    block_idx = self.prefix_start_block_from(prefix, block_idx + 1);
-                    pos = self.index.offset(block_idx) as usize;
-                }
-            } else if entry_user.starts_with(prefix) {
-                // In range — match per scan_prefix's rules.
-                let entry_ver = !u64::from_be_bytes(
-                    self.data[key_end - 8..key_end].try_into().unwrap(),
-                );
-                if entry_ver <= version {
-                    let same_key = last_user_key
-                        .as_ref()
-                        .is_some_and(|prev| prev.as_slice() == entry_user);
-                    if !same_key {
-                        last_user_key = Some(entry_user.to_vec());
-                        let value = if is_tomb {
-                            None
-                        } else {
-                            Some(self.data.slice(val_start..val_end))
-                        };
-                        // Zero-copy user_key clone: the underlying memory is
-                        // already in self.data, so .slice() is a refcount bump.
-                        out[i].push((self.data.slice(key_start..key_end - 8), value));
-                    }
-                }
-                pos = val_end;
-                while block_idx + 1 < self.index.len()
-                    && pos >= self.index.offset(block_idx + 1) as usize
-                {
-                    block_idx += 1;
-                }
-            } else {
-                // entry_user > prefix and doesn't start with it — done with this
-                // prefix. Advance to the next prefix without moving pos so the
-                // same entry can be re-evaluated against it.
-                i += 1;
-                last_user_key = None;
-            }
+            current = block.next()?;
         }
+        block.check_rest()?;
 
-        out
+        Ok(out)
     }
 
     /// Find the latest visible version of a user key at the given snapshot version.
     /// Scans through versioned entries to find the newest version <= snapshot.
     pub fn get_versioned(&self, user_key: &[u8], version: u64) -> Result<Option<MemValue>> {
-        if self.index.is_empty() {
+        self.get_under(user_key, version, &mut CoverCursor::none())
+    }
+
+    /// [`get_versioned`](Self::get_versioned) that finds nothing where a range
+    /// tombstone of `cover` hides what the file holds for the key.
+    pub(crate) fn get_under(
+        &self,
+        user_key: &[u8],
+        version: u64,
+        cover: &mut CoverCursor<'_>,
+    ) -> Result<Option<MemValue>> {
+        if self.index.is_empty() || cover.hiding(user_key, self.max_entry_version()).is_some() {
             return Ok(None);
         }
 
@@ -340,10 +283,12 @@ impl SstReader {
         if !self.might_contain(user_key) {
             return Ok(None);
         }
-        Ok(self.point_lookup_from(user_key, version, 0)?.0)
+        let (found, _) = self.point_lookup_from(user_key, version, 0)?;
+        Ok(found.filter(|(v, _)| cover.hiding(user_key, *v).is_none()).map(|(_, value)| value))
     }
 
-    /// The newest entry of `user_key` with version `<= version`, searching
+    /// The newest entry of `user_key` with version `<= version`, as its version
+    /// and value, searching
     /// sparse-index blocks from `block_floor` on. Also returns the block the
     /// search started in, so a batch caller probing needles in seek-key order
     /// can pass it as the next needle's floor.
@@ -367,66 +312,59 @@ impl SstReader {
         user_key: &[u8],
         version: u64,
         block_floor: usize,
-    ) -> Result<(Option<MemValue>, usize)> {
-        let lo = InternalKey::new(user_key, version);
-        let lo = lo.as_bytes();
-        let hi = InternalKey::new(user_key, 0); // !0 = FF×8: user_key's largest internal key
-        let hi = hi.as_bytes();
+    ) -> Result<(Option<(u64, MemValue)>, usize)> {
+        let lo = [user_key, &(!version).to_be_bytes()].concat();
+        let lo = lo.as_slice();
+        // Whether `key` is past `user_key ‖ FF×8`, user_key's largest internal key.
+        let is_past = |key: &[u8]| match key.split_at_checked(user_key.len()) {
+            Some((head, rest)) if head == user_key => rest > &[0xFF; 8][..],
+            _ => key > user_key,
+        };
         let own_len = user_key.len() + 8;
 
-        let block_idx = block_floor
+        let start = block_floor
             + match self.index.binary_search_from(block_floor, lo) {
                 Ok(i) => i,
-                Err(0) => 0,
-                Err(i) => i - 1,
+                Err(i) => i.saturating_sub(1),
             };
 
-        // Walk block-by-block via `block()` (decompressing on demand for v6).
-        // A corrupt block PROPAGATES as `SstCorrupted` (matching `get`) rather
-        // than silently ending, since this is a `Result`-returning point read.
-        let mut bi = block_idx;
-        while bi < self.index.len() {
-            let blk = self.block(bi)?;
-            let mut pos = 0usize;
-            while pos + 8 <= blk.len() {
-                let key_len = u32::from_be_bytes(blk[pos..pos + 4].try_into().unwrap()) as usize;
-                let value_len_raw =
-                    u32::from_be_bytes(blk[pos + 4..pos + 8].try_into().unwrap());
-                let key_start = pos + 8;
-                let key_end = key_start + key_len;
-                if key_end > blk.len() {
-                    break;
-                }
-                let is_tombstone = value_len_raw == TOMBSTONE_MARKER;
-                let value_len = if is_tombstone { 0 } else { value_len_raw as usize };
-                let value_start = key_end;
-                let value_end = value_start + value_len;
-                if value_end > blk.len() {
-                    break;
-                }
-                pos = value_end;
-
-                let key = &blk[key_start..key_end];
+        for index in start..self.index.len() {
+            let mut block = self.walk_block(index)?;
+            while let Some(entry) = block.next()? {
+                let key = block.key(&entry);
                 if key < lo {
                     continue;
                 }
-                if key > hi {
-                    return Ok((None, block_idx));
+                if is_past(key) {
+                    block.check_rest()?;
+                    return Ok((None, start));
                 }
-                if key_len == own_len {
+                if key.len() == own_len {
                     // In range and exactly user_key's length: one of its own
                     // entries, and the newest with version <= `version`.
-                    let found = if is_tombstone {
-                        Some(None)
-                    } else {
-                        Some(Some(blk.slice(value_start..value_end)))
-                    };
-                    return Ok((found, block_idx));
+                    let found = block.version(&entry);
+                    block.check_next()?;
+                    return Ok((Some((found, block.into_value(&entry))), start));
                 }
             }
-            bi += 1;
         }
 
-        Ok((None, block_idx))
+        Ok((None, start))
     }
+}
+
+/// Whether an entry of `user_key` can lie between the internal keys `first`
+/// and `last` (`None`: unknown, rules nothing out). Its entries are
+/// `user_key ‖ !version`, all inside `[user_key ‖ 00×8, user_key ‖ FF×8]`.
+fn could_hold_key(user_key: &[u8], first: Option<&[u8]>, last: &[u8]) -> bool {
+    let with = |fill: u8| user_key.iter().copied().chain(std::iter::repeat_n(fill, INTERNAL_KEY_SUFFIX));
+    with(0x00).le(last.iter().copied()) && first.is_none_or(|first| with(0xFF).ge(first.iter().copied()))
+}
+
+/// Whether a key starting with `prefix` can lie between the internal keys
+/// `first` and `last` (`None`: unknown, rules nothing out). Those keys are all
+/// at or after `prefix` itself, and below `first` exactly when `first` is
+/// above `prefix` without starting with it.
+fn could_hold_prefix(prefix: &[u8], first: Option<&[u8]>, last: &[u8]) -> bool {
+    prefix <= last && first.is_none_or(|first| first <= prefix || first.starts_with(prefix))
 }

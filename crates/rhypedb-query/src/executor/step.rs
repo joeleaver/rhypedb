@@ -312,11 +312,11 @@ pub(super) fn execute_step(
             }
             let mut objects = match current {
                 QueryOutput::IdSet { type_name, ids } => {
-                    materialize_ids(db, &type_name, &ids)
+                    materialize_ids(db, &type_name, &ids)?
                 }
                 QueryOutput::IdSetWithFields { type_name, items } => {
                     let ids: Vec<u64> = items.into_iter().map(|(id, _)| id).collect();
-                    materialize_ids(db, &type_name, &ids)
+                    materialize_ids(db, &type_name, &ids)?
                 }
                 other => extract_objects(other)?,
             };

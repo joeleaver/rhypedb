@@ -331,32 +331,28 @@ impl Database {
         // verbatim to the new handle, so old and new observe one counter map.
         if carry.is_none() {
             let txn2 = storage.begin_txn();
-            if let Ok(entries) = storage.scan_prefix(&txn2, &KeyBuilder::object_version_prefix()) {
-                for (key, value) in entries {
-                    if key.len() < 1 + 1 + 8 + 1 + 8 || value.len() != 8 {
-                        continue;
-                    }
-                    let type_id_bytes: [u8; 8] = key[2..10].try_into().unwrap();
-                    let obj_id_bytes: [u8; 8] = key[11..19].try_into().unwrap();
-                    let v_bytes: [u8; 8] = value[..].try_into().unwrap();
-                    version_counters.set(
-                        u64::from_be_bytes(type_id_bytes),
-                        u64::from_be_bytes(obj_id_bytes),
-                        u64::from_be_bytes(v_bytes),
-                    );
+            for (key, value) in storage.scan_prefix(&txn2, &KeyBuilder::object_version_prefix())? {
+                if key.len() < 1 + 1 + 8 + 1 + 8 || value.len() != 8 {
+                    continue;
                 }
+                let type_id_bytes: [u8; 8] = key[2..10].try_into().unwrap();
+                let obj_id_bytes: [u8; 8] = key[11..19].try_into().unwrap();
+                let v_bytes: [u8; 8] = value[..].try_into().unwrap();
+                version_counters.set(
+                    u64::from_be_bytes(type_id_bytes),
+                    u64::from_be_bytes(obj_id_bytes),
+                    u64::from_be_bytes(v_bytes),
+                );
             }
             // Per-type epochs (`t:`), added to every object's own count.
-            if let Ok(entries) = storage.scan_prefix(&txn2, &KeyBuilder::type_epoch_prefix()) {
-                for (key, value) in entries {
-                    if key.len() != 1 + 1 + 8 || value.len() != 8 {
-                        continue;
-                    }
-                    version_counters.raise_epoch(
-                        u64::from_be_bytes(key[2..10].try_into().unwrap()),
-                        u64::from_be_bytes(value[..].try_into().unwrap()),
-                    );
+            for (key, value) in storage.scan_prefix(&txn2, &KeyBuilder::type_epoch_prefix())? {
+                if key.len() != 1 + 1 + 8 || value.len() != 8 {
+                    continue;
                 }
+                version_counters.raise_epoch(
+                    u64::from_be_bytes(key[2..10].try_into().unwrap()),
+                    u64::from_be_bytes(value[..].try_into().unwrap()),
+                );
             }
             drop(txn2);
         }
@@ -442,6 +438,7 @@ impl Database {
             cover_refresh_stats: CoverRefreshStats::default(),
             self_weak: parking_lot::Mutex::new(std::sync::Weak::new()),
             migration_drivers: parking_lot::Mutex::new(HashMap::new()),
+            retry_gate: Default::default(),
             migration_lock: match &carry {
                 Some(c) => Arc::clone(&c.migration_lock),
                 None => Arc::new(parking_lot::RwLock::new(())),

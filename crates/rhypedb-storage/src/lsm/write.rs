@@ -1,9 +1,8 @@
-//! The write paths: buffering a transaction's writes, committing them through
-//! the WAL into the active memtable, and online snapshots. Flushing memtables
-//! to SSTs is in [`flush`](super::flush).
+//! The write paths: buffering a transaction's writes, and online snapshots.
+//! Committing them is in [`commit`](super::commit), flushing memtables to SSTs
+//! in [`flush`](super::flush).
 
 use std::path::Path;
-use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -74,69 +73,14 @@ impl LsmCore {
         Ok(())
     }
 
-    /// Commit a transaction, checking for write-write conflicts. With the
-    /// default `sync_on_commit = true` config, also fsyncs the WAL before
-    /// returning — guarantees the writes survive a power loss. When the
-    /// config opts out, the bytes still reach the kernel via the WAL's
-    /// `write_all` (so a clean crash is recoverable) but no fsync syscall
-    /// runs; matches Postgres's `fsync=off` mode.
-    pub fn commit(&self, txn: &mut Transaction) -> Result<u64> {
-        // Fail fast if a concurrent opener has been detected (poisoned guard):
-        // cheap atomic load, no I/O. Keeps us from writing into a data dir a
-        // second process has stamped (see `crate::lock`).
-        if let Some(guard) = &self.dir_guard {
-            guard.check_fenced()?;
-        }
-        // Apply the transaction's buffered writes durably, then publish.
-        //
-        // Lock order: `flush_lock.read()` (coordinate with flush's WAL
-        // replacement) is acquired OUTSIDE the serialized commit critical
-        // section. The apply closure runs INSIDE the txn_manager's `commit_mu`,
-        // AFTER the conflict check + version reservation and BEFORE the version
-        // is published — so a conflict loser's buffer is never applied, and the
-        // reader-visible version never names a not-yet-applied version. Holding
-        // `flush_lock.read()` across the WAL append + memtable apply means a
-        // concurrent `flush()` (`flush_lock.write()`) cannot rotate the memtable
-        // + replace the WAL between them. `maybe_flush()` runs only AFTER both
-        // locks are released (it needs `flush_lock.write()`).
-        let version = loop {
-            let fg = self.flush_lock.read();
-            // A flush failed and none has completed since (see `flush`): retry
-            // it before applying anything, and refuse this write if it fails
-            // again. A read-only transaction applies nothing and goes ahead.
-            if !txn.is_empty() && self.flush_unfinished() {
-                drop(fg);
-                self.finish_failed_flush()?;
-                continue;
-            }
-            break self.txn_manager.commit(txn, |commit_version, writes| {
-                if let Some(wal) = &self.wal {
-                    let mut wal = wal.lock();
-                    wal.append_txn(writes, commit_version)?;
-                    if self.config.sync_on_commit {
-                        wal.sync()?;
-                    }
-                }
-                // The active memtable cannot rotate under us: rotating
-                // needs `flush_lock.write()`, and we hold `.read()`.
-                let mt = Arc::clone(&self.levels().active);
-                for (key, value) in writes {
-                    match value {
-                        Some(v) => mt.put(key, commit_version, v.clone()),
-                        None => mt.delete(key, commit_version),
-                    }
-                }
-                Ok(())
-            })?;
-        };
-        // Applied and published: the commit stands whatever the flush does.
-        self.maybe_flush();
-        Ok(version)
-    }
-
     /// Abort a transaction.
+    ///
+    /// If its snapshot was what kept range-deleted rows on disk, this starts
+    /// the compaction that drops them: on the background worker, or here when
+    /// `background_compaction` is off (see `reclaim`).
     pub fn abort(&self, txn: &mut Transaction) {
         self.txn_manager.abort(txn);
+        self.reclaim_if_due();
     }
 
     /// Mark a compaction as pending and wake the worker. Cheap: a mutex

@@ -16,12 +16,12 @@ use super::*;
 use crate::lsm::pause::FailPoint;
 
 /// The error a full disk gives.
-fn disk_full() -> Error {
+pub(super) fn disk_full() -> Error {
     Error::Io(std::io::Error::from(std::io::ErrorKind::StorageFull))
 }
 
 /// Make every step at `point` fail until the hook is removed.
-fn fail_at(tree: &LsmTree, point: FailPoint) {
+pub(super) fn fail_at(tree: &LsmTree, point: FailPoint) {
     tree.set_fail_hook(Some(Arc::new(move |at| {
         if at == point {
             Err(disk_full())
@@ -32,22 +32,22 @@ fn fail_at(tree: &LsmTree, point: FailPoint) {
 }
 
 /// Only the tests flush, unless a test sets a flush size.
-fn config(dir: &Path) -> LsmConfig {
+pub(super) fn config(dir: &Path) -> LsmConfig {
     let mut c = test_config(dir);
     c.memtable_flush_size = usize::MAX;
     c
 }
 
-fn get(tree: &LsmTree, key: &[u8]) -> Option<Bytes> {
-    tree.get_at(tree.read_snapshot(), key).unwrap()
+pub(super) fn get(tree: &LsmTree, key: &[u8]) -> Option<Bytes> {
+    tree.get_at(&tree.read_snapshot(), key).unwrap()
 }
 
 /// Every row of the `k`-prefixed keyspace, as a scan sees it.
-fn scan(tree: &LsmTree) -> Vec<(Bytes, Bytes)> {
-    tree.scan_prefix_at(tree.read_snapshot(), b"k").unwrap()
+pub(super) fn scan(tree: &LsmTree) -> Vec<(Bytes, Bytes)> {
+    tree.scan_prefix_at(&tree.read_snapshot(), b"k").unwrap()
 }
 
-fn rows(pairs: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {
+pub(super) fn rows(pairs: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {
     pairs
         .iter()
         .map(|(k, v)| {
@@ -59,7 +59,7 @@ fn rows(pairs: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {
         .collect()
 }
 
-fn is_disk_full(err: &Error) -> bool {
+pub(super) fn is_disk_full(err: &Error) -> bool {
     matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
 }
 
@@ -123,7 +123,7 @@ fn an_in_memory_tree_flushes_a_failed_memtable_first() {
 }
 
 /// Commit `key` = `value`; `Ok` if the tree acknowledged it.
-fn try_put(tree: &LsmTree, key: &str, value: &[u8]) -> Result<u64> {
+pub(super) fn try_put(tree: &LsmTree, key: &str, value: &[u8]) -> Result<u64> {
     let mut txn = tree.begin_txn();
     tree.put(&mut txn, key.as_bytes(), Bytes::copy_from_slice(value))
         .unwrap();

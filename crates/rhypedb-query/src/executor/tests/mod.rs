@@ -3,11 +3,14 @@ use crate::parser::parse_query;
 use rhypedb_engine::object::{FieldMap, Value};
 use rhypedb_schema::parser::parse_schema;
 
+mod and_driver;
+mod and_equivalence;
 mod covers;
 mod filter;
 mod governor;
 mod ordered;
 mod planner;
+mod read_holds;
 mod scan;
 mod search;
 mod traverse_fusion;

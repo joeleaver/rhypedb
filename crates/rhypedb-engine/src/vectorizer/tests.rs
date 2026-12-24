@@ -139,3 +139,4 @@ mod byo;
 mod rerank;
 mod index;
 mod worker;
+mod damaged;

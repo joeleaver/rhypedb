@@ -83,7 +83,7 @@ fn model_load_failure_reenqueues_jobs_and_recovers_on_retry() {
         "a model-load failure must leave the job Pending, not Failed"
     );
     assert_eq!(
-        v.status().pending,
+        v.status().unwrap().pending,
         1,
         "the re-enqueued job must still be visible on the queue"
     );
@@ -124,11 +124,11 @@ fn claim_batch_honours_configured_batch_size() {
         })
         .unwrap();
     }
-    assert_eq!(v.status().pending, 100);
+    assert_eq!(v.status().unwrap().pending, 100);
 
     let processed = v.process_pending().unwrap();
     assert_eq!(processed, 7, "claim_batch must claim exactly config.batch_size jobs");
-    assert_eq!(v.status().pending, 93, "the rest stay queued for the next claim");
+    assert_eq!(v.status().unwrap().pending, 93, "the rest stay queued for the next claim");
 }
 
 /// The worker's backoff is keyed on whether THIS batch hit a model-load
@@ -388,7 +388,7 @@ fn deleted_object_mid_batch_clears_pending_state_and_keeps_neighbours_aligned() 
     // `get_state` reads a MISSING row as Pending, so check the row itself.
     let field_id = v.field_ids["Doc.embedding"];
     let row = storage
-        .get_at(storage.read_snapshot(), &KeyBuilder::vector_state(1, 2, field_id))
+        .get_at(&storage.read_snapshot(), &KeyBuilder::vector_state(1, 2, field_id))
         .unwrap();
     assert!(row.is_none(), "the deleted object's Pending state must be cleared in-batch");
     // Neighbour alignment: object 3 holds the vector for "doc 3" (axis 2),
@@ -402,7 +402,7 @@ fn deleted_object_mid_batch_clears_pending_state_and_keeps_neighbours_aligned() 
         assert_eq!(hits[0].object_id, expect_id, "axis {axis}: {hits:?}");
         assert!(hits[0].distance.abs() < 1e-6, "exact self-match expected: {hits:?}");
     }
-    assert_eq!(v.status().pending, 0);
+    assert_eq!(v.status().unwrap().pending, 0);
 }
 
 /// With several workers, only the FIRST to hit a failure pays a real load

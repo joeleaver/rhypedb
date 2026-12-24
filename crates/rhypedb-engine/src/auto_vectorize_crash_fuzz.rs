@@ -134,7 +134,7 @@ fn workload(db: &Database) {
     tx.commit().unwrap();
 }
 
-/// SIGKILL-faithful teardown: forget un-flushed WAL bytes and drop both
+/// SIGKILL-faithful teardown: forget deletions still owed and drop both
 /// handles. A killed process writes no HNSW snapshot, so delete the one the
 /// vectorizer's drop wrote: the reopen must rebuild from the durable `v:` keys.
 fn tear_down(dir: &Path, db: Arc<Database>, vz: Arc<Vectorizer>) {
@@ -164,8 +164,8 @@ fn assert_recovered(dir: &Path) -> usize {
         passes += 1;
         assert!(passes <= COMMITS, "draining must converge");
     }
-    assert_eq!(vz.status().pending, 0, "nothing left queued");
-    assert_eq!(vz.status().awaiting_reopen, 0);
+    assert_eq!(vz.status().unwrap().pending, 0, "nothing left queued");
+    assert_eq!(vz.status().unwrap().awaiting_reopen, 0);
 
     let type_id = db.type_ids()["Note"];
     let field_id = db.field_ids()["Note.embedding"];
@@ -177,8 +177,8 @@ fn assert_recovered(dir: &Path) -> usize {
         let vector_key = KeyBuilder::vector(type_id, id, field_id);
         let Ok(obj) = db.get("Note", id) else {
             // Never committed, or created and deleted in one transaction.
-            assert_eq!(storage.get_at(snapshot, &state_key).unwrap(), None, "object {id}");
-            assert_eq!(storage.get_at(snapshot, &vector_key).unwrap(), None, "object {id}");
+            assert_eq!(storage.get_at(&snapshot, &state_key).unwrap(), None, "object {id}");
+            assert_eq!(storage.get_at(&snapshot, &vector_key).unwrap(), None, "object {id}");
             continue;
         };
         survivors += 1;
@@ -190,15 +190,15 @@ fn assert_recovered(dir: &Path) -> usize {
                     "object {id} ({body:?}) must end Indexed",
                 );
                 let stored = storage
-                    .get_at(snapshot, &vector_key)
+                    .get_at(&snapshot, &vector_key)
                     .unwrap()
                     .and_then(|v| deserialize_f32_vec(&v))
                     .unwrap_or_else(|| panic!("object {id} must have a durable vector"));
                 assert_eq!(stored, vector_of(body), "object {id} has its current text's vector");
             }
             _ => {
-                assert_eq!(storage.get_at(snapshot, &state_key).unwrap(), None);
-                assert_eq!(storage.get_at(snapshot, &vector_key).unwrap(), None);
+                assert_eq!(storage.get_at(&snapshot, &state_key).unwrap(), None);
+                assert_eq!(storage.get_at(&snapshot, &vector_key).unwrap(), None);
             }
         }
     }
@@ -235,7 +235,7 @@ fn run_crash_case(site: Site, after_hits: u64) {
 /// made after the commit passes the unit tests but not these.
 #[test]
 fn a_crash_in_any_write_commit_leaves_every_object_embeddable() {
-    for site in [Site::WalAfterWriteBeforeFlush, Site::WalAfterFlushBeforeFsync, Site::WalAfterFsync] {
+    for site in [Site::WalBeforeWrite, Site::WalAfterFlushBeforeFsync, Site::WalAfterFsync] {
         for after_hits in 1..=COMMITS {
             run_crash_case(site, after_hits);
         }
