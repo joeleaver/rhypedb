@@ -394,6 +394,8 @@ pub struct DatabaseCore {
     /// `control` to PAUSE, and joins each `Some(handle)` (mirrors the
     /// `cover_refresh_*` teardown, with the same self-join-skip guard).
     migration_drivers: parking_lot::Mutex<HashMap<u64, MigrationDriver>>,
+    /// Where a retrying write that keeps losing holds up the others.
+    retry_gate: guarded::RetryGate,
     /// Card 5: per-plan live event stream (ChunkCompleted / PartitionDone /
     /// CutoverStarted / CutoverDone / RollbackStarted / StatusChanged / Failed).
     /// `Arc` so the detached driver thread can publish independent of this

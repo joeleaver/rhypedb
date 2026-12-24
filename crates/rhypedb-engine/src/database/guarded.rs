@@ -24,10 +24,16 @@
 //! applies only if the object still matches. Under contention on one object
 //! the loser's retry sees the winner's write and (for a guard on the field the
 //! winner changed) is rejected, so N racers yield exactly one applied write
-//! and N-1 clean "not applied" results rather than errors.
+//! and N-1 clean "not applied" results rather than errors. One that
+//! loses again and again gets an attempt to itself (see [`RetryGate`]).
 //!
 //! The unguarded `update` / `delete` / `link` / `unlink` are unchanged: no
 //! re-check, no retry, `ObjectNotFound` for a missing object.
+
+use std::cell::Cell;
+use std::time::Duration;
+
+use parking_lot::RwLock;
 
 use super::DatabaseCore;
 use crate::error::{EngineError, EngineResult};
@@ -50,12 +56,76 @@ pub type ObjectGuard<'a> = &'a dyn Fn(&super::GuardView<'_>) -> bool;
 /// object whose writes keep the guard true.
 pub(super) const MAX_GUARDED_ATTEMPTS: usize = 64;
 
+/// Conflicts one write takes before it makes the others wait.
+pub(super) const TRIES_AMONG_OTHERS: usize = 16;
+
+/// The longest a write waits at the [`RetryGate`] before it goes on without.
+pub(super) const MAX_WAIT_AT_GATE: Duration = Duration::from_secs(1);
+
+/// Lets a write that keeps losing have an attempt to itself. Every attempt of a
+/// retrying write goes through it with others, and one that has lost
+/// [`TRIES_AMONG_OTHERS`] times goes through alone.
+///
+/// Many writers of the same state (links to one label, say) commit one at a
+/// time, and every commit that lands fails all the others under way. Those that
+/// queue for the same fsync each pay an attempt for it, and one that starts
+/// over just behind a quick winner loses to it every time. So a write could run
+/// out of attempts while others never lose.
+///
+/// This is a matter of fairness: nothing's correctness rests on it. So the wait
+/// is bounded, and cannot deadlock. The write that goes alone may need a lock
+/// that waits for one it keeps waiting (a [`WriteTxn`](super::WriteTxn) keeps
+/// the maintenance lock across its attempts). Writes that never retry don't
+/// pass here.
+#[derive(Default)]
+pub(super) struct RetryGate(RwLock<()>);
+
+thread_local! {
+    /// Whether this thread is in an attempt: a write that a guard makes, inside
+    /// another write's attempt, must not wait for that one at the gate.
+    static IN_ATTEMPT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets [`IN_ATTEMPT`] while it lives, a panic in a guard included.
+struct InAttempt;
+
+impl InAttempt {
+    /// `None` if this thread is in an attempt already.
+    fn enter() -> Option<Self> {
+        (!IN_ATTEMPT.replace(true)).then_some(Self)
+    }
+}
+
+impl Drop for InAttempt {
+    fn drop(&mut self) {
+        IN_ATTEMPT.set(false);
+    }
+}
+
 /// Run `attempt` until it returns anything but `WriteConflict`, at most
-/// [`MAX_GUARDED_ATTEMPTS`] times.
-pub(super) fn retry_on_conflict<T>(mut attempt: impl FnMut() -> EngineResult<T>) -> EngineResult<T> {
+/// [`MAX_GUARDED_ATTEMPTS`] times, through `gate`.
+pub(super) fn retry_on_conflict<T>(
+    gate: &RetryGate,
+    mut attempt: impl FnMut() -> EngineResult<T>,
+) -> EngineResult<T> {
+    let outermost = InAttempt::enter();
+    let mut patient = outermost.is_some();
+    let mut alone = None;
     let mut tries = 1;
     loop {
-        match attempt() {
+        let mut among_others = None;
+        if patient && alone.is_none() {
+            if tries <= TRIES_AMONG_OTHERS {
+                among_others = gate.0.try_read_for(MAX_WAIT_AT_GATE);
+            } else {
+                alone = gate.0.try_write_for(MAX_WAIT_AT_GATE);
+            }
+            // Having waited in vain once, it does not wait again.
+            patient = among_others.is_some() || alone.is_some();
+        }
+        let outcome = attempt();
+        drop(among_others);
+        match outcome {
             // The competing commit has already landed (that is what the
             // conflict reports), so the retry can re-read at once.
             Err(EngineError::WriteConflict) if tries < MAX_GUARDED_ATTEMPTS => tries += 1,
@@ -81,7 +151,7 @@ impl DatabaseCore {
         origin: Option<u64>,
         guard: ObjectGuard<'_>,
     ) -> EngineResult<Option<Object>> {
-        retry_on_conflict(|| {
+        retry_on_conflict(&self.retry_gate, || {
             self.update_once(type_name, object_id, updates.clone(), origin, Some(guard))
         })
     }
@@ -97,7 +167,7 @@ impl DatabaseCore {
         origin: Option<u64>,
         guard: ObjectGuard<'_>,
     ) -> EngineResult<bool> {
-        retry_on_conflict(|| self.delete_once(type_name, object_id, origin, Some(guard)))
+        retry_on_conflict(&self.retry_gate, || self.delete_once(type_name, object_id, origin, Some(guard)))
     }
 
     /// [`link`](Self::link) the source `source_id` only if it still exists and
@@ -118,7 +188,7 @@ impl DatabaseCore {
         origin: Option<u64>,
         guard: ObjectGuard<'_>,
     ) -> EngineResult<bool> {
-        retry_on_conflict(|| {
+        retry_on_conflict(&self.retry_gate, || {
             self.link_once(
                 source_type,
                 source_id,
@@ -145,7 +215,7 @@ impl DatabaseCore {
         origin: Option<u64>,
         guard: ObjectGuard<'_>,
     ) -> EngineResult<bool> {
-        retry_on_conflict(|| {
+        retry_on_conflict(&self.retry_gate, || {
             self.unlink_once(source_type, source_id, field_name, target_id, origin, Some(guard))
         })
     }

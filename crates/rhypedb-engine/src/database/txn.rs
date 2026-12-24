@@ -343,7 +343,7 @@ impl<'g> WriteTxn<'_, 'g> {
         // its staging and commit.
         let _migration_guard = db.migration_lock.read();
         let _maintenance_guard = db.maintenance_lock.read();
-        retry_on_conflict(|| attempt(db, self.origin, &self.ops))
+        retry_on_conflict(&db.retry_gate, || attempt(db, self.origin, &self.ops))
     }
 }
 

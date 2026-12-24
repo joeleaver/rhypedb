@@ -213,3 +213,79 @@ fn unlink_if_rechecks_the_source_after_a_competing_commit() {
     );
     assert!(db.get_links("Account", id, "peers").unwrap().is_empty());
 }
+
+/// Fails `losses` times and then does `last`. Returns how often it was tried.
+fn losing(gate: &guarded::RetryGate, losses: usize, last: &dyn Fn()) -> usize {
+    let mut tries = 0;
+    guarded::retry_on_conflict(gate, || {
+        tries += 1;
+        if tries <= losses {
+            return Err(EngineError::WriteConflict);
+        }
+        last();
+        Ok(())
+    })
+    .unwrap();
+    tries
+}
+
+/// Writes are tried side by side, until one has lost too often: it waits for
+/// those under way, and then nobody else is tried until it is done.
+#[test]
+fn a_write_that_keeps_losing_is_tried_alone() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    const SOON: Duration = Duration::from_millis(200);
+    let gate = guarded::RetryGate::default();
+    let (first_in, first_is_in) = channel();
+    let (let_first_go, first_may_go) = channel::<()>();
+    let (loser_in, loser_is_in) = channel();
+    let (let_loser_go, loser_may_go) = channel::<()>();
+    let (last_in, last_is_in) = channel();
+    std::thread::scope(|s| {
+        let gate = &gate;
+        s.spawn(move || {
+            losing(gate, guarded::TRIES_AMONG_OTHERS - 1, &|| {
+                first_in.send(()).unwrap();
+                first_may_go.recv().unwrap();
+            })
+        });
+        first_is_in.recv().unwrap();
+        // Beside the first one, which is still under way.
+        assert_eq!(losing(gate, 1, &|| ()), 2);
+        s.spawn(move || {
+            losing(gate, guarded::TRIES_AMONG_OTHERS, &|| {
+                loser_in.send(()).unwrap();
+                loser_may_go.recv().unwrap();
+            })
+        });
+        loser_is_in.recv_timeout(SOON).expect_err("it did not wait for the first");
+        let_first_go.send(()).unwrap();
+        loser_is_in.recv().unwrap();
+        s.spawn(move || losing(gate, 0, &|| last_in.send(()).unwrap()));
+        last_is_in.recv_timeout(SOON).expect_err("the loser was not alone");
+        let_loser_go.send(()).unwrap();
+        last_is_in.recv().unwrap();
+    });
+}
+
+/// The wait has an end, should the write that goes alone wait for this one.
+/// And a guard's own writes don't wait for the write it guards.
+#[test]
+fn a_write_never_waits_for_ever_at_the_gate() {
+    let gate = guarded::RetryGate::default();
+    let losses = guarded::TRIES_AMONG_OTHERS;
+    losing(&gate, losses, &|| {
+        let begun = std::time::Instant::now();
+        std::thread::scope(|s| {
+            // Waits once, not before each of its tries.
+            s.spawn(|| assert_eq!(losing(&gate, losses + 1, &|| ()), losses + 2));
+        });
+        let waited = begun.elapsed();
+        assert!(waited >= guarded::MAX_WAIT_AT_GATE);
+        assert!(waited < guarded::MAX_WAIT_AT_GATE * 10, "{waited:?}");
+        let begun = std::time::Instant::now();
+        losing(&gate, losses + 1, &|| ());
+        assert!(begun.elapsed() < guarded::MAX_WAIT_AT_GATE, "waited for itself");
+    });
+}
