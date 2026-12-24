@@ -10,6 +10,11 @@ pub enum Error {
     #[error("WAL corrupted: {0}")]
     WalCorrupted(String),
 
+    /// The WAL holds something only a newer release writes. Refused at open,
+    /// with the file untouched: skipping it would lose committed data.
+    #[error("WAL written by a newer release: {0}")]
+    UnsupportedWal(String),
+
     #[error("SST corrupted: {0}")]
     SstCorrupted(String),
 

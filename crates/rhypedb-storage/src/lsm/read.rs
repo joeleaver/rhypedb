@@ -5,6 +5,7 @@ use bytes::Bytes;
 
 use crate::Result;
 use crate::mvcc::Transaction;
+use crate::range_delete::ReadAt;
 use crate::snapshot::ReadSnapshot;
 use crate::sst::{FilteredScan, SstReader};
 
@@ -37,7 +38,8 @@ impl LsmCore {
     /// object keyspace and keeping the live keys: per id the newest source
     /// mentioning it decides, the same precedence the read path's merge
     /// applies across sources. SSTs written before summaries existed are
-    /// walked (their object keyspace only), as a full scan would have.
+    /// walked (their object keyspace only), as a full scan would have, and so
+    /// are SSTs holding object keys that a range delete may have hidden.
     ///
     /// Meant for open, before concurrent writers start. Every source is read
     /// from one consistent view, so a concurrent flush or compaction cannot
@@ -50,12 +52,14 @@ impl LsmCore {
         let version = snapshot.version();
         let mut merge = crate::idsum::LiveIdMerge::default();
         let view = self.read_view();
-        merge.apply(&view.active.object_id_summary(version));
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
+        merge.apply(&view.active.object_id_summary(at));
         for mt in view.immutables.iter().rev() {
-            merge.apply(&mt.object_id_summary(version));
+            merge.apply(&mt.object_id_summary(at));
         }
         for sst in view.ssts.iter().rev() {
-            merge.apply(&sst.object_id_summary()?);
+            merge.apply(&sst.object_id_summary_under(version, cover.as_ref())?);
         }
         Ok(merge.finish())
     }
@@ -94,24 +98,27 @@ impl LsmCore {
     pub fn get_at(&self, snapshot: &ReadSnapshot, user_key: &[u8]) -> Result<Option<Bytes>> {
         let version = snapshot.version();
         // The first source holding the key decides; a tombstone (`None`)
-        // decides too, as an absent key.
+        // decides too, as an absent key. A source whose entry a range delete
+        // hides holds nothing, and what older sources hold is hidden with it.
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let mut cover = ReadAt::new(version, cover.as_ref()).cursor();
 
         // 1. Active memtable.
-        if let Some(val) = view.active.get(user_key, version) {
+        if let Some(val) = view.active.get_under(user_key, version, &mut cover) {
             return Ok(val);
         }
 
         // 2. Immutable memtables (newest first).
         for mt in view.immutables.iter().rev() {
-            if let Some(val) = mt.get(user_key, version) {
+            if let Some(val) = mt.get_under(user_key, version, &mut cover) {
                 return Ok(val);
             }
         }
 
         // 3. SST files (newest first).
         for sst in view.ssts.iter().rev() {
-            if let Some(val) = sst.get_versioned(user_key, version)? {
+            if let Some(val) = sst.get_under(user_key, version, &mut cover)? {
                 return Ok(val);
             }
         }
@@ -145,6 +152,8 @@ impl LsmCore {
 
         // One consistent view of every source, taken once.
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
 
         // Layer probe helper: takes a per-key lookup closure that returns
         // `Option<MemValue>` (None=miss, Some(_) = hit-or-tombstone). Records
@@ -168,13 +177,13 @@ impl LsmCore {
             }};
         }
 
-        probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(view.active.multi_get(keys, version)) });
+        probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(view.active.multi_get(keys, at)) });
 
         for mt in view.immutables.iter().rev() {
             if remaining.is_empty() {
                 break;
             }
-            probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(mt.multi_get(keys, version)) });
+            probe_layer!(|keys: &[&[u8]]| -> Result<_> { Ok(mt.multi_get(keys, at)) });
         }
 
         for sst in view.ssts.iter().rev() {
@@ -189,7 +198,7 @@ impl LsmCore {
             if !sst.range_overlaps_sorted(&keys) {
                 continue;
             }
-            let vals = sst.multi_get_versioned(&keys, version)?;
+            let vals = sst.multi_get_versioned(&keys, at)?;
             let mut next = Vec::with_capacity(remaining.len());
             for ((orig_idx, key), val) in remaining.into_iter().zip(vals) {
                 match val {
@@ -209,10 +218,21 @@ impl LsmCore {
     /// in key order. Tombstones are excluded from results.
     pub fn scan_prefix(&self, txn: &Transaction, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
         let own = txn.statement_writes_with_prefix(prefix);
-        if own.is_empty() {
+        let deleted = txn.finished_ranges();
+        if own.is_empty() && deleted.is_none() {
             return self.scan_prefix_at(txn.snapshot(), prefix);
         }
-        let mut layers = self.scan_prefix_layers(txn.snapshot().version(), prefix)?;
+        // Its range deletes hide what the snapshot holds, never its own writes:
+        // those still buffered came later.
+        let mut layers = match deleted {
+            Some(deleted) if deleted.contains_prefix(prefix) => Vec::new(),
+            _ => self.scan_prefix_layers(txn.snapshot().version(), prefix)?,
+        };
+        if let Some(deleted) = deleted {
+            for run in &mut layers {
+                run.retain(|(key, _)| !deleted.contains(key));
+            }
+        }
         layers.push(own);
         Ok(merge_layers_newest_wins(layers))
     }
@@ -253,6 +273,8 @@ impl LsmCore {
         let mut layers: Vec<Vec<Run>> = (0..n).map(|_| Vec::new()).collect();
 
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
 
         // SSTs (oldest first). Newer entries overwrite older ones in the
         // per-prefix accumulator. Range-prune SSTs that can't possibly match
@@ -262,7 +284,7 @@ impl LsmCore {
             if !sst.prefix_range_overlaps_sorted(&sorted_prefixes) {
                 continue;
             }
-            let layer = sst.multi_scan_prefix_versioned(&sorted_prefixes, version)?;
+            let layer = sst.multi_scan_prefix_versioned(&sorted_prefixes, at)?;
             for (sp_idx, entries) in layer.into_iter().enumerate() {
                 if !entries.is_empty() {
                     layers[sp_idx].push(entries);
@@ -272,7 +294,7 @@ impl LsmCore {
 
         // Immutable memtables (oldest first).
         for mt in view.immutables.iter() {
-            let layer = mt.multi_scan_prefix(&sorted_prefixes, version);
+            let layer = mt.multi_scan_prefix(&sorted_prefixes, at);
             for (sp_idx, entries) in layer.into_iter().enumerate() {
                 if !entries.is_empty() {
                     layers[sp_idx].push(entries);
@@ -281,7 +303,7 @@ impl LsmCore {
         }
 
         // Active memtable (newest).
-        let layer = view.active.multi_scan_prefix(&sorted_prefixes, version);
+        let layer = view.active.multi_scan_prefix(&sorted_prefixes, at);
         for (sp_idx, entries) in layer.into_iter().enumerate() {
             if !entries.is_empty() {
                 layers[sp_idx].push(entries);
@@ -318,6 +340,8 @@ impl LsmCore {
     ) -> Result<Vec<(Bytes, Bytes)>> {
         let version = snapshot.version();
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
         let mut layers: Vec<Run> = Vec::with_capacity(view.ssts.len() + view.immutables.len() + 1);
 
         // SSTs first (oldest), each settled against the keys the older ones
@@ -325,12 +349,12 @@ impl LsmCore {
         // the newest file that skipped a block.
         let mut scans = Vec::with_capacity(view.ssts.len());
         for sst in view.ssts.iter() {
-            scans.push(sst.scan_prefix_filtered(prefix, version, predicate)?);
+            scans.push(sst.scan_prefix_filtered(prefix, at, predicate)?);
         }
         let settle_until = scans.iter().rposition(|scan| !scan.skipped.is_empty()).unwrap_or(0);
         let mut live: Vec<Bytes> = Vec::new();
         for (i, (sst, FilteredScan { rows, skipped })) in view.ssts.iter().zip(scans).enumerate() {
-            let rows = settle_skipped_blocks(sst, rows, &skipped, &live, version)?;
+            let rows = settle_skipped_blocks(sst, rows, &skipped, &live, at)?;
             if i < settle_until {
                 live = overlay_live(live, &rows);
             }
@@ -339,11 +363,11 @@ impl LsmCore {
 
         // Immutable memtables (oldest first). No zone map — full scan_prefix.
         for mt in view.immutables.iter() {
-            layers.push(mt.scan_prefix(prefix, version));
+            layers.push(mt.scan_prefix(prefix, at));
         }
 
         // Active memtable (newest).
-        layers.push(view.active.scan_prefix(prefix, version));
+        layers.push(view.active.scan_prefix(prefix, at));
 
         Ok(merge_layers_newest_wins(layers))
     }
@@ -356,17 +380,19 @@ impl LsmCore {
 
     /// The runs a prefix scan at `version` merges: one sorted run per source,
     /// oldest first (SSTs, then immutable memtables, then the active
-    /// memtable), tombstones still in.
+    /// memtable), tombstones still in, rows a range delete hides left out.
     fn scan_prefix_layers(&self, version: u64, prefix: &[u8]) -> Result<Vec<Run>> {
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
         let mut layers: Vec<Run> = Vec::new();
         for sst in view.ssts.iter() {
-            layers.push(sst.scan_prefix(prefix, version)?);
+            layers.push(sst.scan_prefix(prefix, at)?);
         }
         for mt in view.immutables.iter() {
-            layers.push(mt.scan_prefix(prefix, version));
+            layers.push(mt.scan_prefix(prefix, at));
         }
-        layers.push(view.active.scan_prefix(prefix, version));
+        layers.push(view.active.scan_prefix(prefix, at));
         Ok(layers)
     }
 
@@ -386,14 +412,16 @@ impl LsmCore {
                 .collect()
         };
         let view = self.read_view();
+        let cover = view.read_cover(version);
+        let at = ReadAt::new(version, cover.as_ref());
         let mut layers: Vec<Run> = Vec::new();
         for sst in view.ssts.iter() {
-            layers.push(marker(sst.scan_prefix(prefix, version)?));
+            layers.push(marker(sst.scan_prefix(prefix, at)?));
         }
         for mt in view.immutables.iter() {
-            layers.push(marker(mt.scan_prefix(prefix, version)));
+            layers.push(marker(mt.scan_prefix(prefix, at)));
         }
-        layers.push(marker(view.active.scan_prefix(prefix, version)));
+        layers.push(marker(view.active.scan_prefix(prefix, at)));
         Ok(merge_layers_newest_wins(layers).len() as u64)
     }
 }
@@ -416,7 +444,7 @@ fn settle_skipped_blocks(
     mut rows: Run,
     skipped: &[usize],
     older_live: &[Bytes],
-    version: u64,
+    at: ReadAt<'_>,
 ) -> Result<Run> {
     if !rows.is_sorted_by(|a, b| a.0 < b.0) {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -439,9 +467,11 @@ fn settle_skipped_blocks(
     }
 
     // A key this file holds a visible version of, but didn't return, has its
-    // newest one in a skipped block: no match. It is a tombstone here.
+    // newest one in a skipped block: no match. It is a tombstone here. One a
+    // range tombstone hides isn't found, as the scan left it out too; an older
+    // source's version of it is hidden as well.
     let needles: Vec<&[u8]> = keys.iter().map(|key| key.as_ref()).collect();
-    let found = sst.multi_get_versioned(&needles, version)?;
+    let found = sst.multi_get_versioned(&needles, at)?;
     let decided: Run = keys
         .into_iter()
         .zip(found)

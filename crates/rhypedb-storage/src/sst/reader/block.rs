@@ -15,6 +15,11 @@
 //! word of the index alone either: the block it lands in is checked against the
 //! index key that sent it there.
 //!
+//! A reader may also leave a block for a later one because a range tombstone
+//! hides every row in between (`SstReader::scan_from_max`). It reads none of
+//! those rows, so their damage can't change what it returns, and the block it
+//! goes on in is checked against its index key as above.
+//!
 //! The file format has no checksums, so damage that leaves a block well formed
 //! and in order (a changed value byte, say) can't be seen here.
 

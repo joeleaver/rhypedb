@@ -241,7 +241,19 @@ fn filtered_scans_match_the_full_scan_over_random_histories() {
     for seed in 0..30 {
         let rng = &mut StdRng::seed_from_u64(seed);
         let keys = rng.random_range(8..80);
-        check_random_history(seed, rng, |rng| key(rng.random_range(0..keys)).into_bytes());
+        check_random_history(seed, rng, false, |rng| key(rng.random_range(0..keys)).into_bytes());
+    }
+}
+
+/// The same with range deletes among the writes: a row one hides is never
+/// returned, and neither is an older version behind it.
+#[test]
+fn filtered_scans_match_the_full_scan_with_range_deletes() {
+    for seed in 0..30 {
+        let rng = &mut StdRng::seed_from_u64(seed);
+        let keys = rng.random_range(8..80);
+        check_random_history(seed, rng, true, |rng| key(rng.random_range(0..keys)).into_bytes());
+        check_random_history(seed, rng, true, extending_key);
     }
 }
 
@@ -251,23 +263,39 @@ fn filtered_scans_match_the_full_scan_over_random_histories() {
 fn filtered_scans_match_the_full_scan_with_keys_extending_each_other() {
     for seed in 0..30 {
         let rng = &mut StdRng::seed_from_u64(seed);
-        check_random_history(seed, rng, |rng| {
-            let mut key = b"k:".to_vec();
-            for _ in 0..rng.random_range(0..4) {
-                key.push([0x00, 0x61, 0xFF][rng.random_range(0..3)]);
-            }
-            key
-        });
+        check_random_history(seed, rng, false, extending_key);
     }
 }
 
-fn check_random_history(seed: u64, rng: &mut StdRng, mut key: impl FnMut(&mut StdRng) -> Vec<u8>) {
+/// `k:` and up to three of 00, `a` and FF.
+fn extending_key(rng: &mut StdRng) -> Vec<u8> {
+    let mut key = b"k:".to_vec();
+    for _ in 0..rng.random_range(0..4) {
+        key.push([0x00, 0x61, 0xFF][rng.random_range(0..3)]);
+    }
+    key
+}
+
+/// With `range_deletes`, one write in twenty deletes the keys from `k` up to
+/// another random key (an empty range when that one isn't above `k`).
+fn check_random_history(
+    seed: u64,
+    rng: &mut StdRng,
+    range_deletes: bool,
+    mut key: impl FnMut(&mut StdRng) -> Vec<u8>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let tree = zone_tree(dir.path());
     let mut snapshots = Vec::new();
     for _ in 0..rng.random_range(50..400) {
         let k = key(rng);
         match rng.random_range(0..20) {
+            0 if range_deletes => {
+                let to = key(rng);
+                let mut txn = tree.begin_txn();
+                tree.delete_range(&mut txn, &k, &to).unwrap();
+                tree.commit(&mut txn).unwrap();
+            }
             0..=2 => del_k(&tree, &k),
             3 => tree.flush().unwrap(),
             4 => snapshots.push(tree.read_snapshot()),

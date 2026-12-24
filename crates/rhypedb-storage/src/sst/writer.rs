@@ -13,9 +13,11 @@ use crate::{Error, Result};
 
 use super::format::{
     BLOCK_FLAG_LZ4, BLOCK_FLAG_RAW, BLOCK_FRAME_HEADER, ENTRIES_PER_BLOCK, FOOTER_V4_SIZE,
-    META_BLOCK_MIN_SIZE, META_PTR_SIZE, SST_MAGIC, SST_VERSION_COMPRESSED,
-    SST_VERSION_UNCOMPRESSED, SstCompression, TOMBSTONE_MARKER,
+    META_BLOCK_MIN_SIZE, META_PTR_SIZE, META_TAG_RANGES, SST_MAGIC, SST_VERSION_COMPRESSED,
+    SST_VERSION_RANGES_COMPRESSED, SST_VERSION_RANGES_UNCOMPRESSED, SST_VERSION_UNCOMPRESSED,
+    SstCompression, TOMBSTONE_MARKER,
 };
+use super::ranges::{self, SstRanges};
 use super::reader::SstReader;
 
 /// Forwards writes, counting the bytes (to size a block written in place).
@@ -198,6 +200,11 @@ pub struct SstWriter {
     /// share one code path; for `None` the buffer is written verbatim, which
     /// is byte-identical to the old streaming writer.
     block_buf: BytesMut,
+    /// The file's range tombstones, which make it a v9/v10 file; `None` writes
+    /// v7/v8.
+    ranges: Option<SstRanges>,
+    /// Whether the header, which names the version, is written yet.
+    header_written: bool,
 }
 
 /// How an [`SstWriter`] gathers its bloom filter without keeping user keys.
@@ -258,7 +265,8 @@ impl SstWriter {
         let tmp_path = tmp_path_for(&path);
         let file = File::create(&tmp_path)?;
         let index = IndexSpill::new(path.parent().unwrap_or(Path::new(".")))?;
-        Self::with_sink(Sink::File(BufWriter::new(file)), index, path, tmp_path, zone_extractor, compression)
+        let sink = Sink::File(BufWriter::new(file));
+        Ok(Self::with_sink(sink, index, path, tmp_path, zone_extractor, compression))
     }
 
     /// A writer whose SST is built in memory and touches no file: finish it
@@ -280,30 +288,46 @@ impl SstWriter {
             path,
             zone_extractor,
             compression,
-        )?;
+        );
         w.bloom_keys = BloomKeys::Streaming(BloomFilter::new(max_distinct_keys));
         Ok(w)
     }
 
+    /// Write a v9/v10 file carrying `ranges`. Call it before adding any entry.
+    pub(crate) fn with_ranges(mut self, ranges: Option<SstRanges>) -> Self {
+        debug_assert!(!self.header_written && self.entry_count == 0);
+        self.ranges = ranges;
+        self
+    }
+
+    /// Write the file header, once. The version records the data-region format,
+    /// so the reader knows whether to decompress, and whether the file carries
+    /// range tombstones.
+    fn ensure_header(&mut self) -> Result<()> {
+        if self.header_written {
+            return Ok(());
+        }
+        let version = match (self.compression, self.ranges.is_some()) {
+            (SstCompression::None, false) => SST_VERSION_UNCOMPRESSED,
+            (SstCompression::Lz4, false) => SST_VERSION_COMPRESSED,
+            (SstCompression::None, true) => SST_VERSION_RANGES_UNCOMPRESSED,
+            (SstCompression::Lz4, true) => SST_VERSION_RANGES_COMPRESSED,
+        };
+        self.writer.write_all(SST_MAGIC)?;
+        self.writer.write_all(&version.to_be_bytes())?;
+        self.header_written = true;
+        Ok(())
+    }
+
     fn with_sink(
-        mut writer: Sink,
+        writer: Sink,
         index: IndexSpill,
         path: PathBuf,
         tmp_path: PathBuf,
         zone_extractor: Option<ZoneFieldExtractor>,
         compression: SstCompression,
-    ) -> Result<Self> {
-
-        // Write file header. The version records the data-region format so the
-        // reader knows whether to decompress.
-        let version = match compression {
-            SstCompression::None => SST_VERSION_UNCOMPRESSED,
-            SstCompression::Lz4 => SST_VERSION_COMPRESSED,
-        };
-        writer.write_all(SST_MAGIC)?;
-        writer.write_all(&version.to_be_bytes())?;
-
-        Ok(Self {
+    ) -> Self {
+        Self {
             writer,
             index,
             current_offset: (SST_MAGIC.len() + 4) as u64, // past header
@@ -320,7 +344,9 @@ impl SstWriter {
             zone_builder: ZoneBuilder::new(),
             compression,
             block_buf: BytesMut::new(),
-        })
+            ranges: None,
+            header_written: false,
+        }
     }
 
     /// Add a sorted entry. Keys MUST be added in ascending order.
@@ -404,6 +430,7 @@ impl SstWriter {
         if self.block_buf.is_empty() {
             return Ok(());
         }
+        self.ensure_header()?;
         match self.compression {
             SstCompression::None => {
                 self.writer.write_all(&self.block_buf)?;
@@ -492,6 +519,7 @@ impl SstWriter {
         // Flush the final (partial) block so the data region is complete before
         // the index region begins.
         self.flush_block()?;
+        self.ensure_header()?; // A file without entries has written nothing yet.
         let index_offset = self.current_offset;
 
         // Write index entries (spilled while the data region was written).
@@ -535,18 +563,27 @@ impl SstWriter {
         bloom.write_to(&mut counted)?;
         let bloom_size = counted.written as u32;
 
-        // v7/v8 meta block, then its pointer, then the unchanged v4 footer.
+        // Meta block, then its pointer, then the unchanged v4 footer.
         let meta_offset = bloom_offset + bloom_size as u64;
         // Fixed fields, then tagged sections `[tag u8][len u32][payload]`.
-        let ids = self.object_ids.encode();
-        let meta_size = META_BLOCK_MIN_SIZE + 1 + 4 + ids.len();
+        let mut sections = vec![(META_TAG_OBJECT_IDS, self.object_ids.encode())];
+        let mut max_version = self.max_version;
+        if let Some(r) = &self.ranges {
+            let newest = r.tombstones.iter().map(|t| t.version).max().unwrap_or(0);
+            max_version = max_version.max(newest).max(r.version_floor);
+            sections.push((META_TAG_RANGES, ranges::encode(&r.tombstones, self.max_version)?));
+        }
+        let meta_size =
+            META_BLOCK_MIN_SIZE + sections.iter().map(|(_, s)| 1 + 4 + s.len()).sum::<usize>();
         let mut meta = BytesMut::with_capacity(meta_size + META_PTR_SIZE);
         meta.put_u64(if self.entry_count == 0 { 0 } else { self.min_version });
-        meta.put_u64(self.max_version);
+        meta.put_u64(max_version);
         meta.put_u64(self.entry_count as u64);
-        meta.put_u8(META_TAG_OBJECT_IDS);
-        meta.put_u32(ids.len() as u32);
-        meta.put_slice(&ids);
+        for (tag, section) in &sections {
+            meta.put_u8(*tag);
+            meta.put_u32(section.len() as u32);
+            meta.put_slice(section);
+        }
         meta.put_u64(meta_offset);
         meta.put_u32(meta_size as u32);
         self.writer.write_all(&meta)?;
