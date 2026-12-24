@@ -10,11 +10,14 @@ use crate::Result;
 use crate::snapshot::{ReadHolds, ReadSnapshot, SharedHolds};
 
 mod commit_log;
+mod group;
 mod key_log;
 pub(crate) mod range;
 mod txn_ranges;
 
-use commit_log::{Claims, CommitState, LogCaps, MAX_LOGGED_KEYS, MAX_LOGGED_TXNS};
+pub(crate) use commit_log::Claims;
+use commit_log::{CommitState, LogCaps, MAX_LOGGED_KEYS, MAX_LOGGED_TXNS};
+pub(crate) use group::{Group, GroupCommit};
 pub(crate) use key_log::MAX_KEY_LOG_BYTES;
 use range::StatementWrites;
 use txn_ranges::TxnRanges;
@@ -118,7 +121,17 @@ impl TransactionManager {
         if txn.ranges().is_some() {
             self.start_key_log_in(&mut state);
         }
-        state.check(&claims)
+        state.check(txn, &claims)
+    }
+
+    /// Prepare the conflict check of `txn`'s commit, as far as it can be
+    /// without the commit lock.
+    pub(crate) fn claims(&self, txn: &Transaction) -> Claims {
+        let claims = Claims::of(txn, &self.key_hasher);
+        if self.key_log_on.load(Ordering::Acquire) {
+            claims.prepare_for_ranges(txn, self.log_caps.key_bytes);
+        }
+        claims
     }
 
     /// Start a new transaction at a snapshot of the latest committed state.
@@ -135,17 +148,7 @@ impl TransactionManager {
     /// which keeps the trim from dropping that commit's own entry.
     pub fn begin(&self) -> Transaction {
         let snapshot = ReadSnapshot::register_shared(&self.active_snapshots, &self.visible_version);
-        Transaction {
-            version: snapshot.version(),
-            snapshot: Some(Arc::new(snapshot)),
-            writes: Vec::new(),
-            index: HashMap::default(),
-            read_guards: Vec::new(),
-            conflict_tokens: Vec::new(),
-            unchecked: HashSet::default(),
-            statements: None,
-            ranges: None,
-        }
+        Transaction::empty(snapshot.version(), Some(Arc::new(snapshot)))
     }
 
     /// Take a snapshot of the latest committed state for a read-only operation.
@@ -186,53 +189,25 @@ impl TransactionManager {
         }
 
         // Fingerprint our keys once, outside the lock.
-        let claims = Claims::of(txn, &self.key_hasher);
-        if self.key_log_on.load(Ordering::Acquire) {
-            claims.prepare_for_ranges(self.log_caps.key_bytes);
-        }
-
-        let mut state = self.commit_mu.lock();
+        let mut claims = self.claims(txn);
+        let mut group = self.start_group();
         if txn.ranges().is_some() {
             // Normally started long ago, by `LsmCore::delete_range`.
-            self.start_key_log_in(&mut state);
+            group.start_key_log();
         }
-
         // The lock is held continuously through publish — no relock window. On
         // a conflict, return WITHOUT applying or consuming a version.
-        state.check(&claims)?;
+        group.check(txn, &claims)?;
+        let version = group.add(txn, &mut claims).expect("the first of a group loses to nobody in it");
+        let commit = &group.commits()[0];
+        apply(version, commit.writes(), &commit.ranges)?;
+        group.publish();
+        drop(group);
 
-        // Reserve AND consume the version up front (do NOT publish it yet). A
-        // failed apply burns this version rather than reusing it: its batch may
-        // be in the WAL, and if it can be neither cut off nor the WAL replaced,
-        // a reopen may replay it. Reusing the version could then alias that
-        // batch. Burning it (a harmless gap in committed versions) keeps every
-        // persisted batch at a unique version.
-        let commit_version = state.next_version;
-        state.next_version = commit_version + 1;
-
-        // Apply durably at the reserved version, still inside the lock. On error
-        // the version is consumed (above) but NEVER published, and the caller
-        // aborts.
-        let ranges: Vec<(Bytes, Bytes)> = txn
-            .ranges()
-            .into_iter()
-            .flat_map(|r| r.iter().map(|(from, to)| (from.clone(), to.clone())))
-            .collect();
-        apply(commit_version, &txn.writes, &ranges)?;
-
-        // Only transactions need the logs, so read holds do not count here.
-        let oldest_txn = self.active_snapshots.read().keys().copied().min().unwrap_or(u64::MAX);
-        state.record(commit_version, claims, oldest_txn, &self.log_caps);
-
-        // PUBLISH last (Release): the data is now in the memtable, so making the
-        // version visible can never expose a hole.
-        self.visible_version.store(commit_version, Ordering::Release);
-        drop(state);
-
-        // Only after the publish: the log trim above depends on this hold (see
+        // Only after the publish: the log trim in it depends on this hold (see
         // `begin`).
         txn.release();
-        Ok(commit_version)
+        Ok(version)
     }
 
     /// Abort a transaction: drop its buffered writes (never applied) and release
@@ -346,6 +321,28 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    #[inline]
+    fn empty(version: u64, snapshot: Option<Arc<ReadSnapshot>>) -> Self {
+        Self {
+            version,
+            snapshot,
+            writes: Vec::new(),
+            index: HashMap::default(),
+            read_guards: Vec::new(),
+            conflict_tokens: Vec::new(),
+            unchecked: HashSet::default(),
+            statements: None,
+            ranges: None,
+        }
+    }
+
+    /// Move the whole transaction out, its snapshot included, leaving one that
+    /// is finished and empty.
+    pub(crate) fn take(&mut self) -> Self {
+        let finished = Self::empty(self.version, None);
+        std::mem::replace(self, finished)
+    }
+
     /// The snapshot this transaction reads at, for the tree's `*_at` reads.
     /// Clone the `Arc` to keep reading at it while writing to the transaction;
     /// the hold then lasts until the clone is dropped too.
@@ -375,7 +372,7 @@ impl Transaction {
 
     /// Give up this txn's snapshot (idempotent: commit/abort followed by drop
     /// releases once).
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.snapshot = None;
     }
 
@@ -552,6 +549,8 @@ struct Statements {
     dirty: Vec<Bytes>,
 }
 
+#[cfg(test)]
+mod group_tests;
 #[cfg(test)]
 mod range_tests;
 #[cfg(test)]

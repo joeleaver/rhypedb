@@ -10,6 +10,7 @@ use crate::sst::SstCompression;
 use crate::wal::{RecordType, Wal};
 
 mod bounded_scan;
+mod commit;
 mod compaction;
 mod delete_range;
 mod flush;
@@ -58,8 +59,9 @@ pub struct LsmConfig {
     /// every flushed SST captures per-block min/max bounds for opted-in
     /// integer fields, enabling `scan_prefix_filtered_at` to skip blocks.
     pub zone_extractor: Option<crate::zone::ZoneFieldExtractor>,
-    /// `true` (default): every `LsmTree::commit` calls `fsync(2)` on the WAL,
-    /// guaranteeing the writes survive a power loss. `false`: skip the
+    /// `true` (default): every `LsmTree::commit` returns only once an
+    /// `fsync(2)` of the WAL has covered it, guaranteeing the writes survive a
+    /// power loss. Commits that arrive together share one. `false`: skip the
     /// fsync — the kernel still gets the bytes via `write(2)` so a clean
     /// process crash is recoverable from the WAL, but a power loss can
     /// silently drop the last N writes. Matches Postgres's `fsync=off`
@@ -203,6 +205,14 @@ pub struct LsmCore {
     /// open. A commit sets it under `flush_lock.read()` inside the commit
     /// critical section; otherwise it changes only under `flush_lock.write()`.
     flush_unfinished: std::sync::atomic::AtomicBool,
+    /// Set when a commit panicked while it was being written and applied: the
+    /// memtable may hold part of it, so nothing may be committed or flushed
+    /// until the store is opened again (see [`commit`]).
+    dead: std::sync::atomic::AtomicBool,
+    /// The commits waiting to share an fsync (see [`commit`]).
+    commit_queue: commit::CommitQueue,
+    /// See [`wal_syncs`](Self::wal_syncs).
+    wal_syncs: std::sync::atomic::AtomicU64,
     /// Whether an SST that releases without range deletes refuse is live, as
     /// one must be before a range delete reaches the WAL (see [`delete_range`]).
     /// Set under `flush_lock.write()`, never cleared.
@@ -364,6 +374,9 @@ impl LsmTree {
             flush_unfinished: std::sync::atomic::AtomicBool::new(
                 wal_was_legacy || settled.is_err(),
             ),
+            dead: std::sync::atomic::AtomicBool::new(false),
+            commit_queue: commit::CommitQueue::default(),
+            wal_syncs: std::sync::atomic::AtomicU64::new(0),
             range_deletes_marked: std::sync::atomic::AtomicBool::new(range_deletes_marked),
             next_sst_id: std::sync::atomic::AtomicU64::new(live.max_sst_id + 1),
             manifest: parking_lot::Mutex::new(ManifestState::new(live.obsolete, live.stamp)),
@@ -432,6 +445,9 @@ impl LsmTree {
             txn_manager: Arc::new(TransactionManager::recover_at_version(0)),
             flush_lock: parking_lot::RwLock::new(()),
             flush_unfinished: std::sync::atomic::AtomicBool::new(false),
+            dead: std::sync::atomic::AtomicBool::new(false),
+            commit_queue: commit::CommitQueue::default(),
+            wal_syncs: std::sync::atomic::AtomicU64::new(0),
             // No release will ever open it: nothing to mark.
             range_deletes_marked: std::sync::atomic::AtomicBool::new(true),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),

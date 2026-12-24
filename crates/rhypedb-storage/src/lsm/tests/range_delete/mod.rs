@@ -3,7 +3,7 @@
 mod conflicts;
 mod durability;
 mod held_snapshot;
-mod model;
+pub(super) mod model;
 mod reads;
 mod transactions;
 mod wal_failure;

@@ -435,6 +435,7 @@ impl Database {
             cover_refresh_stats: CoverRefreshStats::default(),
             self_weak: parking_lot::Mutex::new(std::sync::Weak::new()),
             migration_drivers: parking_lot::Mutex::new(HashMap::new()),
+            retry_gate: Default::default(),
             migration_lock: match &carry {
                 Some(c) => Arc::clone(&c.migration_lock),
                 None => Arc::new(parking_lot::RwLock::new(())),

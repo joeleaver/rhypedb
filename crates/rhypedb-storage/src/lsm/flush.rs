@@ -143,6 +143,8 @@ impl LsmCore {
     /// must flush WHILE holding the write lock (e.g. `snapshot_to`) calls this
     /// instead of `flush()` to avoid a self-deadlock.
     pub(super) fn flush_locked(&self) -> Result<()> {
+        // The memtable may hold part of a commit: it must reach no SST.
+        self.refuse_if_dead()?;
         // Destructive boundary: this pass writes new SSTs (whose ids could
         // collide with a second writer's) and replaces the shared WAL. Confirm
         // we still own the data dir BEFORE touching either — on a foreign

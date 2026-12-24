@@ -260,6 +260,24 @@ fn ending_the_holding_transaction_reclaims_with_nothing_written_after() {
     assert_eq!(sst_entries(&tree), ROWS - CUTOFFS.last().unwrap());
 }
 
+/// However it ends: a commit, of writes or of nothing, does what an abort does.
+#[test]
+fn committing_the_holding_transaction_reclaims_too() {
+    for writes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tree_with_big_file(dir.path());
+        let mut held = tree.begin_txn();
+        if writes {
+            put(&tree, &mut held, b"other", b"v");
+        }
+        let snapshot_of_another_read = tree.read_snapshot();
+        purge_under(&tree, snapshot_of_another_read);
+        assert_eq!(sst_entries(&tree), ROWS, "the transaction still holds them");
+        tree.commit(&mut held).unwrap();
+        assert_eq!(sst_entries(&tree), ROWS - CUTOFFS.last().unwrap(), "writes: {writes}");
+    }
+}
+
 /// A store closed while a snapshot pinned its tombstones reclaims after a
 /// reopen, with nothing written.
 #[test]

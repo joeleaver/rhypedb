@@ -339,11 +339,12 @@ impl<'g> WriteTxn<'_, 'g> {
     /// nothing (its version is the one it read at).
     pub fn commit(self) -> EngineResult<TxnCommit> {
         let db = self.db;
-        // Held across every attempt, as each single write holds them across
-        // its staging and commit.
-        let _migration_guard = db.migration_lock.read();
-        let _maintenance_guard = db.maintenance_lock.read();
-        retry_on_conflict(|| attempt(db, self.origin, &self.ops))
+        retry_on_conflict(&db.retry_gate, || {
+            // Held across staging and commit, as each single write holds them.
+            let _migration_guard = db.migration_lock.read();
+            let _maintenance_guard = db.maintenance_lock.read();
+            attempt(db, self.origin, &self.ops)
+        })
     }
 }
 

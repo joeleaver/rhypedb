@@ -13,11 +13,11 @@ use crate::zone::{CompareOp, FieldPredicate};
 
 const FIELD: u32 = 7;
 
-type Key = Vec<u8>;
+pub(in crate::lsm::tests) type Key = Vec<u8>;
 
 /// Keys in three spaces: objects (what `live_object_ids` reads), fixed-width
 /// ids, and short keys that prefix one another and hold 00 and FF bytes.
-fn random_key(rng: &mut StdRng) -> Key {
+pub(in crate::lsm::tests) fn random_key(rng: &mut StdRng) -> Key {
     match rng.random_range(0..3) {
         0 => {
             let mut k = b"o:".to_vec();
@@ -61,7 +61,7 @@ fn random_bound(rng: &mut StdRng) -> Key {
     k
 }
 
-fn random_range(rng: &mut StdRng) -> (Key, Key) {
+pub(in crate::lsm::tests) fn random_range(rng: &mut StdRng) -> (Key, Key) {
     let a = random_bound(rng);
     if rng.random_bool(0.1) {
         return (a, vec![]); // Inverted or empty.
@@ -78,23 +78,23 @@ fn random_range(rng: &mut StdRng) -> (Key, Key) {
 }
 
 #[derive(Clone)]
-enum Op {
+pub(in crate::lsm::tests) enum Op {
     Write { key: Key, value: Option<Bytes>, unchecked: bool },
     Range(Key, Key),
     EndStatement,
 }
 
-struct OpenTxn {
-    txn: Transaction,
-    ops: Vec<Op>,
-    guards: Vec<Key>,
+pub(in crate::lsm::tests) struct OpenTxn {
+    pub(in crate::lsm::tests) txn: Transaction,
+    pub(in crate::lsm::tests) ops: Vec<Op>,
+    pub(in crate::lsm::tests) guards: Vec<Key>,
 }
 
 /// A commit, for predicting conflicts.
-struct Commit {
-    version: u64,
-    written: BTreeSet<Key>,
-    ranges: Vec<(Key, Key)>,
+pub(in crate::lsm::tests) struct Commit {
+    pub(in crate::lsm::tests) version: u64,
+    pub(in crate::lsm::tests) written: BTreeSet<Key>,
+    pub(in crate::lsm::tests) ranges: Vec<(Key, Key)>,
 }
 
 fn holds(range: &(Key, Key), key: &Key) -> bool {
@@ -103,7 +103,7 @@ fn holds(range: &(Key, Key), key: &Key) -> bool {
 
 impl OpenTxn {
     /// The writes left at commit, with whether each is checked.
-    fn final_writes(&self) -> BTreeMap<Key, (Option<Bytes>, bool)> {
+    pub(in crate::lsm::tests) fn final_writes(&self) -> BTreeMap<Key, (Option<Bytes>, bool)> {
         let mut writes = BTreeMap::new();
         for op in &self.ops {
             match op {
@@ -117,7 +117,7 @@ impl OpenTxn {
         writes
     }
 
-    fn ranges(&self) -> Vec<(Key, Key)> {
+    pub(in crate::lsm::tests) fn ranges(&self) -> Vec<(Key, Key)> {
         let ranges = self.ops.iter().filter_map(|op| match op {
             Op::Range(a, b) if a < b => Some((a.clone(), b.clone())),
             _ => None,
@@ -125,7 +125,7 @@ impl OpenTxn {
         ranges.collect()
     }
 
-    fn must_conflict(&self, commits: &[Commit]) -> bool {
+    pub(in crate::lsm::tests) fn must_conflict(&self, commits: &[Commit]) -> bool {
         let writes = self.final_writes();
         let ranges = self.ranges();
         if writes.is_empty() && ranges.is_empty() {
@@ -162,15 +162,15 @@ impl OpenTxn {
 }
 
 #[derive(Default)]
-struct Model {
+pub(in crate::lsm::tests) struct Model {
     /// Every version of every key, ascending; a range delete is one `None` per
     /// key it found.
     history: BTreeMap<Key, Vec<(u64, Option<Bytes>)>>,
-    commits: Vec<Commit>,
+    pub(in crate::lsm::tests) commits: Vec<Commit>,
 }
 
 impl Model {
-    fn live_at(&self, version: u64) -> BTreeMap<Key, Bytes> {
+    pub(in crate::lsm::tests) fn live_at(&self, version: u64) -> BTreeMap<Key, Bytes> {
         let mut live = BTreeMap::new();
         for (key, versions) in &self.history {
             let newest = versions.iter().rev().find(|(v, _)| *v <= version);
@@ -181,7 +181,7 @@ impl Model {
         live
     }
 
-    fn commit(&mut self, version: u64, txn: &OpenTxn) {
+    pub(in crate::lsm::tests) fn commit(&mut self, version: u64, txn: &OpenTxn) {
         let (writes, ranges) = (txn.final_writes(), txn.ranges());
         for (key, versions) in &mut self.history {
             if !writes.contains_key(key) && ranges.iter().any(|r| holds(r, key)) {

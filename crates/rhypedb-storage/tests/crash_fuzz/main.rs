@@ -34,6 +34,9 @@
 //! store ever commits, which makes the store unreadable for older releases
 //! before it writes anything.
 //!
+//! `group_commit` crashes several commits that share one fsync: those that
+//! survive are the first few, in commit order, each of them whole.
+//!
 //! Plus: recovery is IDEMPOTENT (a second cold reopen yields the identical
 //! state, catching double-replay), the recovered tree is writable and its
 //! versioning advanced past recovery (a probe commit), and the data-dir lock was
@@ -41,6 +44,7 @@
 #![cfg(feature = "crash-fuzz")]
 
 mod compaction;
+mod group_commit;
 mod oracle;
 mod range_mark;
 mod snapshot;

@@ -222,42 +222,52 @@ pub(super) fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// A commit already past the check for a bad WAL waits its turn while the one
-/// before it leaves the WAL bad. It must not append to it.
+/// A commit waits its turn while the one before it leaves the WAL bad. It must
+/// not append to it. With sync on it waits in the queue, and first looks at the
+/// WAL when it leads. With sync off it is already past its first look, and waits
+/// for the commit lock: it has to look again once it has that.
 #[test]
 fn a_commit_queued_behind_the_failing_one_does_not_use_the_bad_wal() {
-    let dir = tempfile::tempdir().unwrap();
-    let tree = LsmTree::open(config(dir.path())).unwrap();
-    put_kv(&tree, b"ka", b"a1");
-    let (reached, at_sync) = mpsc::channel();
-    let (go_on, resume) = mpsc::channel::<()>();
-    let resume = parking_lot::Mutex::new(resume);
-    let first = AtomicBool::new(true);
-    // The failing commit stops at its fsync, inside the commit lock, until the
-    // other one has had time to queue for that lock.
-    let faults = inject(&wal_path(dir.path()), move |step| {
-        if step == Step::Sync && first.swap(false, Ordering::SeqCst) {
-            reached.send(()).unwrap();
-            resume.lock().recv().unwrap();
-            return FULL;
-        }
-        None
-    });
-    std::thread::scope(|s| {
-        let failing = s.spawn(|| try_put(&tree, "kfailed", b"never"));
-        at_sync.recv().unwrap();
-        let queued = s.spawn(|| try_put(&tree, "kb", b"b1"));
-        std::thread::sleep(Duration::from_millis(200));
-        go_on.send(()).unwrap();
-        assert!(is_disk_full(&failing.join().unwrap().unwrap_err()));
-        queued.join().unwrap().unwrap();
-    });
-    drop(faults);
-    assert!(tree.sst_count() >= 1, "the WAL was replaced before `kb` was logged");
-    let all = rows(&[("ka", "a1"), ("kb", "b1")]);
-    assert_eq!(scan(&tree), all);
-    drop(tree);
-    assert_eq!(reopened(dir.path()), all);
+    for sync_on_commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = LsmTree::open(LsmConfig { sync_on_commit, ..config(dir.path()) }).unwrap();
+        put_kv(&tree, b"ka", b"a1");
+        let (reached, at_failure) = mpsc::channel();
+        let (go_on, resume) = mpsc::channel::<()>();
+        let resume = parking_lot::Mutex::new(resume);
+        let failing_step = if sync_on_commit { Step::Sync } else { Step::Append };
+        let first = AtomicBool::new(true);
+        let first_cut = AtomicBool::new(true);
+        // The failing commit stops inside the commit lock until the other one
+        // has had time to queue behind it. A failed write that was cut off
+        // would leave the WAL good, so the cut fails too.
+        let faults = inject(&wal_path(dir.path()), move |step| {
+            if step == failing_step && first.swap(false, Ordering::SeqCst) {
+                reached.send(()).unwrap();
+                resume.lock().recv().unwrap();
+                return FULL;
+            }
+            if step == Step::Cut && first_cut.swap(false, Ordering::SeqCst) {
+                return FULL;
+            }
+            None
+        });
+        std::thread::scope(|s| {
+            let failing = s.spawn(|| try_put(&tree, "kfailed", b"never"));
+            at_failure.recv().unwrap();
+            let queued = s.spawn(|| try_put(&tree, "kb", b"b1"));
+            std::thread::sleep(Duration::from_millis(200));
+            go_on.send(()).unwrap();
+            assert!(is_disk_full(&failing.join().unwrap().unwrap_err()));
+            queued.join().unwrap().unwrap();
+        });
+        drop(faults);
+        assert!(tree.sst_count() >= 1, "the WAL was replaced before `kb` was logged");
+        let all = rows(&[("ka", "a1"), ("kb", "b1")]);
+        assert_eq!(scan(&tree), all);
+        drop(tree);
+        assert_eq!(reopened(dir.path()), all);
+    }
 }
 
 /// A failed transaction can be committed again as it is.

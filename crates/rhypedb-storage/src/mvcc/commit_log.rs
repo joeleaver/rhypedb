@@ -1,7 +1,6 @@
 //! The log of recent commits, and the check of a transaction against it: first
 //! committer wins.
 
-use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::VecDeque;
 
@@ -54,9 +53,10 @@ impl CommittedTxn {
     }
 }
 
-/// What a transaction is checked by, prepared outside the commit lock.
-pub(super) struct Claims<'a> {
-    txn: &'a Transaction,
+/// What a transaction is checked by, prepared outside the commit lock. It owns
+/// what it holds, so that it can go to another thread with its transaction,
+/// which every method here must be given again.
+pub(crate) struct Claims {
     /// Fingerprints of the keys it writes and the tokens it claims. Conflict
     /// tokens join the write set (so a later transaction guarding one conflicts
     /// with this commit) but, unlike writes, are never applied.
@@ -71,13 +71,13 @@ pub(super) struct Claims<'a> {
     guard_set: Vec<u64>,
     /// The checked and guarded keys themselves, sorted: what committed ranges
     /// are looked up in. (Not the tokens, which name no stored key.)
-    keys: OnceCell<Vec<&'a Bytes>>,
+    keys: OnceCell<Vec<Bytes>>,
     /// The written keys for the key log; `Some(None)` when too many to keep.
     logged_keys: OnceCell<Option<KeyBuf>>,
 }
 
-impl<'a> Claims<'a> {
-    pub(super) fn of(txn: &'a Transaction, hasher: &ahash::RandomState) -> Self {
+impl Claims {
+    pub(super) fn of(txn: &Transaction, hasher: &ahash::RandomState) -> Self {
         let set = |keys: &mut dyn Iterator<Item = &Bytes>| {
             let mut set: Vec<u64> = keys.map(|k| hasher.hash_one(k)).collect();
             set.sort_unstable();
@@ -94,7 +94,6 @@ impl<'a> Claims<'a> {
             guard_set: set(&mut txn.read_guards.iter()),
             keys: OnceCell::new(),
             logged_keys: OnceCell::new(),
-            txn,
         }
     }
 
@@ -104,32 +103,59 @@ impl<'a> Claims<'a> {
 
     /// Do now, outside the commit lock, the work that only a store using range
     /// deletes needs. Whatever is left out is done under the lock if needed.
-    pub(super) fn prepare_for_ranges(&self, key_log_cap: usize) {
-        self.sorted_keys();
-        self.key_buf(key_log_cap);
+    pub(super) fn prepare_for_ranges(&self, txn: &Transaction, key_log_cap: usize) {
+        self.sorted_keys(txn);
+        self.key_buf(txn, key_log_cap);
     }
 
-    fn sorted_keys(&self) -> &[&'a Bytes] {
+    fn sorted_keys(&self, txn: &Transaction) -> &[Bytes] {
         self.keys.get_or_init(|| {
-            let mut keys: Vec<&Bytes> =
-                Self::checked_writes(self.txn).chain(self.txn.read_guards.iter()).collect();
+            let mut keys: Vec<Bytes> =
+                Self::checked_writes(txn).chain(txn.read_guards.iter()).cloned().collect();
             keys.sort_unstable();
             keys
         })
     }
 
-    fn key_buf(&self, cap: usize) -> &Option<KeyBuf> {
-        self.logged_keys.get_or_init(|| KeyBuf::copy(self.txn.writes.iter().map(|(k, _)| k), cap))
+    fn key_buf(&self, txn: &Transaction, cap: usize) -> &Option<KeyBuf> {
+        self.logged_keys.get_or_init(|| KeyBuf::copy(txn.writes.iter().map(|(k, _)| k), cap))
     }
 
     /// Whether one of `ranges` holds a key this transaction writes or guards.
-    fn touched_by(&self, ranges: &RangeUnion) -> bool {
+    fn touched_by(&self, txn: &Transaction, ranges: &RangeUnion) -> bool {
         !ranges.is_empty() && {
-            let keys = self.sorted_keys();
+            let keys = self.sorted_keys(txn);
             ranges.iter().any(|(from, to)| {
-                keys.get(keys.partition_point(|k| *k < from)).is_some_and(|k| *k < to)
+                keys.get(keys.partition_point(|k| k < from)).is_some_and(|k| k < to)
             })
         }
+    }
+
+    /// Whether `txn`, whose claims these are, must lose to a commit its
+    /// snapshot does not include, which claimed `write_set` and deleted
+    /// `ranges`: that wrote one of its keys, deleted a range holding one, or
+    /// deleted a range overlapping one of its own. The remaining rule, about
+    /// keys written inside its own ranges, needs the other's keys themselves.
+    fn lose_to(&self, txn: &Transaction, write_set: &[u64], ranges: &RangeUnion) -> bool {
+        let check_set = self.check_set.as_deref().unwrap_or(&self.write_set);
+        sorted_intersect(check_set, write_set)
+            || sorted_intersect(&self.guard_set, write_set)
+            || self.touched_by(txn, ranges)
+            || txn.ranges().is_some_and(|r| r.overlaps(ranges))
+    }
+
+    /// Whether `txn`, whose claims these are, must lose to `other`, a commit
+    /// that comes just before it and is not in the log yet: the same rules as
+    /// [`CommitState::check`] has for one that is.
+    pub(super) fn lose_to_unlogged(
+        &self,
+        txn: &Transaction,
+        other: &Transaction,
+        others: &Claims,
+    ) -> bool {
+        let none = RangeUnion::default();
+        self.lose_to(txn, &others.write_set, other.ranges().unwrap_or(&none))
+            || txn.ranges().is_some_and(|r| other.writes.iter().any(|(k, _)| r.contains(k)))
     }
 }
 
@@ -184,34 +210,29 @@ impl CommitState {
         self.key_log.as_ref().map(KeyLog::size)
     }
 
-    /// Fail with `WriteConflict` if a transaction committed after `claims'
-    /// snapshot conflicts with it, or may have.
-    pub(super) fn check(&self, claims: &Claims<'_>) -> Result<()> {
-        let snapshot = claims.txn.version;
+    /// Fail with `WriteConflict` if a transaction committed after `txn`'s
+    /// snapshot conflicts with it, or may have. `claims` are `txn`'s.
+    pub(super) fn check(&self, txn: &Transaction, claims: &Claims) -> Result<()> {
+        let snapshot = txn.version;
         // The log no longer holds every commit since our snapshot: one we
         // conflict with may have been trimmed for capacity. Refuse rather than
         // risk a silent lost update.
         if snapshot < self.trimmed_through {
             return Err(Error::WriteConflict);
         }
-        let check_set: Cow<'_, [u64]> =
-            Cow::Borrowed(claims.check_set.as_deref().unwrap_or(&claims.write_set));
-        let ranges = claims.txn.ranges();
-
         // Conflict check: any transaction committed AFTER our snapshot that wrote
         // one of our keys or deleted a range holding one, or that deleted a range
         // overlapping one of ours.
-        for committed in self.committed_log.iter().filter(|c| c.commit_version > snapshot) {
-            if sorted_intersect(&check_set, &committed.write_set)
-                || sorted_intersect(&claims.guard_set, &committed.write_set)
-                || claims.touched_by(&committed.ranges)
-                || ranges.is_some_and(|r| r.overlaps(&committed.ranges))
-            {
-                return Err(Error::WriteConflict);
-            }
+        if self
+            .committed_log
+            .iter()
+            .filter(|c| c.commit_version > snapshot)
+            .any(|c| claims.lose_to(txn, &c.write_set, &c.ranges))
+        {
+            return Err(Error::WriteConflict);
         }
         // ... or that wrote a key inside one of our ranges.
-        if let (Some(ranges), Some(log)) = (ranges, &self.key_log)
+        if let (Some(ranges), Some(log)) = (txn.ranges(), &self.key_log)
             && log.conflicts(ranges, snapshot)
         {
             return Err(Error::WriteConflict);
@@ -219,25 +240,27 @@ impl CommitState {
         Ok(())
     }
 
-    /// Log the commit of `claims` at `commit_version`, then trim the logs:
+    /// Log the commit of `txn` at `commit_version`, then trim the logs:
     /// entries older than `min_active`, the oldest snapshot a TRANSACTION holds,
-    /// are no longer needed; those beyond the capacity go even so.
+    /// are no longer needed; those beyond the capacity go even so. What the log
+    /// keeps of `claims` is taken out of them.
     pub(super) fn record(
         &mut self,
         commit_version: u64,
-        claims: Claims<'_>,
+        txn: &Transaction,
+        claims: &mut Claims,
         min_active: u64,
         caps: &LogCaps,
     ) {
         if let Some(log) = &mut self.key_log {
-            claims.key_buf(caps.key_bytes);
-            log.push(commit_version, claims.logged_keys.into_inner().flatten(), caps.key_bytes);
+            claims.key_buf(txn, caps.key_bytes);
+            log.push(commit_version, claims.logged_keys.take().flatten(), caps.key_bytes);
             log.trim_below(min_active);
         }
         let committed = CommittedTxn {
             commit_version,
-            write_set: claims.write_set.into_boxed_slice(),
-            ranges: claims.txn.ranges().cloned().unwrap_or_default(),
+            write_set: std::mem::take(&mut claims.write_set).into_boxed_slice(),
+            ranges: txn.ranges().cloned().unwrap_or_default(),
         };
         self.logged_keys += committed.weight();
         self.committed_log.push_back(committed);

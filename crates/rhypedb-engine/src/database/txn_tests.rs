@@ -393,13 +393,13 @@ fn concurrent_transactions_are_never_seen_half_done() {
                 })
             })
             .collect();
-        for w in writers {
-            w.join().unwrap();
-        }
+        // Stop the reader before a failed writer panics, or it reads forever.
+        let written: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
         done.store(true, Ordering::Release);
         reader.join().unwrap();
+        written.into_iter().for_each(|w| w.unwrap());
     });
-    // Every to-many link to the shared label landed (they conflict on no key).
+    // Every to-many link to the shared label landed (they conflict, and retry).
     assert_eq!(db.get_link_ids("Label", inbox, "messages").unwrap().len(), 200);
 }
 
