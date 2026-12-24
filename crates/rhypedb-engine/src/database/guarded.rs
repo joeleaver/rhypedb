@@ -73,8 +73,8 @@ const MAX_WAIT_AT_GATE: Duration = Duration::from_secs(1);
 /// out of attempts while others never lose.
 ///
 /// This is a matter of fairness: nothing's correctness rests on it. So the wait
-/// is bounded, and cannot deadlock: a guard may do anything, wait for another
-/// thread's write included. Writes that never retry don't pass here.
+/// is bounded, so that the gate adds no deadlock, not even when a guard waits
+/// for another thread's write. Writes that never retry don't pass here.
 ///
 /// Lock order: the gate, then the migration and the maintenance lock.
 pub(super) struct RetryGate {

@@ -220,7 +220,7 @@ fn gate(max_wait: Duration) -> guarded::RetryGate {
 }
 
 /// Far longer than a test takes unless something waits that should not.
-const FOR_EVER: Duration = Duration::from_secs(60);
+const FOR_EVER: Duration = Duration::from_secs(20);
 
 /// Fails `losses` times and then does `last`. Returns how often it was tried.
 fn losing(gate: &guarded::RetryGate, losses: usize, last: &dyn Fn()) -> usize {
@@ -254,7 +254,7 @@ fn a_write_that_keeps_losing_is_tried_alone() {
         s.spawn(move || {
             losing(gate, guarded::TRIES_AMONG_OTHERS - 1, &|| {
                 first_in.send(()).unwrap();
-                first_may_go.recv().unwrap();
+                first_may_go.recv_timeout(FOR_EVER).unwrap();
             })
         });
         first_is_in.recv().unwrap();
@@ -265,7 +265,7 @@ fn a_write_that_keeps_losing_is_tried_alone() {
             losing(gate, 0, &|| ());
             losing(gate, guarded::TRIES_AMONG_OTHERS, &|| {
                 loser_in.send(()).unwrap();
-                loser_may_go.recv().unwrap();
+                loser_may_go.recv_timeout(FOR_EVER).unwrap();
             })
         });
         loser_is_in.recv_timeout(SOON).expect_err("it did not wait for the first");
@@ -281,14 +281,16 @@ fn a_write_that_keeps_losing_is_tried_alone() {
 /// The wait has an end, should the write that goes alone wait for this one.
 #[test]
 fn a_write_never_waits_for_ever_at_the_gate() {
-    let gate = gate(Duration::from_millis(50));
+    let gate = gate(Duration::from_millis(300));
     losing(&gate, guarded::TRIES_AMONG_OTHERS, &|| {
         let begun = std::time::Instant::now();
         std::thread::scope(|s| {
             s.spawn(|| losing(&gate, guarded::TRIES_AMONG_OTHERS + 9, &|| ()));
         });
         // Once among others and once to go alone, not before every try.
-        assert!(begun.elapsed() >= gate.max_wait * 2);
+        let waited = begun.elapsed();
+        assert!(waited >= gate.max_wait * 2);
+        assert!(waited < gate.max_wait * guarded::TRIES_AMONG_OTHERS as u32, "{waited:?}");
     });
 }
 
@@ -304,9 +306,30 @@ fn a_guards_own_writes_do_not_wait_at_the_gate() {
         for losses in [0, guarded::TRIES_AMONG_OTHERS + 1, 0] {
             losing(&gate, losses, &|| ());
         }
+        assert!(begun.elapsed() < FOR_EVER, "try {tries} waited for itself");
         if tries <= guarded::TRIES_AMONG_OTHERS + 2 { Err(EngineError::WriteConflict) } else { Ok(()) }
     })
     .unwrap();
-    assert!(begun.elapsed() < FOR_EVER);
     assert!(gate.lock.try_write().is_some(), "it is done, and gone from the gate");
+}
+
+/// A transaction waits at the gate without the locks a migration or a cover
+/// refresh needs: the write it waits for may be waiting behind one of those.
+#[test]
+fn a_transaction_holds_no_lock_while_it_waits_at_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    std::thread::scope(|s| {
+        let alone = db.retry_gate.lock.write();
+        let txn = s.spawn(|| {
+            let mut txn = db.write_txn();
+            txn.create("Account", step_fields(0));
+            txn.commit().unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let free = db.migration_lock.try_write().is_some() && db.maintenance_lock.try_write().is_some();
+        drop(alone);
+        txn.join().unwrap();
+        assert!(free);
+    });
 }
