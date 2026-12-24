@@ -350,8 +350,7 @@ fn flushes_get_their_turn_among_busy_committers() {
     });
 }
 
-/// The memtable is still flushed when it is full, by a leader, after it has
-/// let the next group go ahead.
+/// The memtable is still flushed when it is full, by the group that fills it.
 #[test]
 fn a_group_that_fills_the_memtable_flushes_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -364,4 +363,31 @@ fn a_group_that_fills_the_memtable_flushes_it() {
     }
     assert_eq!(tree.sst_count(), 1);
     assert_eq!(live(&tree).len(), 8);
+}
+
+/// A commit that fills the memtable flushes it only once the next group may go
+/// ahead, and once its own snapshot is released, which an inline compaction
+/// would otherwise keep old versions for. Queued or not.
+#[test]
+fn a_commit_flushes_after_it_hands_off_and_releases_its_snapshot() {
+    for sync_on_commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = LsmTree::open(LsmConfig {
+            memtable_flush_size: 1024,
+            sync_on_commit,
+            ..config(dir.path())
+        })
+        .unwrap();
+        let at_flush = Arc::new(Mutex::new(Vec::new()));
+        let (weak, seen) = (Arc::downgrade(&tree), Arc::clone(&at_flush));
+        tree.set_pause_hook(Some(Arc::new(move |at| {
+            if at == PausePoint::FlushAfterRotate {
+                let tree = weak.upgrade().unwrap();
+                let (_, holds) = tree.txn_manager.active_snapshot_stats();
+                seen.lock().push((tree.commit_queue.has_leader(), holds));
+            }
+        })));
+        tree.commit(&mut putting(&tree, "k", &"x".repeat(2000))).unwrap();
+        assert_eq!(*at_flush.lock(), [(false, 0)], "sync {sync_on_commit}");
+    }
 }
