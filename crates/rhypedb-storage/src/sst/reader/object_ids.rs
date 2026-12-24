@@ -28,11 +28,14 @@ impl SstReader {
     /// under `cover` sees it: ids whose newest entry a range tombstone hides
     /// count as deleted. The recorded summary knows nothing of other files'
     /// tombstones, so a file one of them may affect is walked.
+    ///
+    /// Also the highest object id the file mentions at all. The walk seeks past
+    /// hidden runs, so its summary may leave that one out.
     pub(crate) fn object_id_summary_under(
         &self,
         version: u64,
         cover: Option<&ReadCover>,
-    ) -> Result<ObjectIdSummary> {
+    ) -> Result<(ObjectIdSummary, Option<u64>)> {
         // No last key: the file has no entries, and nothing to walk. No first
         // key: its first block is damaged. The walk then reports it if the
         // object keys start there, and is right without it if they don't.
@@ -54,10 +57,13 @@ impl SstReader {
             let last = [last.as_ref(), &[0x00]].concat();
             let (from, to) = (first.max(&OBJECTS), last.as_slice().min(&end));
             if from <= to && cover.reaches(from, to, self.min_entry_version()) {
-                return self.walk_object_ids(ReadAt::new(version, Some(cover)));
+                let highest = self.object_id_summary()?.highest_id();
+                return Ok((self.walk_object_ids(ReadAt::new(version, Some(cover)))?, highest));
             }
         }
-        self.object_id_summary()
+        let summary = self.object_id_summary()?;
+        let highest = summary.highest_id();
+        Ok((summary, highest))
     }
 
     fn walk_object_ids(&self, at: ReadAt<'_>) -> Result<ObjectIdSummary> {

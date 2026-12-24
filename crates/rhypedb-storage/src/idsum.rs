@@ -71,6 +71,11 @@ impl ObjectIdSummary {
         }
     }
 
+    /// The highest id recorded, live or dead, of any type.
+    pub fn highest_id(&self) -> Option<u64> {
+        self.types.values().flat_map(|ids| [ids.live.max(), ids.dead.max()]).flatten().max()
+    }
+
     /// Serialized form: `[n_types u32]` then per type
     /// `[type_id u64][live_len u32][live][dead_len u32][dead]`, each bitmap in
     /// the portable `RoaringTreemap` format.
@@ -123,15 +128,24 @@ impl ObjectIdSummary {
 
 /// Folds source summaries, NEWEST source first, into the live set: an id is
 /// live iff the newest source that mentions it holds a put for it.
+///
+/// It also tracks the object-id high-water: the highest id any source
+/// mentions, put or tombstone, of any type. A deleted id stays in the
+/// high-water for as long as an entry of it is stored somewhere, and
+/// compaction keeps a tombstone of each type's highest id (see
+/// `lsm::compaction::high_water`), so the engine can seed its id counter
+/// past every id the store ever committed, not only past the live ones.
 #[derive(Default)]
 pub struct LiveIdMerge {
     live: BTreeMap<u64, RoaringTreemap>,
     decided: BTreeMap<u64, RoaringTreemap>,
+    high_water: Option<u64>,
 }
 
 impl LiveIdMerge {
     /// Apply the next-older source.
     pub fn apply(&mut self, source: &ObjectIdSummary) {
+        self.count_id(source.highest_id());
         for (type_id, ids) in &source.types {
             let decided = self.decided.entry(*type_id).or_default();
             let fresh = &ids.live - &*decided;
@@ -141,10 +155,35 @@ impl LiveIdMerge {
         }
     }
 
+    /// Count `id` in the high-water: one a source mentions that the summary
+    /// applied for it may leave out.
+    pub fn count_id(&mut self, id: Option<u64>) {
+        self.high_water = self.high_water.max(id);
+    }
+
     /// The live ids per type (types with none left out).
     pub fn finish(self) -> BTreeMap<u64, RoaringTreemap> {
-        self.live.into_iter().filter(|(_, m)| !m.is_empty()).collect()
+        self.finish_census().live
     }
+
+    /// The live ids per type and the high-water over every source applied.
+    pub fn finish_census(self) -> ObjectIdCensus {
+        ObjectIdCensus {
+            live: self.live.into_iter().filter(|(_, m)| !m.is_empty()).collect(),
+            high_water: self.high_water,
+        }
+    }
+}
+
+/// What the object keyspace holds, from the sources' summaries: see
+/// [`LsmCore::object_id_census`](crate::lsm::LsmCore::object_id_census).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ObjectIdCensus {
+    /// The live ids per type (types with none left out).
+    pub live: BTreeMap<u64, RoaringTreemap>,
+    /// The highest object id any source mentions, live or deleted, of any
+    /// type; `None` when the object keyspace holds no entry at all.
+    pub high_water: Option<u64>,
 }
 
 #[cfg(test)]
@@ -190,8 +229,28 @@ mod tests {
         let mut m = LiveIdMerge::default();
         m.apply(&newer);
         m.apply(&older);
-        let live = m.finish();
-        assert_eq!(live[&1].iter().collect::<Vec<_>>(), vec![6, 7]);
-        assert!(!live.contains_key(&2));
+        let census = m.finish_census();
+        assert_eq!(census.live[&1].iter().collect::<Vec<_>>(), vec![6, 7]);
+        assert!(!census.live.contains_key(&2));
+        // Type 2's only id is deleted, yet it is the highest ever stored.
+        assert_eq!(census.high_water, Some(8));
+    }
+
+    #[test]
+    fn high_water_counts_tombstones_of_every_type() {
+        assert_eq!(LiveIdMerge::default().finish_census().high_water, None);
+        let mut newer = ObjectIdSummary::default();
+        newer.record(1, 3, true);
+        newer.record(4, 90, false);
+        let mut older = ObjectIdSummary::default();
+        older.record(4, 90, true);
+        older.record(1, 12, true);
+        let mut m = LiveIdMerge::default();
+        m.apply(&newer);
+        m.apply(&older);
+        let census = m.finish_census();
+        assert_eq!(census.high_water, Some(90));
+        assert_eq!(census.live[&1].iter().collect::<Vec<_>>(), vec![3, 12]);
+        assert!(!census.live.contains_key(&4));
     }
 }

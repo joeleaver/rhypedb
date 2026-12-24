@@ -480,8 +480,8 @@ impl Transaction {
             Some(st) => {
                 // Copied here only if an open range scan still reads it.
                 let visible = Arc::make_mut(&mut st.visible);
-                // Ranges first: a write they deleted is no longer buffered, and
-                // a buffered one in a range came after it.
+                // Ranges first: a write they deleted is no longer buffered (or
+                // is a deletion now), and any other in a range came after it.
                 for (from, to) in ranges.iter() {
                     let within = (Bound::Included(from.as_ref()), Bound::Excluded(to.as_ref()));
                     let hidden: Vec<Bytes> =
