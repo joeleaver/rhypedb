@@ -23,9 +23,9 @@ pub(super) fn generate_rotation_matrix(dims: usize) -> Vec<f32> {
 ///
 /// Works in `f64`, because what one pass leaves of `R·Rᵀ - I` is the rounding
 /// error times the matrix's condition number, and a square Gaussian matrix is
-/// now and then badly conditioned. In `f32` about 1 rotation in 100 was off by
-/// 5e-4 or more, and the worst of 4,000 by 0.4; in `f64` what is left is the
-/// rounding of the result to `f32`.
+/// now and then badly conditioned. In `f32`, at 64 dimensions, about 1 rotation
+/// in 100 was off by 5e-4 or more, and the worst of 4,000 by 0.4; in `f64` what
+/// is left is the rounding of the result to `f32`.
 pub(super) fn orthonormalize_rows(mut matrix: Vec<f64>, dims: usize) -> Vec<f32> {
     debug_assert_eq!(matrix.len(), dims * dims);
     for i in 0..dims {
