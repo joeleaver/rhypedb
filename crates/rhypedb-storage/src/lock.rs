@@ -10,13 +10,13 @@
 //! 1. **OS file lock (same-host guard).** [`DataDirGuard::acquire`] takes a
 //!    non-blocking exclusive lock on `<data_dir>/LOCK` with
 //!    [`File::try_lock`] — `flock(2)` on unix, `LockFileEx` on Windows — held
-//!    for the life of the guard and released by the OS when the process exits,
-//!    so a crash drops it automatically and there is no stale-lock problem
-//!    (unlike a bare pid-file). This is correct and complete for a second
-//!    opener on the SAME host, including another container sharing the host
-//!    kernel. On Windows the lock is mandatory: no other handle can read or
-//!    write the file while it is held, which is why the guard reads its own
-//!    token back through the handle it holds.
+//!    for the life of the guard, unlocked when it drops, and released by the
+//!    OS when the process exits, so a crash drops it automatically and there
+//!    is no stale-lock problem (unlike a bare pid-file). This is correct and
+//!    complete for a second opener on the SAME host, including another
+//!    container sharing the host kernel. On Windows the lock is mandatory: no
+//!    other handle can read or write the file while it is held, which is why
+//!    the guard reads its own token back through the handle it holds.
 //!
 //! 2. **Owner-fence token (defence in depth).** File locks are unreliable — and
 //!    sometimes a silent no-op — on network/overlay filesystems (NFS &c.),
@@ -50,12 +50,14 @@ const LOCK_FILE: &str = "LOCK";
 /// Key of the continuity line in the LOCK stamp (see the module doc, layer 3).
 const CONTINUITY_KEY: &str = "continuity=";
 
-/// Held for the lifetime of an open [`crate::lsm::LsmTree`]. Dropping it closes
-/// the LOCK file, which releases the OS advisory lock.
+/// Held for the lifetime of an open [`crate::lsm::LsmTree`]. Dropping it
+/// releases the OS advisory lock, then closes the LOCK file.
 pub struct DataDirGuard {
-    /// Holds the OS lock (closing it releases the lock) and is the handle
-    /// `verify_owner` reads the owner token through.
+    /// Holds the OS lock, and is the handle `verify_owner` reads the owner
+    /// token through.
     file: File,
+    /// The process that took the lock, the only one whose drop releases it.
+    pid: u32,
     lock_path: PathBuf,
     /// Our fence token, stamped into the LOCK file at acquire time.
     owner_id: u128,
@@ -98,16 +100,17 @@ impl DataDirGuard {
             .ok()
             .as_deref()
             .and_then(parse_continuity);
-        let owner_id = random_owner_id();
-        write_metadata(&file, owner_id, continuity)?;
-
-        Ok(Self {
+        // Built before the stamp is written, so a failed write unlocks too.
+        let guard = Self {
             file,
+            pid: std::process::id(),
             lock_path,
-            owner_id,
+            owner_id: random_owner_id(),
             fenced: AtomicBool::new(false),
             continuity,
-        })
+        };
+        write_metadata(&guard.file, guard.owner_id, continuity)?;
+        Ok(guard)
     }
 
     /// The continuity token this open inherited from the previous holder's
@@ -174,6 +177,25 @@ impl DataDirGuard {
              the other writer.",
             self.lock_path.display(),
         ))
+    }
+}
+
+impl Drop for DataDirGuard {
+    /// Unlock explicitly: closing the file is not enough. The lock lasts until
+    /// every copy of the descriptor is closed, and a process being spawned by
+    /// another thread holds one between its fork and its exec, so a reopen
+    /// right after a close could be refused.
+    ///
+    /// An unlock through any copy releases the lock for all of them, so a
+    /// forked child that drops its copy of the guard must leave the lock to
+    /// the process that took it. For the same reason a forked child must not
+    /// go on using the store: once the parent closes it, nothing keeps
+    /// another opener out.
+    fn drop(&mut self) {
+        if std::process::id() == self.pid {
+            // On failure, the lock goes when the last copy closes.
+            let _ = self.file.unlock();
+        }
     }
 }
 
@@ -347,6 +369,33 @@ mod tests {
         assert!(matches!(err, Error::DataDirLocked(_)), "got {err:?}");
         drop(g1);
         // Lock released on drop → reacquire succeeds.
+        let _g2 = DataDirGuard::acquire(dir.path()).unwrap();
+    }
+
+    /// A cloned handle shares the lock, as the copy does that a process being
+    /// spawned holds between fork and exec.
+    #[test]
+    fn drop_unlocks_while_a_copy_of_the_handle_is_open() {
+        let dir = tempdir().unwrap();
+        let g = DataDirGuard::acquire(dir.path()).unwrap();
+        let _copy = g.file.try_clone().unwrap();
+        drop(g);
+        let _g2 = DataDirGuard::acquire(dir.path()).unwrap();
+    }
+
+    /// A forked child's drop must not release the lock its parent holds.
+    #[test]
+    fn drop_in_another_process_leaves_the_lock_held() {
+        let dir = tempdir().unwrap();
+        let mut g = DataDirGuard::acquire(dir.path()).unwrap();
+        let parents = g.file.try_clone().unwrap();
+        g.pid = g.pid.wrapping_add(1); // as if another process had taken it
+        drop(g);
+        assert!(matches!(
+            DataDirGuard::acquire(dir.path()),
+            Err(Error::DataDirLocked(_))
+        ));
+        drop(parents);
         let _g2 = DataDirGuard::acquire(dir.path()).unwrap();
     }
 
