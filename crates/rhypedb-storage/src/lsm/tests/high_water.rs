@@ -232,24 +232,33 @@ fn kept_tombstones_do_not_make_compaction_repeat() {
     let dir = tempfile::tempdir().unwrap();
     let config = || LsmConfig { compact_trigger_ssts: 2, ..manual_config(dir.path()) };
     let mut tree = LsmTree::open(config()).unwrap();
-    // The big file: other data, and the first purge's tombstone among it.
+    let purge = |tree: &LsmTree| {
+        let mut txn = tree.begin_txn();
+        tree.delete_range(&mut txn, b"o:", b"o;").unwrap();
+        tree.commit(&mut txn).unwrap();
+    };
+    // The big file: other data, and the tombstones the first purge leaves, of
+    // enough types to fill several blocks. Every later purge covers them.
     let mut txn = tree.begin_txn();
     for i in 0..3000u32 {
         tree.put(&mut txn, format!("z:{i:05}").as_bytes(), Bytes::from(vec![b'v'; 100])).unwrap();
     }
+    for type_id in 1..=200 {
+        tree.put(&mut txn, &KeyBuilder::object(type_id, 50), Bytes::from_static(b"v")).unwrap();
+    }
     tree.commit(&mut txn).unwrap();
-    put_objects(&tree, 1, 50);
-    delete_from(&tree, 1);
+    purge(&tree);
     tree.flush().unwrap();
     tree.compact().unwrap();
     let paths = |tree: &LsmTree| -> Vec<_> {
         tree.levels().ssts.iter().map(|s| s.path().to_path_buf()).collect()
     };
     let big = paths(&tree)[0].clone();
+    assert!(tree.levels().ssts[0].size_between(b"o:", b"o;") > 0, "the kept ones have blocks");
     for round in 1..=12u64 {
         put_objects(&tree, round * 50 + 1, round * 50 + 50);
         tree.flush().unwrap();
-        delete_from(&tree, 1);
+        purge(&tree);
         tree.flush().unwrap();
         tree.compact_tiered().unwrap();
         let settled = paths(&tree);
